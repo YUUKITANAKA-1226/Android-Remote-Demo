@@ -1,0 +1,90 @@
+# Pocket Fit Remote インストール手順
+
+対象は Windows 11 x64 と KONKR Pocket Fit（または一般的な Android 9 以降のスマートフォン／タブレット＋Bluetooth／USB-C コントローラー）です。GitHub Releases などで用意した `PocketFitRemote-x64.msi`（または `PocketFitRemote.exe`）と `android-client-debug.apk` をそのまま持ち込んでインストールできます。配布ファイルが手元にない場合は [ソースからビルド](#ソースからビルド) を参照してください。
+
+本手順で確認した組み合わせは **Windows 1.3.4** と **Android 0.12** です。更新する場合も、Windows は MSI、Pocket Fit は APK を上書きインストールできます。
+
+## 1. Windows アプリを入れる
+
+1. `PocketFitRemote-x64.msi` を実行し、スタートメニューから **Pocket Fit Remote** を開きます。MSI インストーラーは `Program Files\PocketFitRemote` へ配置し、UAC 確認画面・ロック画面の映像配信と操作に対応した Windows サービス（`PocketFitRemoteService`、`LocalSystem`）およびプライベートネットワークの同一サブネット限定のファイアウォール規則（TCP 47990・UDP 47991・UDP 47992）を自動構成します。ポータブルで使う場合は `PocketFitRemote.exe` を直接起動し、画面の **UAC・ロック画面 → サービスを有効化** からサービス導入することもできます。どちらの配布版にも .NET ランタイムが含まれます。
+2. **待ち受けを停止** と表示されている場合は、先に押します。画面と音声を使う場合は **FFmpeg → セットアップ** で FFmpeg を導入し、**画面と音声の配信** をオンにします。サービスを有効にせずポータブル版を使う場合は、配信をオンにしてから **参照…** で既存の `ffmpeg.exe` も選べます。既存の FFmpeg には `gdigrab` と選択する H.264 エンコーダーが必要です。 [FFmpeg の Windows ビルド](https://ffmpeg.org/download.html#build-windows)
+3. **PCのIPv4** で **自動（同じLANのIPv4）** を選び、**待ち受けを開始** を押します。**配信 待ち受け中** が表示されれば準備完了です。配信に Bluetooth 入力を組み合わせる場合は、RFCOMM を使う PC で **Bluetooth入力（RFCOMM）** もオンにしてから待ち受けを開始します。
+
+AV1 や HEVC を使う場合は、Windows の **エンコーダー** で **NVIDIA NVENC** を選び、Pocket Fit 側で **映像コーデック**（既定は AV1 優先、非対応時は HEVC → H.264 へ自動フォールバック）を設定します。Opus 音声圧縮・Wi-Fi UDP 転送（FEC 補正）・自動ビットレート・コントローラー振動も Pocket Fit 側で設定できます。 [画質設定の手順](USER_GUIDE.md#配信の画質を設定する)
+
+エンコーダーは PC に搭載された GPU（NVIDIA / AMD / Intel）を自動検出し、利用できない GPU エンコーダーは選択肢に表示されません（AMD のみの PC では `NVIDIA NVENC` は非表示になり、既定で `AMD AMF` が選択されます）。負荷が高い順は **CPU（CPU 使用率・発熱が最大） ＞ AMD AMF / Intel Quick Sync（GPU 専用回路だが画面コピー負荷あり・H.264） ＞ NVIDIA NVENC（専用回路＋等倍時ゼロコピーで最軽負荷・AV1/HEVC/H.264 対応）** です。なお、Opus 音声圧縮・Wi-Fi UDP 転送（FEC 補正）・Xbox 360 振動・Windows サービス（UAC/ロック画面）は GPU ベンダーを問わず利用できます。
+
+設定画面を閉じると通知領域に常駐します。次回以降もサインイン時に起動する場合は **Windowsにサインインしたとき自動起動** をオンにします。
+
+MSI 版を更新する場合は、通知領域から **終了** を選び、新しい `PocketFitRemote-x64.msi` を実行します。更新後はスタートメニューからアプリを開きます。
+
+## 2. Pocket Fit に APK を入れる
+
+### 端末上で直接インストールする（ADB 不要）
+
+GitHub Releases や他 PC でビルド済みの `android-client-debug.apk`（約 0.5 MB）をそのまま Pocket Fit（または一般的な Android 端末）へダウンロードまたはコピーし、ファイルマネージャー等からタップするだけでインストールできます（Android 側の開発環境や PC とのケーブル接続は不要です）。初回のみ確認が表示された場合は、APK を開いたアプリに「不明なアプリのインストール」を許可します。
+
+> 同じ PC でビルドした APK 同士であればそのまま上書き更新できます。別の PC で新規ビルドした `debug.apk` は署名鍵が異なるため、上書き時に競合エラーが出た場合は一度アプリをアンインストールしてからインストールしてください。
+
+### PC から ADB でインストールする場合
+
+下記の ADB をセットアップし、APK を置いたディレクトリで実行します。
+
+```powershell
+& "$env:LOCALAPPDATA\PocketFitRemote\platform-tools\adb.exe" devices -l
+& "$env:LOCALAPPDATA\PocketFitRemote\platform-tools\adb.exe" install -r .\android-client-debug.apk
+```
+
+コマンドは下記の `%LOCALAPPDATA%\PocketFitRemote\platform-tools` に ADB を展開した場合の例です。既存の SDK を使う場合は、その `adb.exe` のパスに置き換えます。複数端末が表示される場合は `install` の前に `-s <端末シリアル>` を指定します。`Success` が出たら Pocket Fit で **Pocket Fit Remote** を開きます。
+
+## 3. 使う接続方式を準備する
+
+### USB-C 直接接続と ADB
+
+1. Windows に Android SDK Platform-Tools を用意します。単体の ZIP を使う場合は、`adb.exe` と付属 DLL が `%LOCALAPPDATA%\PocketFitRemote\platform-tools\` に入るよう、`platform-tools` フォルダーごと展開します。標準の Android SDK（`%LOCALAPPDATA%\Android\Sdk\platform-tools`）、`ANDROID_HOME`／`ANDROID_SDK_ROOT` 配下、または `PATH` 上の ADB も使えます。 [Android SDK Platform-Tools のダウンロード](https://developer.android.com/tools/releases/platform-tools)
+2. Pocket Fit の **開発者向けオプション → USBデバッグ** をオンにします。データ通信対応の USB-C ケーブルで PC につなぎ、Pocket Fit のロックを解除して USB デバッグを許可します。上の `devices -l` コマンドで対象端末が `device` と表示されることを確認します。端末が出ない場合は、ケーブルと Windows の ADB 用 USB ドライバーを確認します。 [Android 実機接続の公式手順](https://developer.android.com/studio/run/device)
+3. Windows の配信待ち受けを開始します。ADB を後から導入した場合は待ち受けを停止して再開します。**USB-C 準備完了（1台）** と表示されたら、Pocket Fit の **PC配信 → USB接続** を押します。初回は両画面の 4 桁の確認コードを照合して Windows 側で **承認して登録** を押します。
+
+直接接続では USB テザリングの設定を省略できます。配信中に **USB-C 入力** が表示されると物理入力も USB 経由になります。現在の Windows 設定画面から配信待ち受けを始めるには、PC にプライベート IPv4 が付いたネットワークインターフェースが 1 つ必要です。PC を LAN から切り離して試す開発者は、[コンソールホスト](../README.md#開発用の起動) の IPv4 に `127.0.0.1` を指定できます。
+
+### LAN、モバイルホットスポット、USB テザリング
+
+Windows と Pocket Fit を同じ LAN につなぐか、Pocket Fit を Windows のモバイルホットスポットの SSID につなぎます。USB テザリングを使う場合は Pocket Fit 側で有効にして Windows にネットワークアダプターが出ることを確認します。Pocket Fit の **PC配信** で検出された PC を選ぶか、その接続に対応する PC 側の IPv4 を入力します。初回は Windows で承認します。詳しくは [使い方ガイド](USER_GUIDE.md#pcの画面と音声を配信する) を参照してください。
+
+### 仮想 Xbox 360・USB マウス・USB キーボード
+
+USB-C 直接接続、LAN 配信経由の入力、RFCOMM で Windows に仮想 Xbox 360 や仮想 USB マウス・キーボードを作る場合に使います。
+
+1. Windows の **仮想Xbox 360 → VIIPER取得** を押します。ホストが VIIPER v0.9.0 をダウンロードし、SHA-256 を検証して配置します。
+2. **usbip-win2入手** で配布ページを開き、署名済みの `USBip-0.9.8.1-x64.exe` を実行します。コンポーネント選択では **Main Files** と **Client** を入れます。インストール後は Windows を再起動します。 [usbip-win2 の公式リリース](https://github.com/vadimgrn/usbip-win2/releases)
+3. Windows アプリの **準備完了（VIIPER + usbip-win2）** を確認し、Pocket Fit から接続します。Windows の `joy.cpl` で仮想 Xbox 360 コントローラーを確認できます。
+
+既存の ViGEmBus は、VIIPER を使えない環境で Xbox 360 コントローラーの代替に使われます。仮想 USB マウス・キーボードの作成には VIIPER と usbip-win2 が必要です。ドライバー未導入でも、ホスト経由の通常のデスクトップでマウス・キー操作を試せます。Bluetooth HID を選ぶ場合は OS ペアリングで接続できます。 [ViGEmBus の公式リリース](https://github.com/nefarius/ViGEmBus/releases) [Bluetooth HID の手順](USER_GUIDE.md#bluetooth-hid-で使う)
+
+## ソースからビルド
+
+### Windows の EXE と MSI
+
+Windows 11 x64 に .NET 10 SDK を用意し、リポジトリのルートで実行します。初回はスクリプトが WiX 4.0.6 を取得し、NuGet パッケージを復元します。 [Microsoft .NET 10 SDK](https://dotnet.microsoft.com/en-us/download/dotnet/10.0)
+
+```powershell
+.\windows-tray\Build-Release.ps1
+```
+
+PowerShell の実行ポリシーでブロックされた場合は、ビルド用に起動する PowerShell プロセスに実行ポリシーを指定します。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows-tray\Build-Release.ps1
+```
+
+`.local\PocketFitRemote-Release\` に `PocketFitRemote.exe` と `PocketFitRemote-x64.msi` が生成されます。
+
+### Android の APK
+
+JDK 17 と Android SDK Platform 35 を用意し、`JAVA_HOME` を JDK に、`ANDROID_HOME` または `local.properties` の `sdk.dir` を Android SDK に設定します。リポジトリのルートで実行します。 [Android SDK Manager](https://developer.android.com/studio/intro/update#sdk-manager)
+
+```powershell
+.\gradlew.bat :android-client:assembleDebug
+```
+
+`android-client\build\outputs\apk\debug\android-client-debug.apk` が生成されます。インストール時は [APK の手順](#2-pocket-fit-に-apk-を入れる) のパスをこのファイルに置き換えます。

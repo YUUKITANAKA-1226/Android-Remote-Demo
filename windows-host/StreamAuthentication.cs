@@ -1,0 +1,132 @@
+using System.Buffers.Binary;
+using System.Security.Cryptography;
+using System.Text;
+
+namespace PocketFit.Hosting;
+
+internal enum LoginMethod { LegacyPin, Pair, ApprovePair, Registered }
+internal enum VideoCodec { H264, Hevc, Av1 }
+
+internal static class VideoCodecExtensions
+{
+    public static string ToWireToken(this VideoCodec codec) => codec switch
+    {
+        VideoCodec.Av1 => "av1",
+        VideoCodec.Hevc => "hevc",
+        _ => "h264"
+    };
+
+    public static string ToDisplayName(this VideoCodec codec) => codec switch
+    {
+        VideoCodec.Av1 => "AV1",
+        VideoCodec.Hevc => "HEVC",
+        _ => "H.264"
+    };
+}
+
+internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, string PublicKey, int Height, int Fps, int Bitrate,
+    int MonitorIndex = -1, VideoCodec RequestedCodec = VideoCodec.H264, bool AdaptiveBitrate = false,
+    bool PreferOpus = false, bool PreferUdp = false, bool SupportsRumble = false)
+{
+    public bool PreferHevc => RequestedCodec == VideoCodec.Hevc;
+    public bool PreferAv1 => RequestedCodec == VideoCodec.Av1;
+
+    public static StreamHello? Parse(byte kind, byte[] payload)
+    {
+        if (kind != Wire.Hello) return null;
+        string[] fields = Encoding.UTF8.GetString(payload).Split('\n');
+        var codec = VideoCodec.H264;
+        bool adaptiveBitrate = false;
+        bool preferOpus = false;
+        bool preferUdp = false;
+        bool supportsRumble = false;
+        bool hasFeatureField = false;
+
+        if (fields is ["PFR2", _, _, _, _, _, _, _, _, _])
+        {
+            string[] tokens = fields[^1].Split('+', StringSplitOptions.RemoveEmptyEntries);
+            if (tokens.Length == 0) return null;
+            foreach (string token in tokens)
+            {
+                switch (token)
+                {
+                    case "av1": codec = VideoCodec.Av1; break;
+                    case "hevc": if (codec != VideoCodec.Av1) codec = VideoCodec.Hevc; break;
+                    case "h264": break;
+                    case "abr": adaptiveBitrate = true; break;
+                    case "opus": preferOpus = true; break;
+                    case "udp": preferUdp = true; break;
+                    case "rumble": supportsRumble = true; break;
+                    default: return null;
+                }
+            }
+            hasFeatureField = true;
+        }
+
+        var hello = fields.AsSpan(0, fields.Length - (hasFeatureField ? 1 : 0));
+        LoginMethod? method = hello switch
+        {
+            ["PFR1", _, _, _, _, _] or ["PFR1", _, _, _, _, _, _] => LoginMethod.LegacyPin,
+            ["PFR2", _, "PAIR", _, _, _, _, _] or ["PFR2", _, "PAIR", _, _, _, _, _, _] => LoginMethod.Pair,
+            ["PFR2", _, "REQUEST", "-", _, _, _, _] or ["PFR2", _, "REQUEST", "-", _, _, _, _, _] => LoginMethod.ApprovePair,
+            ["PFR2", _, "DEVICE", "-", _, _, _, _] or ["PFR2", _, "DEVICE", "-", _, _, _, _, _] => LoginMethod.Registered,
+            _ => null
+        };
+        if (method == null || fields[1].Length is < 1 or > 60 || fields[1].Any(char.IsControl)) return null;
+        int baseLen = method == LoginMethod.LegacyPin ? 6 : 8;
+        int monitorIndex = -1;
+        if (hello.Length == baseLen + 1)
+        {
+            if (!int.TryParse(fields[baseLen], out monitorIndex) || monitorIndex is < -1 or > 15) return null;
+        }
+        int qOffset = baseLen - 3;
+        if (!int.TryParse(fields[qOffset], out int height) || height is not (720 or 1080 or 1440) ||
+            !int.TryParse(fields[qOffset + 1], out int fps) || fps is not (30 or 60 or 90 or 120) ||
+            !int.TryParse(fields[qOffset + 2], out int bitrate) || bitrate is < 10 or > 50) return null;
+        return new StreamHello(fields[1], method.Value, fields[method == LoginMethod.LegacyPin ? 2 : 3],
+            method == LoginMethod.LegacyPin ? "" : fields[4], height, fps, bitrate, monitorIndex,
+            codec, adaptiveBitrate, preferOpus, preferUdp, supportsRumble);
+    }
+
+    public ECDsa? ReadKey(out string keyId)
+    {
+        keyId = "";
+        Span<byte> encoded = stackalloc byte[128];
+        if (!Convert.TryFromBase64String(PublicKey, encoded, out int length)) return null;
+        var key = ECDsa.Create();
+        try
+        {
+            key.ImportSubjectPublicKeyInfo(encoded[..length], out int read);
+            if (read == length && key.ExportParameters(false).Curve.Oid.Value == "1.2.840.10045.3.1.7" &&
+                encoded[..length].SequenceEqual(key.ExportSubjectPublicKeyInfo()))
+            {
+                keyId = Convert.ToHexString(SHA256.HashData(encoded[..length]));
+                return key;
+            }
+        }
+        catch (CryptographicException) { }
+        key.Dispose();
+        return null;
+    }
+
+    public static async Task<byte[]?> VerifyAsync(Stream ssl, ECDsa key, CancellationToken token)
+    {
+        byte[] challenge = RandomNumberGenerator.GetBytes(32);
+        await Wire.Write(ssl, Wire.Challenge, challenge, token);
+        var (kind, proof) = await Wire.Read(ssl, 80, token);
+        return kind == Wire.Proof && key.VerifyData(challenge, proof, HashAlgorithmName.SHA256, DSASignatureFormat.Rfc3279DerSequence)
+            ? challenge
+            : null;
+    }
+
+    public static string ConfirmationCode(string certFingerprint, string keyId, byte[] challenge)
+    {
+        byte[] prefix = Encoding.UTF8.GetBytes($"{certFingerprint.ToUpperInvariant()}:{keyId.ToUpperInvariant()}:");
+        byte[] input = new byte[prefix.Length + challenge.Length];
+        prefix.CopyTo(input, 0);
+        challenge.CopyTo(input, prefix.Length);
+        byte[] digest = SHA256.HashData(input);
+        uint value = BinaryPrimitives.ReadUInt32BigEndian(digest);
+        return (value % 10_000u).ToString("D4");
+    }
+}

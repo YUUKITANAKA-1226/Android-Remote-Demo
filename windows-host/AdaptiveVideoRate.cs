@@ -1,0 +1,65 @@
+internal sealed class AdaptiveVideoRate
+{
+    private const int Minimum = 6;
+    private const int RecoveryDelayMs = 10_000;
+    private readonly int maximum;
+    private int target;
+    private int baselineRtt = int.MaxValue;
+    private int congestedSamples, healthySamples;
+    private long nextChange;
+    private long nextProbe, lastIncrease = -1;
+    private int probeDelayMs = RecoveryDelayMs;
+
+    public AdaptiveVideoRate(int maximum)
+    {
+        this.maximum = maximum;
+        target = maximum;
+    }
+
+    public int Target => Volatile.Read(ref target);
+
+    // Samples represent two seconds. Lower the rate sooner than raising it.
+    public int Update(long now, int fps, double captureFps, int? rttMs, int? arrivalFps,
+        bool sendBlocked, double sentMbps)
+    {
+        if (rttMs is int rtt && !sendBlocked) baselineRtt = Math.Min(baselineRtt, rtt);
+        bool captureHealthy = captureFps >= fps * 0.85;
+        bool delayGrowing = baselineRtt != int.MaxValue && rttMs >= Math.Max(50, baselineRtt + 30);
+        bool congested = sendBlocked || (captureHealthy && delayGrowing);
+        bool healthy = captureHealthy && !sendBlocked && !delayGrowing &&
+            rttMs.HasValue && arrivalFps >= fps * 0.85;
+
+        congestedSamples = congested ? Math.Min(congestedSamples + 1, 2) : 0;
+        healthySamples = healthy ? Math.Min(healthySamples + 1, 5) : 0;
+        if (now < nextChange) return 0;
+
+        int next = target;
+        if (congestedSamples >= 2)
+        {
+            next = target - Math.Max(2, (target + 2) / 4);
+            // Sustained write backpressure makes completed video writes an estimate of
+            // the bandwidth left after audio. Leave headroom for bursts and TCP/TLS.
+            if (sendBlocked && sentMbps > 0) next = Math.Min(next, (int)(sentMbps * 0.9));
+            next = Math.Max(Minimum, next);
+        }
+        else if (healthySamples >= 5 && now >= nextProbe)
+            next = Math.Min(maximum, target + (target < 10 ? 1 : 2));
+        if (next == target) return 0;
+
+        if (next < target)
+        {
+            // An increase followed quickly by congestion probably exceeded available bandwidth.
+            probeDelayMs = lastIncrease >= 0 && now - lastIncrease <= RecoveryDelayMs
+                ? Math.Min(probeDelayMs * 2, 60_000)
+                : RecoveryDelayMs;
+            nextProbe = now + probeDelayMs;
+            lastIncrease = -1;
+        }
+        else lastIncrease = now;
+
+        Volatile.Write(ref target, next);
+        congestedSamples = healthySamples = 0;
+        nextChange = now + 4_000;
+        return next;
+    }
+}

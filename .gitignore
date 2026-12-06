@@ -1,0 +1,9 @@
+.venv/
+.gradle/
+**/build/
+**/bin/
+**/obj/
+local.properties
+*.pfx
+/.local/
+/task/

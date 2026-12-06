@@ -1,0 +1,48 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package Name="Pocket Fit Remote" Manufacturer="Pocket Fit Remote" Version="1.3.4"
+           UpgradeCode="96AF9D53-7027-4382-8C28-CDBE890063B8" Scope="perMachine">
+    <MajorUpgrade DowngradeErrorMessage="A newer version of Pocket Fit Remote is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="InstallFolder" Name="PocketFitRemote">
+        <Component Id="PocketFitHost" Guid="1DE7EC98-C3BC-43C5-A92E-FE853D5DAEF3">
+          <File Id="PocketFitExe" Source="$(var.AppExe)" KeyPath="yes" />
+          <ServiceInstall Id="PocketFitServiceInstall"
+                          Name="PocketFitRemoteService"
+                          DisplayName="Pocket Fit Remote Service"
+                          Description="Pocket Fit Remote host service enabling UAC and lock screen streaming/input over local networks only."
+                          Type="ownProcess"
+                          Start="auto"
+                          Account="LocalSystem"
+                          ErrorControl="normal"
+                          Arguments="--service" />
+          <ServiceControl Id="PocketFitServiceControl"
+                          Name="PocketFitRemoteService"
+                          Start="install"
+                          Stop="both"
+                          Remove="uninstall"
+                          Wait="yes" />
+          <RegistryValue Root="HKLM" Key="Software\PocketFitRemote" Name="Installed" Type="integer" Value="1" />
+        </Component>
+        <Component Id="LicenseDocs" Guid="6F73A2B1-9C4D-4E8A-B102-3D5C9A8F12E4">
+          <File Id="LicenseFile" Source="$(sys.SOURCEFILEDIR)..\LICENSE" KeyPath="yes" />
+          <File Id="ThirdPartyNoticesFile" Source="$(sys.SOURCEFILEDIR)..\THIRD_PARTY_NOTICES.md" />
+        </Component>
+      </Directory>
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Component Id="StartMenuShortcut" Guid="B00D729E-64C8-45FF-AF2B-067018E4A5BC">
+        <Shortcut Id="OpenPocketFit" Name="Pocket Fit Remote" Target="[#PocketFitExe]" WorkingDirectory="InstallFolder" />
+        <RegistryValue Root="HKLM" Key="Software\PocketFitRemote" Name="StartMenu" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </StandardDirectory>
+
+    <Feature Id="PocketFitRemote" Title="Pocket Fit Remote">
+      <ComponentRef Id="PocketFitHost" />
+      <ComponentRef Id="LicenseDocs" />
+      <ComponentRef Id="StartMenuShortcut" />
+    </Feature>
+  </Package>
+</Wix>
