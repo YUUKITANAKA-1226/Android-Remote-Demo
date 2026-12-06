@@ -1,0 +1,367 @@
+package io.pocketfit.remote;
+
+import android.app.Activity;
+import android.graphics.Color;
+import android.graphics.Typeface;
+import android.os.Build;
+import android.os.Handler;
+import android.view.Gravity;
+import android.view.SurfaceHolder;
+import android.view.SurfaceView;
+import android.view.View;
+import android.view.WindowInsets;
+import android.view.WindowInsetsController;
+import android.widget.Button;
+import android.widget.FrameLayout;
+import android.widget.LinearLayout;
+import android.widget.TextView;
+
+final class PlaybackOverlayController {
+    static final long AUTO_HIDE_READY_MS = 2_500L;
+    static final long AUTO_HIDE_MANUAL_MS = 4_500L;
+    private static final long TOAST_MS = 1_400L;
+
+    interface Callbacks {
+        void onSurfaceCreated(SurfaceHolder holder);
+        void onSurfaceDestroyed();
+        void onToggleMode();
+        void onToggleKeyboard();
+        void onSwitchMonitor();
+        void onOpenMapping();
+        void onToggleMiniStats(boolean enabled);
+        void onStopPlayback();
+    }
+
+    private final Activity activity;
+    private final UiKit ui;
+    private final Handler handler;
+    private final PadInput pad;
+    private final FrameLayout container;
+    private final SurfaceView picture;
+    private final TouchInput touch;
+    private final FrameLayout hudHandle;
+    private final LinearLayout playbackOverlay;
+    private final TextView streamState, miniStats, modeBadge, playbackToast, playbackMode, playbackHid;
+    private final Button switchMonitorButton, miniStatsButton;
+
+    private int streamWidth, streamHeight;
+    private boolean inPlayback, streamReady, hudVisible, miniStatsEnabled;
+    private MouseMapping.Layer mouseLayer = MouseMapping.Layer.NORMAL;
+
+    private final Runnable hideHudTask = () -> setHudVisible(false);
+    private final Runnable hideToastTask = this::hideToast;
+
+    PlaybackOverlayController(Activity activity, UiKit ui, Handler handler, PadInput pad,
+                              boolean initialMiniStats, Callbacks callbacks) {
+        this.activity = activity;
+        this.ui = ui;
+        this.handler = handler;
+        this.pad = pad;
+        this.miniStatsEnabled = initialMiniStats;
+
+        container = new FrameLayout(activity);
+        container.setBackgroundColor(Color.BLACK);
+        container.setVisibility(View.GONE);
+
+        picture = new SurfaceView(activity);
+        container.addView(picture, new FrameLayout.LayoutParams(1, 1, Gravity.CENTER));
+        touch = new TouchInput(pad, picture);
+        picture.setOnTouchListener(touch);
+        picture.getHolder().addCallback(new SurfaceHolder.Callback() {
+            @Override public void surfaceCreated(SurfaceHolder holder) { callbacks.onSurfaceCreated(holder); }
+            @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) { }
+            @Override public void surfaceDestroyed(SurfaceHolder holder) { callbacks.onSurfaceDestroyed(); }
+        });
+        container.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fitPicture());
+
+        miniStats = ui.label("", 11, 0xddeff4f9);
+        miniStats.setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3));
+        miniStats.setBackground(ui.background(0x77111820, 10));
+        miniStats.setVisibility(View.GONE);
+        miniStats.setClickable(false);
+        miniStats.setFocusable(false);
+        var miniParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.START);
+        miniParams.setMargins(ui.dp(10), ui.dp(8), 0, 0);
+        container.addView(miniStats, miniParams);
+
+        modeBadge = ui.label("", 11, 0xcceff4f9);
+        modeBadge.setTypeface(Typeface.DEFAULT_BOLD);
+        modeBadge.setShadowLayer(2f, 0f, 1f, 0x99000000);
+        modeBadge.setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3));
+        modeBadge.setBackground(ui.background(0x4c111820, 10));
+        modeBadge.setVisibility(View.GONE);
+        modeBadge.setClickable(false);
+        modeBadge.setFocusable(false);
+        var badgeParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.END);
+        badgeParams.setMargins(0, ui.dp(8), ui.dp(10), 0);
+        container.addView(modeBadge, badgeParams);
+
+        hudHandle = new FrameLayout(activity);
+        hudHandle.setContentDescription("配信メニューを開く");
+        hudHandle.setVisibility(View.GONE);
+        hudHandle.setOnClickListener(v -> showHudTemporarily(AUTO_HIDE_MANUAL_MS));
+        var handlePill = ui.label("≡", 13, 0xbbeff4f9);
+        handlePill.setGravity(Gravity.CENTER);
+        handlePill.setBackground(ui.background(0x661c2732, 10));
+        hudHandle.addView(handlePill, new FrameLayout.LayoutParams(ui.dp(44), ui.dp(18), Gravity.TOP | Gravity.CENTER_HORIZONTAL));
+        var handleParams = new FrameLayout.LayoutParams(ui.dp(72), ui.dp(30), Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        handleParams.topMargin = ui.dp(4);
+        container.addView(hudHandle, handleParams);
+
+        playbackOverlay = ui.column();
+        playbackOverlay.setPadding(ui.dp(12), ui.dp(8), ui.dp(12), ui.dp(6));
+        playbackOverlay.setBackground(ui.background(0xe01c2732, 14));
+        streamState = ui.label("接続中", 13, UiKit.TEXT);
+        streamState.setGravity(Gravity.CENTER_HORIZONTAL);
+        playbackOverlay.addView(streamState);
+
+        var toolbar = ui.actions(playbackOverlay);
+        var barMargin = new LinearLayout.LayoutParams(-2, -2);
+        barMargin.topMargin = ui.dp(4);
+        toolbar.setLayoutParams(barMargin);
+        playbackMode = ui.label("マウス(十字)", 12, UiKit.ACCENT);
+        playbackMode.setPadding(0, 0, ui.dp(10), 0);
+        toolbar.addView(playbackMode);
+        playbackHid = ui.label("BT 停止中", 11, UiKit.MUTED);
+        playbackHid.setPadding(0, 0, ui.dp(10), 0);
+        toolbar.addView(playbackHid);
+        ui.toolbarButton(toolbar, "モード", () -> { callbacks.onToggleMode(); resetHudAutoHide(); });
+        ui.toolbarButton(toolbar, "⌨", () -> { setHudVisible(false); callbacks.onToggleKeyboard(); });
+        switchMonitorButton = ui.toolbarButton(toolbar, "画面切替", callbacks::onSwitchMonitor);
+        switchMonitorButton.setVisibility(View.GONE);
+        ui.toolbarButton(toolbar, "割当", () -> { cancelHudAutoHide(); callbacks.onOpenMapping(); });
+        miniStatsButton = ui.toolbarButton(toolbar, miniStatsEnabled ? "統計:ON" : "統計:OFF", () -> {
+            setMiniStatsEnabled(!miniStatsEnabled);
+            callbacks.onToggleMiniStats(miniStatsEnabled);
+            resetHudAutoHide();
+        });
+        ui.toolbarButton(toolbar, "隠す", () -> setHudVisible(false));
+        ui.toolbarButton(toolbar, "終了", callbacks::onStopPlayback);
+
+        var overlayParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        overlayParams.setMargins(ui.dp(12), ui.dp(8), ui.dp(12), 0);
+        container.addView(playbackOverlay, overlayParams);
+
+        playbackToast = ui.label("", 13, UiKit.TEXT);
+        playbackToast.setTypeface(Typeface.DEFAULT_BOLD);
+        playbackToast.setPadding(ui.dp(14), ui.dp(6), ui.dp(14), ui.dp(6));
+        playbackToast.setBackground(ui.background(0xcc1c2732, 16));
+        playbackToast.setVisibility(View.GONE);
+        playbackToast.setClickable(false);
+        playbackToast.setFocusable(false);
+        var toastParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
+        toastParams.topMargin = ui.dp(36);
+        container.addView(playbackToast, toastParams);
+    }
+
+    View view() { return container; }
+    SurfaceHolder surfaceHolder() { return picture.getHolder(); }
+    TouchInput touch() { return touch; }
+    boolean isHudVisible() { return hudVisible; }
+    boolean isMiniStatsEnabled() { return miniStatsEnabled; }
+
+    void enterPlayback(int requestedFps, String statusText) {
+        inPlayback = true;
+        streamReady = false;
+        mouseLayer = MouseMapping.Layer.NORMAL;
+        streamWidth = streamHeight = 0;
+        setPreferredRefreshRate(requestedFps);
+        streamState.setText(statusText);
+        miniStats.setText("");
+        miniStats.setVisibility(View.GONE);
+        playbackToast.setVisibility(View.GONE);
+        switchMonitorButton.setVisibility(View.GONE);
+        container.setVisibility(View.VISIBLE);
+        setHudVisible(true);
+        fitPicture();
+        immersive(true);
+    }
+
+    void markStreamReady(int width, int height, int monitorCount, int activeMonitor) {
+        streamReady = true;
+        streamWidth = width;
+        streamHeight = height;
+        fitPicture();
+        if (monitorCount > 1) {
+            switchMonitorButton.setText("画面 " + (activeMonitor + 1) + "/" + monitorCount);
+            switchMonitorButton.setVisibility(View.VISIBLE);
+        } else {
+            switchMonitorButton.setVisibility(View.GONE);
+        }
+        showHudTemporarily(AUTO_HIDE_READY_MS);
+    }
+
+    void prepareMonitorSwitch(String statusText) {
+        streamReady = false;
+        streamState.setText(statusText);
+        setHudVisible(true);
+    }
+
+    void exitPlayback() {
+        handler.removeCallbacks(hideHudTask);
+        handler.removeCallbacks(hideToastTask);
+        inPlayback = false;
+        streamReady = false;
+        mouseLayer = MouseMapping.Layer.NORMAL;
+        setPreferredRefreshRate(0f);
+        touch.stream(null);
+        playbackOverlay.animate().cancel();
+        playbackToast.animate().cancel();
+        container.setVisibility(View.GONE);
+        hudHandle.setVisibility(View.GONE);
+        miniStats.setVisibility(View.GONE);
+        modeBadge.setVisibility(View.GONE);
+        playbackToast.setVisibility(View.GONE);
+        immersive(false);
+    }
+
+    void setStreamStatus(String text) {
+        streamState.setText(text);
+        if (!streamReady) setHudVisible(true);
+    }
+
+    void setStreamStats(String full, String compact) {
+        streamState.setText(full);
+        miniStats.setText(compact);
+        updateOverlaysVisibility();
+    }
+
+    void setModeText(String shortText) {
+        playbackMode.setText(shortText);
+        updateModeBadge();
+    }
+
+    void setInputStateText(String text) {
+        playbackHid.setText(text);
+    }
+
+    void setMouseLayer(MouseMapping.Layer layer) {
+        mouseLayer = layer;
+        updateModeBadge();
+    }
+
+    void setMiniStatsEnabled(boolean enabled) {
+        miniStatsEnabled = enabled;
+        miniStatsButton.setText(enabled ? "統計:ON" : "統計:OFF");
+        updateOverlaysVisibility();
+    }
+
+    void setHudVisible(boolean visible) {
+        handler.removeCallbacks(hideHudTask);
+        hudVisible = visible;
+        if (visible) {
+            hudHandle.setVisibility(View.GONE);
+            playbackOverlay.animate().cancel();
+            playbackOverlay.setVisibility(View.VISIBLE);
+            playbackOverlay.animate().alpha(1f).setDuration(140).start();
+        } else {
+            playbackOverlay.animate().cancel();
+            playbackOverlay.animate().alpha(0f).setDuration(180).withEndAction(() -> {
+                if (!hudVisible) {
+                    playbackOverlay.setVisibility(View.GONE);
+                    if (inPlayback && streamReady) hudHandle.setVisibility(View.VISIBLE);
+                }
+            }).start();
+        }
+        updateOverlaysVisibility();
+    }
+
+    void showHudTemporarily(long durationMs) {
+        setHudVisible(true);
+        if (inPlayback && streamReady) handler.postDelayed(hideHudTask, durationMs);
+    }
+
+    void cancelHudAutoHide() {
+        handler.removeCallbacks(hideHudTask);
+    }
+
+    void resetHudAutoHide() {
+        if (inPlayback && streamReady && hudVisible) {
+            handler.removeCallbacks(hideHudTask);
+            handler.postDelayed(hideHudTask, AUTO_HIDE_MANUAL_MS);
+        }
+    }
+
+    void showToast(String text) {
+        if (!inPlayback) return;
+        handler.removeCallbacks(hideToastTask);
+        playbackToast.animate().cancel();
+        var params = (FrameLayout.LayoutParams) playbackToast.getLayoutParams();
+        int desiredTop = hudVisible ? ui.dp(88) : ui.dp(36);
+        if (params.topMargin != desiredTop) {
+            params.topMargin = desiredTop;
+            playbackToast.setLayoutParams(params);
+        }
+        playbackToast.setText(text);
+        playbackToast.setAlpha(0f);
+        playbackToast.setVisibility(View.VISIBLE);
+        playbackToast.animate().alpha(1f).setDuration(120).start();
+        handler.postDelayed(hideToastTask, TOAST_MS);
+    }
+
+    private void hideToast() {
+        playbackToast.animate().alpha(0f).setDuration(220)
+                .withEndAction(() -> playbackToast.setVisibility(View.GONE)).start();
+    }
+
+    void updateOverlaysVisibility() {
+        boolean showStats = inPlayback && streamReady && !hudVisible && miniStatsEnabled && miniStats.getText().length() > 0;
+        miniStats.setVisibility(showStats ? View.VISIBLE : View.GONE);
+        updateModeBadge();
+    }
+
+    void updateModeBadge() {
+        boolean show = inPlayback && !hudVisible;
+        if (!show) {
+            modeBadge.setVisibility(View.GONE);
+            return;
+        }
+        if (pad.isMouseMode()) {
+            String base = pad.activeMouseProfile().shortLabel;
+            boolean layerActive = mouseLayer != MouseMapping.Layer.NORMAL;
+            modeBadge.setText(layerActive ? base + " +" + mouseLayer.name() : base);
+            modeBadge.setTextColor(layerActive ? UiKit.ACCENT : 0xcceff4f9);
+        } else {
+            modeBadge.setText("コントローラー");
+            modeBadge.setTextColor(0xcceff4f9);
+        }
+        modeBadge.setVisibility(View.VISIBLE);
+    }
+
+    void fitPicture() {
+        if (container.getWidth() == 0 || container.getHeight() == 0) return;
+        double ratio = streamHeight == 0 ? 16.0 / 9 : (double) streamWidth / streamHeight;
+        int w = container.getWidth(), h = container.getHeight();
+        if (w / (double) h > ratio) w = (int) (h * ratio);
+        else h = (int) (w / ratio);
+        var params = (FrameLayout.LayoutParams) picture.getLayoutParams();
+        if (params.width != w || params.height != h) {
+            params.width = w;
+            params.height = h;
+            picture.setLayoutParams(params);
+        }
+    }
+
+    void setPreferredRefreshRate(float hz) {
+        var attrs = activity.getWindow().getAttributes();
+        if (attrs.preferredRefreshRate != hz) {
+            attrs.preferredRefreshRate = hz;
+            activity.getWindow().setAttributes(attrs);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    void immersive(boolean enabled) {
+        if (Build.VERSION.SDK_INT >= 30) {
+            var controller = activity.getWindow().getInsetsController();
+            if (controller == null) return;
+            controller.setSystemBarsBehavior(WindowInsetsController.BEHAVIOR_SHOW_TRANSIENT_BARS_BY_SWIPE);
+            if (enabled) controller.hide(WindowInsets.Type.systemBars());
+            else controller.show(WindowInsets.Type.systemBars());
+        } else {
+            activity.getWindow().getDecorView().setSystemUiVisibility(enabled
+                    ? View.SYSTEM_UI_FLAG_FULLSCREEN | View.SYSTEM_UI_FLAG_HIDE_NAVIGATION | View.SYSTEM_UI_FLAG_IMMERSIVE_STICKY
+                    : 0);
+        }
+    }
+}

@@ -3,6 +3,7 @@ package io.pocketfit.remote;
 import android.content.SharedPreferences;
 
 import java.util.ArrayList;
+import java.util.Collections;
 import java.util.EnumMap;
 import java.util.LinkedHashMap;
 import java.util.List;
@@ -11,13 +12,153 @@ import java.util.Map;
 final class MouseMapping {
     static final int MOD_CTRL = 1, MOD_SHIFT = 2, MOD_ALT = 4, MOD_WIN = 8;
 
+    private static final String PREF_PROFILE_WASD = "mouse_profile_wasd";
+    private static final String PREF_WASD_PRESET_1 = "mouse_wasd_preset_2";
+
+    enum Layer {
+        NORMAL("通常ボタン", "", ""),
+        RT("RT 長押し", "RT + ", "rt_"),
+        LT("LT 長押し", "LT + ", "lt_");
+
+        final String label;
+        final String buttonPrefix;
+        final String prefPrefix;
+
+        Layer(String label, String buttonPrefix, String prefPrefix) {
+            this.label = label;
+            this.buttonPrefix = buttonPrefix;
+            this.prefPrefix = prefPrefix;
+        }
+
+        boolean supports(Profile profile) { return this != LT || profile.isWasd(); }
+
+        boolean includes(Button button) {
+            return (this != RT || button != Button.RT) && (this != LT || button != Button.LT);
+        }
+
+        boolean isTriggerChord(Button button) {
+            return (this == RT && button == Button.LT) || (this == LT && button == Button.RT);
+        }
+    }
+
+    enum Profile {
+        ARROWS("十字", "map_"),
+        // Keep each preset's existing preference keys after reordering them.
+        WASD_1("WASD 1", "map_wasd2_"),
+        WASD_2("WASD 2", "map_wasd_");
+
+        final String label;
+        final String shortLabel;
+        final String toastLabel;
+        private final String prefPrefix;
+
+        Profile(String label, String prefPrefix) {
+            this.label = label;
+            this.shortLabel = "マウス(" + label + ")";
+            this.toastLabel = "マウスモード（" + label + "）";
+            this.prefPrefix = prefPrefix;
+        }
+
+        boolean isWasd() { return this != ARROWS; }
+
+        String prefKey(Layer layer, Button button) {
+            return prefPrefix + layer.prefPrefix + button.name();
+        }
+
+        boolean isFixed(Layer layer, Button button) {
+            return layer == Layer.NORMAL && (button == Button.RT || (isWasd() && button == Button.LT));
+        }
+
+        String defaultId(Layer layer, Button button) {
+            if (this == WASD_1) return wasd1DefaultId(layer, button);
+            return switch (layer) {
+                case NORMAL -> defaultNormalId(button);
+                case RT -> defaultRtId(button);
+                case LT -> switch (button) {
+                    case X -> "mouse:right";
+                    case RT -> "key:" + MOD_SHIFT + ":NONE";
+                    default -> "none";
+                };
+            };
+        }
+
+        private String wasd1DefaultId(Layer layer, Button button) {
+            return switch (layer) {
+                case NORMAL -> switch (button) {
+                    case A -> "key:0:SPACE";
+                    case B -> "key:0:R";
+                    case X -> "mouse:left";
+                    case Y -> "key:0:E";
+                    case LB -> "mouse:right";
+                    case RB -> "key:" + MOD_SHIFT + ":NONE";
+                    case LT, RT, R3 -> "none";
+                    case L3 -> "key:0:TAB";
+                    case DPAD_UP -> "key:0:1";
+                    case DPAD_DOWN -> "key:0:3";
+                    case DPAD_LEFT -> "key:0:Q";
+                    case DPAD_RIGHT -> "key:0:2";
+                    case START -> "key:0:ESC";
+                    case SELECT -> button.defaultId;
+                };
+                case RT -> switch (button) {
+                    case A -> "key:" + MOD_CTRL + ":NONE";
+                    case B -> "key:0:T";
+                    case X -> "key:0:F";
+                    case Y -> "key:0:Z";
+                    case LT -> "key:0:Q";
+                    case L3 -> "key:0:TAB";
+                    case RB, START -> button.defaultRtId;
+                    default -> "none";
+                };
+                case LT -> switch (button) {
+                    case A, B, X, Y, L3 -> wasd1DefaultId(Layer.NORMAL, button);
+                    case LB, RT -> "key:" + MOD_SHIFT + ":NONE";
+                    case RB -> "key:0:G";
+                    case DPAD_UP -> "mouse:wheel_up";
+                    case DPAD_DOWN -> "mouse:wheel_down";
+                    default -> "none";
+                };
+            };
+        }
+
+        private String defaultNormalId(Button button) {
+            if (isWasd()) {
+                return switch (button) {
+                    case A -> "key:" + MOD_SHIFT + ":NONE";
+                    case DPAD_UP -> "key:0:W";
+                    case DPAD_DOWN -> "key:0:S";
+                    case DPAD_LEFT -> "key:0:A";
+                    case DPAD_RIGHT -> "key:0:D";
+                    case LB -> "mouse:right";
+                    case RB -> "mouse:left";
+                    case START -> "key:0:ESC";
+                    default -> button.defaultId;
+                };
+            }
+            return button.defaultId;
+        }
+
+        private String defaultRtId(Button button) {
+            if (isWasd()) {
+                return switch (button) {
+                    case A -> "key:0:SPACE";
+                    case B -> "key:" + MOD_SHIFT + ":NONE";
+                    case LT -> "key:0:Q";
+                    case LB -> "key:" + MOD_CTRL + ":NONE";
+                    default -> button.defaultRtId;
+                };
+            }
+            return button.defaultRtId;
+        }
+    }
+
     enum Button {
         A("A ボタン", "mouse:left"),
         B("B ボタン", "key:0:ESC"),
         X("X ボタン", "key:0:ENTER"),
         Y("Y ボタン", "key:0:TAB"),
         LB("LB", "mouse:left"),
-        RB("RB", "mouse:right"),
+        RB("RB", "mouse:right", "ui:toggle_dpad"),
         LT("LT（左トリガー）", "key:" + MOD_ALT + ":TAB"),
         RT("RT（右トリガー）", "mouse:speed_up"),
         L3("L3（左スティック押込）", "ui:keyboard"),
@@ -26,21 +167,26 @@ final class MouseMapping {
         DPAD_DOWN("十字キー 下", "key:0:DOWN"),
         DPAD_LEFT("十字キー 左", "key:0:LEFT"),
         DPAD_RIGHT("十字キー 右", "key:0:RIGHT"),
-        START("START", "mouse:middle"),
-        SELECT("SELECT", "mouse:speed_down");
+        START("START", "mouse:middle", "ui:exit"),
+        SELECT("SELECT", "key:" + (MOD_WIN | MOD_SHIFT) + ":S");
 
         final String label;
         final String defaultId;
+        final String defaultRtId;
 
         Button(String label, String defaultId) {
-            this.label = label;
-            this.defaultId = defaultId;
+            this(label, defaultId, "none");
         }
 
-        String prefKey() { return "map_" + name(); }
+        Button(String label, String defaultId, String defaultRtId) {
+            this.label = label;
+            this.defaultId = defaultId;
+            this.defaultRtId = defaultRtId;
+        }
+
     }
 
-    enum Kind { NONE, MOUSE_BUTTON, MOUSE_SPEED_UP, MOUSE_SPEED_DOWN, MOUSE_WHEEL, KEY, KEY_TAP_HOLD_MOD, KEY_HOLD_MOD, TOGGLE_KEYBOARD }
+    enum Kind { NONE, MOUSE_BUTTON, MOUSE_SPEED_UP, MOUSE_SPEED_DOWN, MOUSE_WHEEL, KEY, KEY_TAP_HOLD_MOD, KEY_HOLD_MOD, TOGGLE_KEYBOARD, EXIT_SESSION, TOGGLE_MOUSE_PROFILE }
 
     record Action(String id, String label, Kind kind, int value, int modifiers, int hidUsage, int windowsVk) { }
     record Category(String title, List<Action> actions) { }
@@ -62,6 +208,8 @@ final class MouseMapping {
         mouse.add(register("mouse:wheel_up", "スクロール上（バックログ等）", Kind.MOUSE_WHEEL, 1, 0, 0, 0));
         mouse.add(register("mouse:wheel_down", "スクロール下", Kind.MOUSE_WHEEL, -1, 0, 0, 0));
         mouse.add(register("ui:keyboard", "キーボード表示 / 閉じる", Kind.TOGGLE_KEYBOARD, 0, 0, 0, 0));
+        mouse.add(register("ui:toggle_dpad", "マウスモード切替（十字 ⇄ WASD）", Kind.TOGGLE_MOUSE_PROFILE, 0, 0, 0, 0));
+        mouse.add(register("ui:exit", "配信・操作画面を終了（ホームへ戻る）", Kind.EXIT_SESSION, 0, 0, 0, 0));
         CATEGORIES.add(new Category("マウス操作", mouse));
 
         var common = new ArrayList<Action>();
@@ -131,54 +279,92 @@ final class MouseMapping {
         return register("key:" + modifiers + ":" + keyName, label, Kind.KEY, 0, modifiers, hidUsage, windowsVk);
     }
 
-    static List<Category> categories() { return CATEGORIES; }
+    static List<Category> categories() { return Collections.unmodifiableList(CATEGORIES); }
 
     static Action byId(String id) {
         Action found = id == null ? null : BY_ID.get(id);
         return found != null ? found : NONE;
     }
 
-    private final EnumMap<Button, Action> bindings = new EnumMap<>(Button.class);
-
-    MouseMapping(SharedPreferences settings) {
-        reload(settings);
-    }
-
-    void reload(SharedPreferences settings) {
-        for (Button button : Button.values()) {
-            String saved = settings.getString(button.prefKey(), button.defaultId);
-            bindings.put(button, byId(saved));
+    private record Bindings(Action normal, Action rt, Action lt) {
+        Action get(Layer layer) {
+            return switch (layer) {
+                case NORMAL -> normal;
+                case RT -> rt;
+                case LT -> lt;
+            };
         }
     }
 
-    Action get(Button button) {
-        Action action = bindings.get(button);
-        return action != null ? action : NONE;
+    private Profile activeProfile = Profile.ARROWS;
+    private final EnumMap<Profile, EnumMap<Button, Bindings>> bindings = new EnumMap<>(Profile.class);
+
+    MouseMapping(SharedPreferences settings) {
+        for (Profile p : Profile.values()) {
+            bindings.put(p, new EnumMap<>(Button.class));
+        }
+        reload(settings);
     }
 
-    static void save(SharedPreferences settings, Button button, Action action) {
-        settings.edit().putString(button.prefKey(), action.id()).apply();
+    static Profile loadActiveProfile(SharedPreferences settings) {
+        return settings.getBoolean(PREF_PROFILE_WASD, false) ? loadWasdPreset(settings) : Profile.ARROWS;
     }
 
-    static void applyDpadPreset(SharedPreferences settings, boolean wasd) {
-        settings.edit()
-                .putString(Button.DPAD_UP.prefKey(), wasd ? "key:0:W" : "key:0:UP")
-                .putString(Button.DPAD_DOWN.prefKey(), wasd ? "key:0:S" : "key:0:DOWN")
-                .putString(Button.DPAD_LEFT.prefKey(), wasd ? "key:0:A" : "key:0:LEFT")
-                .putString(Button.DPAD_RIGHT.prefKey(), wasd ? "key:0:D" : "key:0:RIGHT")
-                .apply();
+    static Profile loadWasdPreset(SharedPreferences settings) {
+        return settings.getBoolean(PREF_WASD_PRESET_1, true) ? Profile.WASD_1 : Profile.WASD_2;
     }
 
-    boolean isDpadPreset(boolean wasd) {
-        return get(Button.DPAD_UP).id().equals(wasd ? "key:0:W" : "key:0:UP")
-                && get(Button.DPAD_DOWN).id().equals(wasd ? "key:0:S" : "key:0:DOWN")
-                && get(Button.DPAD_LEFT).id().equals(wasd ? "key:0:A" : "key:0:LEFT")
-                && get(Button.DPAD_RIGHT).id().equals(wasd ? "key:0:D" : "key:0:RIGHT");
+    static void saveActiveProfile(SharedPreferences settings, Profile profile) {
+        var editor = settings.edit().putBoolean(PREF_PROFILE_WASD, profile.isWasd());
+        if (profile.isWasd()) editor.putBoolean(PREF_WASD_PRESET_1, profile == Profile.WASD_1);
+        editor.apply();
+    }
+
+    Profile activeProfile() {
+        return activeProfile;
+    }
+
+    void reload(SharedPreferences settings) {
+        activeProfile = loadActiveProfile(settings);
+        for (Profile profile : Profile.values()) {
+            var buttons = bindings.get(profile);
+            for (Button button : Button.values()) {
+                buttons.put(button, new Bindings(loadBinding(settings, profile, Layer.NORMAL, button),
+                        loadBinding(settings, profile, Layer.RT, button),
+                        loadBinding(settings, profile, Layer.LT, button)));
+            }
+        }
+    }
+
+    private static Action loadBinding(SharedPreferences settings, Profile profile, Layer layer, Button button) {
+        if (!layer.supports(profile) || !layer.includes(button)) return NONE;
+        String defaultId = profile.defaultId(layer, button);
+        return byId(profile.isFixed(layer, button) ? defaultId
+                : settings.getString(profile.prefKey(layer, button), defaultId));
+    }
+
+    Action get(Layer layer, Button button) {
+        return get(activeProfile, layer, button);
+    }
+
+    Action get(Profile profile, Layer layer, Button button) {
+        return bindings.get(profile).get(button).get(layer);
+    }
+
+    static void save(SharedPreferences settings, Profile profile, Layer layer, Button button, Action action) {
+        if (!layer.supports(profile) || !layer.includes(button) || profile.isFixed(layer, button)) return;
+        settings.edit().putString(profile.prefKey(layer, button), action.id()).apply();
     }
 
     static void resetDefaults(SharedPreferences settings) {
         var editor = settings.edit();
-        for (Button button : Button.values()) editor.remove(button.prefKey());
+        editor.remove(PREF_PROFILE_WASD);
+        editor.remove(PREF_WASD_PRESET_1);
+        for (Profile profile : Profile.values()) {
+            for (Layer layer : Layer.values()) {
+                for (Button button : Button.values()) editor.remove(profile.prefKey(layer, button));
+            }
+        }
         editor.apply();
     }
 }

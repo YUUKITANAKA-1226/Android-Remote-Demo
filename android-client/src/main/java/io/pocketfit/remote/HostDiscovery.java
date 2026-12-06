@@ -17,7 +17,6 @@ import java.util.Comparator;
 import java.util.LinkedHashMap;
 import java.util.LinkedHashSet;
 import java.util.List;
-import java.util.Locale;
 import java.util.function.Consumer;
 
 final class HostDiscovery {
@@ -64,11 +63,14 @@ final class HostDiscovery {
         try { targets.add(InetAddress.getByName("255.255.255.255")); }
         catch (IOException ignored) { }
         try {
-            for (NetworkInterface nic : Collections.list(NetworkInterface.getNetworkInterfaces())) {
-                if (!nic.isUp() || nic.isLoopback()) continue;
-                for (InterfaceAddress item : nic.getInterfaceAddresses()) {
-                    InetAddress broadcast = item.getBroadcast();
-                    if (broadcast instanceof Inet4Address) targets.add(broadcast);
+            var nics = NetworkInterface.getNetworkInterfaces();
+            if (nics != null) {
+                for (NetworkInterface nic : Collections.list(nics)) {
+                    if (!nic.isUp() || nic.isLoopback()) continue;
+                    for (InterfaceAddress item : nic.getInterfaceAddresses()) {
+                        InetAddress broadcast = item.getBroadcast();
+                        if (broadcast instanceof Inet4Address) targets.add(broadcast);
+                    }
                 }
             }
         } catch (IOException ignored) { }
@@ -80,17 +82,11 @@ final class HostDiscovery {
         if (fields.length != 5 || !fields[0].equals("PFR-HOST1")) return null;
         String name = fields[1].replaceAll("[\\p{Cntrl}]", "").trim();
         String address = fields[2].trim();
-        String sha = fields[4].replaceAll("[\\s:]", "").toLowerCase(Locale.ROOT);
+        String sha = Wire.normalizeFingerprint(fields[4]);
         int port;
         try { port = Integer.parseInt(fields[3].trim()); }
         catch (NumberFormatException ignored) { return null; }
-        if (name.isEmpty() || !validIp(address) || port != 47990 || !sha.matches("[0-9a-f]{64}")) return null;
+        if (name.isEmpty() || !Wire.validIp(address) || port != Wire.STREAM_PORT || !sha.matches("[0-9a-f]{64}")) return null;
         return new FoundHost(name, address, port, sha);
-    }
-
-    private static boolean validIp(String value) {
-        if (!value.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) return false;
-        for (String part : value.split("\\.")) if (Integer.parseInt(part) > 255) return false;
-        return true;
     }
 }

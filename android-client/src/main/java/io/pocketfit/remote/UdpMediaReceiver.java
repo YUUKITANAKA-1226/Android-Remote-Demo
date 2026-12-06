@@ -26,24 +26,31 @@ final class UdpMediaReceiver implements AutoCloseable {
     private static final int SHARD_PAYLOAD_BYTES = 1280;
     private static final int HEADER_BYTES = 16; // 8B sessionId + 8B nonceCounter
     private static final int TAG_BYTES = 16;
-    private static final int MAX_FRAME_BYTES = 4 * 1024 * 1024;
+    private static final int GCM_TAG_BITS = 128;
+    private static final int REPLAY_WINDOW = 256;
+    private static final int VIDEO_HEADER_BYTES = 15;
+    private static final int AUDIO_HEADER_BYTES = 5;
+    private static final int RECV_BUFFER_BYTES = 1024 * 1024;
+    private static final long HELLO_BURST_INTERVAL_MS = 50;
     private static final int KIND_HELLO = 1;
     private static final int KIND_AUDIO = 2;
     private static final int KIND_VIDEO_DATA = 3;
     private static final int KIND_VIDEO_FEC = 4;
-    private static final long REORDER_GRACE_MS = 18;
+    private static final long MAX_REORDER_GRACE_MS = 18;
+    private static final long MIN_REORDER_GRACE_MS = 5;
     private static final long KEEPALIVE_MS = 2_000;
 
     record Config(int port, byte[] sessionId, byte[] key) {
         static Config parse(String tokenValue) throws IOException {
             String[] parts = tokenValue.split(":");
             if (parts.length != 3) throw new IOException("UDP設定の形式が無効です");
-            int port = Integer.parseInt(parts[0]);
+            int port;
+            try { port = Integer.parseInt(parts[0]); }
+            catch (NumberFormatException error) { throw new IOException("UDPポートが無効です", error); }
             if (port < 1024 || port > 65535) throw new IOException("UDPポートが無効です");
             String hex = parts[1];
             if (hex.length() != 16 || !hex.matches("[0-9a-fA-F]{16}")) throw new IOException("UDPセッションIDが無効です");
-            byte[] sid = new byte[8];
-            for (int i = 0; i < 8; i++) sid[i] = (byte) Integer.parseInt(hex.substring(i * 2, i * 2 + 2), 16);
+            byte[] sid = Wire.hexBytes(hex);
             byte[] key;
             try {
                 // Accept both URL-safe Base64 (v1.3.2+) and standard Base64 (v1.3.0-1.3.1).
@@ -59,6 +66,7 @@ final class UdpMediaReceiver implements AutoCloseable {
 
     private final InetAddress hostAddress;
     private final Config config;
+    private final long reorderGraceMs;
     private final SecretKeySpec secretKey;
     private final StreamMedia media;
     private final Supplier<Float> volumeSupplier;
@@ -67,7 +75,7 @@ final class UdpMediaReceiver implements AutoCloseable {
     private final AtomicLong receivedBytes = new AtomicLong();
     private final AtomicLong receivedFrames = new AtomicLong();
     private final AtomicLong fecRecovered = new AtomicLong();
-    private final long[] seenHostCounters = new long[256];
+    private final long[] seenHostCounters = new long[REPLAY_WINDOW];
     private final TreeMap<Long, VideoFrame> activeFrames = new TreeMap<>();
     private final byte[] audioScratch = new byte[4096];
     private volatile DatagramSocket socket;
@@ -80,11 +88,12 @@ final class UdpMediaReceiver implements AutoCloseable {
     private long lastDeliveredFrameId = 0;
     private byte[] assembledFrame = new byte[256 * 1024];
 
-    UdpMediaReceiver(String hostIp, Config config, StreamMedia media,
+    UdpMediaReceiver(String hostIp, Config config, int fps, StreamMedia media,
                      Supplier<Float> volumeSupplier, Runnable onPacketLoss,
                      Consumer<IOException> onFatalError) throws IOException {
         this.hostAddress = InetAddress.getByName(hostIp);
         this.config = config;
+        this.reorderGraceMs = Math.max(MIN_REORDER_GRACE_MS, Math.min(MAX_REORDER_GRACE_MS, 600L / Math.max(1, fps)));
         this.secretKey = new SecretKeySpec(config.key(), "AES");
         this.media = media;
         this.volumeSupplier = volumeSupplier;
@@ -110,21 +119,20 @@ final class UdpMediaReceiver implements AutoCloseable {
         try (var udp = new DatagramSocket()) {
             socket = udp;
             if (closed) return;
-            udp.setReceiveBufferSize(1024 * 1024);
-            udp.setSoTimeout(20);
+            udp.setReceiveBufferSize(RECV_BUFFER_BYTES);
+            udp.setSoTimeout((int) reorderGraceMs);
 
             Cipher encryptCipher = Cipher.getInstance("AES/GCM/NoPadding");
             Cipher decryptCipher = Cipher.getInstance("AES/GCM/NoPadding");
 
             // Send initial hello burst to open NAT/firewall return path and notify host immediately.
             sendHello(udp, encryptCipher);
-            long nextHelloAt = SystemClock.elapsedRealtime() + 50;
+            long nextHelloAt = SystemClock.elapsedRealtime() + HELLO_BURST_INTERVAL_MS;
             int burstRemaining = 2;
 
             byte[] recvBuf = new byte[2048];
             byte[] plainBuf = new byte[2048];
-            byte[] nonce = new byte[12];
-            System.arraycopy(config.sessionId(), 0, nonce, 0, 4);
+            byte[] nonce = newNonceBuffer();
             var packet = new DatagramPacket(recvBuf, recvBuf.length);
 
             while (!closed) {
@@ -133,7 +141,7 @@ final class UdpMediaReceiver implements AutoCloseable {
                     sendHello(udp, encryptCipher);
                     if (burstRemaining > 0) {
                         burstRemaining--;
-                        nextHelloAt = now + 50;
+                        nextHelloAt = now + HELLO_BURST_INTERVAL_MS;
                     } else {
                         nextHelloAt = now + KEEPALIVE_MS;
                     }
@@ -155,14 +163,14 @@ final class UdpMediaReceiver implements AutoCloseable {
                 long counter = readBe64(recvBuf, 8);
                 // Host counters must have MSB cleared (> 0) and pass sliding 256-packet replay window.
                 if (counter <= 0) continue;
-                if (maxHostCounter > 256 && counter <= maxHostCounter - 256) continue;
-                int slot = (int) (counter & 255);
+                if (maxHostCounter > REPLAY_WINDOW && counter <= maxHostCounter - REPLAY_WINDOW) continue;
+                int slot = (int) (counter & (REPLAY_WINDOW - 1));
                 if (seenHostCounters[slot] == counter) continue;
 
                 System.arraycopy(recvBuf, 8, nonce, 4, 8);
                 int plainLen;
                 try {
-                    decryptCipher.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(128, nonce));
+                    decryptCipher.init(Cipher.DECRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, nonce));
                     decryptCipher.updateAAD(recvBuf, 0, HEADER_BYTES);
                     plainLen = decryptCipher.doFinal(recvBuf, HEADER_BYTES, packetLen - HEADER_BYTES, plainBuf, 0);
                 } catch (Exception authError) {
@@ -206,11 +214,10 @@ final class UdpMediaReceiver implements AutoCloseable {
             System.arraycopy(config.sessionId(), 0, out, 0, 8);
             writeBe64(out, 8, counter);
 
-            byte[] nonce = new byte[12];
-            System.arraycopy(config.sessionId(), 0, nonce, 0, 4);
+            byte[] nonce = newNonceBuffer();
             System.arraycopy(out, 8, nonce, 4, 8);
 
-            encryptCipher.init(Cipher.ENCRYPT_MODE, secretKey, new GCMParameterSpec(128, nonce));
+            encryptCipher.init(Cipher.ENCRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, nonce));
             encryptCipher.updateAAD(out, 0, HEADER_BYTES);
             byte[] plain = { (byte) KIND_HELLO };
             encryptCipher.doFinal(plain, 0, 1, out, HEADER_BYTES);
@@ -221,27 +228,33 @@ final class UdpMediaReceiver implements AutoCloseable {
         }
     }
 
+    private byte[] newNonceBuffer() {
+        byte[] nonce = new byte[12];
+        System.arraycopy(config.sessionId(), 0, nonce, 0, 4);
+        return nonce;
+    }
+
     private void handleAudio(byte[] plain, int plainLen) throws IOException {
-        if (plainLen < 6) return;
+        if (plainLen <= AUDIO_HEADER_BYTES) return;
         long seq = readBe32(plain, 1);
         if (lastAudioSeq >= 0 && seq <= lastAudioSeq && (lastAudioSeq - seq) < 0x8000_0000L) return;
         lastAudioSeq = seq;
-        int audioLen = plainLen - 5;
+        int audioLen = plainLen - AUDIO_HEADER_BYTES;
         if (audioLen > audioScratch.length) return;
-        System.arraycopy(plain, 5, audioScratch, 0, audioLen);
+        System.arraycopy(plain, AUDIO_HEADER_BYTES, audioScratch, 0, audioLen);
         media.audio(audioScratch, audioLen, volumeSupplier.get());
     }
 
     private void handleVideo(int kind, byte[] plain, int plainLen, long now) throws IOException {
-        if (plainLen < 15) return;
+        if (plainLen < VIDEO_HEADER_BYTES) return;
         long frameId = readBe32(plain, 1);
         int index = readBe16(plain, 5);
         int totalShards = readBe16(plain, 7);
         int fecGroupSize = readBe16(plain, 9);
         int frameTotalLen = (int) readBe32(plain, 11);
-        int payloadLen = plainLen - 15;
+        int payloadLen = plainLen - VIDEO_HEADER_BYTES;
 
-        if (totalShards <= 0 || fecGroupSize <= 0 || frameTotalLen <= 0 || frameTotalLen > MAX_FRAME_BYTES) return;
+        if (totalShards <= 0 || fecGroupSize <= 0 || frameTotalLen <= 0 || frameTotalLen > Wire.MAX_FRAME_BYTES) return;
         int expectedShards = (frameTotalLen + SHARD_PAYLOAD_BYTES - 1) / SHARD_PAYLOAD_BYTES;
         if (totalShards != expectedShards) return;
         if (frameId <= lastDeliveredFrameId && (lastDeliveredFrameId - frameId) < 0x8000_0000L) return;
@@ -250,6 +263,8 @@ final class UdpMediaReceiver implements AutoCloseable {
         if (frame == null) {
             frame = new VideoFrame(frameId, totalShards, fecGroupSize, frameTotalLen, now);
             activeFrames.put(frameId, frame);
+        } else if (frame.totalShards != totalShards || frame.fecGroupSize != fecGroupSize || frame.totalLen != frameTotalLen) {
+            return;
         }
 
         int numGroups = (totalShards + fecGroupSize - 1) / fecGroupSize;
@@ -257,12 +272,12 @@ final class UdpMediaReceiver implements AutoCloseable {
             if (index >= totalShards) return;
             int expectedLen = Math.min(SHARD_PAYLOAD_BYTES, frameTotalLen - index * SHARD_PAYLOAD_BYTES);
             if (payloadLen != expectedLen) return;
-            if (frame.putData(index, plain, 15, payloadLen)) {
+            if (frame.putData(index, plain, VIDEO_HEADER_BYTES, payloadLen)) {
                 tryRecoverGroup(frame, index % numGroups, numGroups);
             }
         } else {
             if (index >= numGroups || payloadLen != SHARD_PAYLOAD_BYTES) return;
-            if (frame.putParity(index, plain, 15, payloadLen)) {
+            if (frame.putParity(index, plain, VIDEO_HEADER_BYTES, payloadLen)) {
                 tryRecoverGroup(frame, index, numGroups);
             }
         }
@@ -306,11 +321,10 @@ final class UdpMediaReceiver implements AutoCloseable {
                 if (lastDeliveredFrameId > 0 && first.frameId > lastDeliveredFrameId + 1) {
                     // One or more whole frames were completely lost (zero shards arrived).
                     // Wait briefly in case an earlier frame is still in flight; otherwise mark loss so we wait for a clean keyframe.
-                    if ((now - first.createdAtMs) < REORDER_GRACE_MS && activeFrames.size() <= 2) {
+                    if ((now - first.createdAtMs) < reorderGraceMs && activeFrames.size() <= 2) {
                         break;
                     }
-                    media.markPacketLoss();
-                    onPacketLoss.run();
+                    notifyPacketLoss();
                 }
                 activeFrames.pollFirstEntry();
                 deliverFrame(first);
@@ -318,18 +332,22 @@ final class UdpMediaReceiver implements AutoCloseable {
             }
             // Wait briefly for slight Wi-Fi packet reordering before declaring packet loss.
             boolean hasNewer = activeFrames.size() > 1;
-            boolean expired = hasNewer && ((now - first.createdAtMs) >= REORDER_GRACE_MS || activeFrames.size() > 3);
+            boolean expired = hasNewer && ((now - first.createdAtMs) >= reorderGraceMs || activeFrames.size() > 3);
             if (!expired) break;
             activeFrames.pollFirstEntry();
             lastDeliveredFrameId = first.frameId;
-            media.markPacketLoss();
-            onPacketLoss.run();
+            notifyPacketLoss();
         }
+    }
+
+    private void notifyPacketLoss() {
+        media.markPacketLoss();
+        if (onPacketLoss != null) onPacketLoss.run();
     }
 
     private void deliverFrame(VideoFrame frame) throws IOException {
         if (assembledFrame.length < frame.totalLen) {
-            assembledFrame = new byte[Math.min(MAX_FRAME_BYTES, Math.max(frame.totalLen, assembledFrame.length * 2))];
+            assembledFrame = new byte[Math.min(Wire.MAX_FRAME_BYTES, Math.max(frame.totalLen, assembledFrame.length * 2))];
         }
         for (int s = 0; s < frame.totalShards; s++) {
             byte[] shard = frame.shards[s];
@@ -393,19 +411,20 @@ final class UdpMediaReceiver implements AutoCloseable {
         }
 
         boolean putData(int shardIdx, byte[] src, int off, int len) {
-            if (shards[shardIdx] != null) return false;
-            byte[] copy = new byte[len];
-            System.arraycopy(src, off, copy, 0, len);
-            shards[shardIdx] = copy;
+            if (!putSlot(shards, shardIdx, src, off, len)) return false;
             receivedShards++;
             return true;
         }
 
         boolean putParity(int groupIdx, byte[] src, int off, int len) {
-            if (parity[groupIdx] != null) return false;
+            return putSlot(parity, groupIdx, src, off, len);
+        }
+
+        private static boolean putSlot(byte[][] slots, int idx, byte[] src, int off, int len) {
+            if (slots[idx] != null) return false;
             byte[] copy = new byte[len];
             System.arraycopy(src, off, copy, 0, len);
-            parity[groupIdx] = copy;
+            slots[idx] = copy;
             return true;
         }
 

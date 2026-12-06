@@ -1,12 +1,10 @@
-using System.Buffers.Binary;
 using System.Collections.Concurrent;
 using System.Diagnostics;
 using PocketFit.Hosting;
 
 internal static class VideoCapture
 {
-    private static readonly ConcurrentDictionary<string, bool> DdaSupportCache = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly byte[] StartCode = [0, 0, 0, 1];
+    private static readonly ConcurrentDictionary<string, bool> FilterSupportCache = new(StringComparer.OrdinalIgnoreCase);
 
     public static (int Width, int Height) Fit(int width, int height, int limit)
     {
@@ -31,13 +29,13 @@ internal static class VideoCapture
     }
 
     public static Task<bool> SupportsHevcAsync(string ffmpeg) =>
-        ProbeEncoderAsync(ffmpeg, "hevc_nvenc", "flv", (s, cb, ct) => ReadFlvFrames(s, cb, ct, hevc: true));
+        ProbeEncoderAsync(ffmpeg, "hevc_nvenc", "flv", (s, cb, ct) => VideoStreamDemuxer.ReadFlvFrames(s, cb, ct, hevc: true));
 
     public static Task<bool> SupportsAv1Async(string ffmpeg) =>
-        ProbeEncoderAsync(ffmpeg, "av1_nvenc", "ivf", ReadIvfFrames);
+        ProbeEncoderAsync(ffmpeg, "av1_nvenc", "ivf", VideoStreamDemuxer.ReadIvfFrames);
 
     private static async Task<bool> ProbeEncoderAsync(string ffmpeg, string videoEncoder, string format,
-        Func<Stream, Func<byte[], ValueTask>, CancellationToken, Task> readFrames)
+        Func<Stream, Func<byte[], bool, ValueTask>, CancellationToken, Task> readFrames)
     {
         try
         {
@@ -47,7 +45,7 @@ internal static class VideoCapture
             try
             {
                 bool frameProduced = false;
-                await readFrames(process.StandardOutput.BaseStream, _ =>
+                await readFrames(process.StandardOutput.BaseStream, (_, _) =>
                 {
                     frameProduced = true;
                     return ValueTask.CompletedTask;
@@ -63,13 +61,17 @@ internal static class VideoCapture
         }
     }
 
-    public static async Task<bool> SupportsDdaGrabAsync(string ffmpeg, CancellationToken token)
+    public static Task<bool> SupportsDdaGrabAsync(string ffmpeg, CancellationToken token) =>
+        SupportsFilterAsync(ffmpeg, "ddagrab", token);
+
+    public static async Task<bool> SupportsFilterAsync(string ffmpeg, string filterName, CancellationToken token)
     {
-        if (DdaSupportCache.TryGetValue(ffmpeg, out bool cached)) return cached;
+        string key = $"{ffmpeg}|{filterName}";
+        if (FilterSupportCache.TryGetValue(key, out bool cached)) return cached;
         try
         {
-            bool supported = await HasCapabilityAsync(ffmpeg, "-filters", "ddagrab", token);
-            DdaSupportCache[ffmpeg] = supported;
+            bool supported = await HasCapabilityAsync(ffmpeg, "-filters", filterName, token);
+            FilterSupportCache[key] = supported;
             return supported;
         }
         catch (Exception ex) when (ex is System.ComponentModel.Win32Exception or IOException or OperationCanceledException)
@@ -77,6 +79,14 @@ internal static class VideoCapture
             return false;
         }
     }
+
+    public static string? GetGpuScaleFilterName(string encoder, DxgiMonitor target) => encoder switch
+    {
+        "nvenc" when target.IsNvidia => "scale_d3d11",
+        "qsv" when target.IsIntel => "vpp_qsv",
+        "amf" when target.IsAmd => "vpp_amf",
+        _ => null
+    };
 
     private static async Task<bool> HasCapabilityAsync(string ffmpeg, string listing, string name, CancellationToken token)
     {
@@ -97,13 +107,25 @@ internal static class VideoCapture
         (int Width, int Height) desktop, (int Width, int Height) size, int fps, int bitrate, Action<string> log,
         string? desktopName = null, VideoCodec codec = VideoCodec.H264)
     {
-        bool zeroCopy = allowZeroCopy && size == desktop && encoder == "nvenc" && target.IsNvidia;
-        // Poll more often for 60 fps sessions so short DXGI waits do not lower the output cadence.
-        // Normalize the frame rate on hardware frames, before any download or scaling.
+        bool nativeZeroCopy = allowZeroCopy && size == desktop && encoder == "nvenc" && target.IsNvidia;
+        string? gpuScaleStep = allowZeroCopy && size != desktop
+            ? encoder switch
+            {
+                "nvenc" when target.IsNvidia => $",scale_d3d11=width={size.Width}:height={size.Height}:format=nv12",
+                "qsv" when target.IsIntel => $",hwmap=derive_device=qsv,vpp_qsv=w={size.Width}:h={size.Height}:format=nv12",
+                "amf" when target.IsAmd => $",hwmap=derive_device=amf,vpp_amf=w={size.Width}:h={size.Height}:format=nv12",
+                _ => null
+            }
+            : null;
+        // Poll slightly faster at 60 fps so short DXGI waits do not lower cadence, and always apply
+        // the hardware fps filter so ddagrab never bursts above the requested frame rate (e.g. 120 fps).
         int captureFps = fps == 60 ? 90 : fps;
-        string filterGraph = $"ddagrab=output_idx={target.OutputIndex}:framerate={captureFps}:draw_mouse=1:dup_frames=1:output_fmt=bgra";
-        if (captureFps != fps) filterGraph += $",fps={fps}";
-        if (!zeroCopy)
+        string filterGraph = $"ddagrab=output_idx={target.OutputIndex}:framerate={captureFps}:draw_mouse=1:dup_frames=1:output_fmt=bgra,fps={fps}";
+        if (gpuScaleStep != null)
+        {
+            filterGraph += gpuScaleStep;
+        }
+        else if (!nativeZeroCopy)
         {
             string scaleStep = size == desktop ? "" : $"scale={size.Width}:{size.Height}:flags=fast_bilinear,";
             string pixelTail = encoder == "nvenc" ? "format=nv12,setsar=1" : "setsar=1,format=yuv420p";
@@ -181,191 +203,13 @@ internal static class VideoCapture
         }
     }
 
-    public static async Task ReadIvfFrames(Stream source, Func<byte[], ValueTask> send, CancellationToken token)
-    {
-        var header = new byte[32];
-        if (!await ReadExactOrEofAsync(source, header, token)) return;
-        if (header[0] != (byte)'D' || header[1] != (byte)'K' || header[2] != (byte)'I' || header[3] != (byte)'F')
-            throw new IOException("Invalid IVF stream header.");
-        int headerSize = BinaryPrimitives.ReadUInt16LittleEndian(header.AsSpan(6));
-        if (headerSize > 32 && headerSize <= 256)
-            await source.ReadExactlyAsync(new byte[headerSize - 32], token);
-
-        var frameHeader = new byte[12];
-        while (await ReadExactOrEofAsync(source, frameHeader, token))
-        {
-            int frameSize = BinaryPrimitives.ReadInt32LittleEndian(frameHeader.AsSpan(0));
-            if (frameSize <= 0 || frameSize > Wire.MaxFrame)
-                throw new IOException("Encoded AV1 frame exceeded the transport limit.");
-            var frame = new byte[frameSize];
-            await source.ReadExactlyAsync(frame, token);
-            await send(frame);
-        }
-    }
-
-    private static Process Start(string executable, IEnumerable<string> arguments, bool captureErrors = false)
+    private static Process Start(string executable, IEnumerable<string> arguments)
     {
         var info = new ProcessStartInfo(executable)
         {
-            RedirectStandardOutput = true, RedirectStandardError = captureErrors, UseShellExecute = false, CreateNoWindow = true
+            RedirectStandardOutput = true, UseShellExecute = false, CreateNoWindow = true
         };
         foreach (var argument in arguments) info.ArgumentList.Add(argument);
         return Process.Start(info) ?? throw new InvalidOperationException("Could not start FFmpeg.");
-    }
-
-    public static async Task ReadFlvFrames(Stream source, Func<byte[], ValueTask> send, CancellationToken token, bool hevc = false)
-    {
-        var flvHeader = new byte[9];
-        if (!await ReadExactOrEofAsync(source, flvHeader, token)) return;
-        if (flvHeader[0] != (byte)'F' || flvHeader[1] != (byte)'L' || flvHeader[2] != (byte)'V')
-            throw new IOException("Invalid FLV stream header.");
-        uint dataOffset = BinaryPrimitives.ReadUInt32BigEndian(flvHeader.AsSpan(5));
-        if (dataOffset > 9 && dataOffset <= 1024)
-            await source.ReadExactlyAsync(new byte[dataOffset - 9], token);
-        var prevSize = new byte[4];
-        if (!await ReadExactOrEofAsync(source, prevSize, token)) return;
-
-        var tagHeader = new byte[11];
-        var payload = new byte[64 * 1024];
-        byte[] parameterSets = [];
-        int nalLengthSize = 4;
-        using var annexB = new MemoryStream(64 * 1024);
-
-        while (await ReadExactOrEofAsync(source, tagHeader, token))
-        {
-            byte tagType = tagHeader[0];
-            int dataSize = (tagHeader[1] << 16) | (tagHeader[2] << 8) | tagHeader[3];
-            if (dataSize < 0 || dataSize > Wire.MaxFrame)
-                throw new IOException("Encoded frame exceeded the transport limit.");
-
-            if (payload.Length < dataSize) Array.Resize(ref payload, Math.Max(dataSize, payload.Length * 2));
-            if (dataSize > 0) await source.ReadExactlyAsync(payload.AsMemory(0, dataSize), token);
-            await source.ReadExactlyAsync(prevSize, token);
-
-            if (tagType != 9 || dataSize < 5) continue;
-            int frameType = (payload[0] >> 4) & 7;
-            bool enhanced = (payload[0] & 0x80) != 0;
-            if (hevc ? !enhanced || !payload.AsSpan(1, 4).SequenceEqual("hvc1"u8) : enhanced || (payload[0] & 0x0F) != 7)
-                continue;
-
-            int packetType = hevc ? payload[0] & 0x0F : payload[1];
-            if (packetType == 0)
-            {
-                var config = payload.AsSpan(5, dataSize - 5);
-                parameterSets = hevc ? ParseHevcConfig(config, out nalLengthSize) : ParseAvcConfig(config, out nalLengthSize);
-                continue;
-            }
-            if (packetType != 1 && !(hevc && packetType == 3)) continue;
-
-            annexB.SetLength(0);
-            if (frameType == 1 && parameterSets.Length > 0) annexB.Write(parameterSets);
-
-            // Enhanced FLV CodedFrames carries a composition offset, while CodedFramesX omits it.
-            int pos = hevc && packetType == 1 ? 8 : 5;
-            while (pos + nalLengthSize <= dataSize)
-            {
-                int nalLen = ReadBigEndianInt(payload, pos, nalLengthSize);
-                pos += nalLengthSize;
-                if (nalLen < (hevc ? 2 : 1) || nalLen > dataSize - pos) break;
-                int nalType = hevc ? (payload[pos] >> 1) & 63 : payload[pos] & 31;
-                if (nalType != (hevc ? 35 : 9))
-                {
-                    annexB.Write(StartCode);
-                    annexB.Write(payload, pos, nalLen);
-                }
-                pos += nalLen;
-            }
-
-            if (annexB.Length > 0)
-            {
-                if (annexB.Length > Wire.MaxFrame)
-                    throw new IOException("Encoded frame exceeded the transport limit.");
-                await send(annexB.ToArray());
-            }
-        }
-    }
-
-    private static byte[] ParseHevcConfig(ReadOnlySpan<byte> config, out int nalLengthSize)
-    {
-        if (config.Length < 23 || config[0] != 1) throw new IOException("Invalid HEVC decoder configuration.");
-
-        nalLengthSize = (config[21] & 3) + 1;
-        int pos = 23;
-        using var annexB = new MemoryStream();
-        for (int array = 0; array < config[22]; array++)
-        {
-            if (config.Length - pos < 3) throw new IOException("Truncated HEVC configuration array.");
-            int nalType = config[pos++] & 63;
-            int count = BinaryPrimitives.ReadUInt16BigEndian(config.Slice(pos, 2));
-            pos += 2;
-            for (int i = 0; i < count; i++)
-            {
-                if (config.Length - pos < 2) throw new IOException("Truncated HEVC configuration NAL length.");
-                int length = BinaryPrimitives.ReadUInt16BigEndian(config.Slice(pos, 2));
-                pos += 2;
-                if (length < 2 || length > config.Length - pos) throw new IOException("Invalid HEVC configuration NAL.");
-                if (nalType is 32 or 33 or 34)
-                {
-                    annexB.Write(StartCode);
-                    annexB.Write(config.Slice(pos, length));
-                }
-                pos += length;
-            }
-        }
-        return annexB.ToArray();
-    }
-
-    private static byte[] ParseAvcConfig(ReadOnlySpan<byte> config, out int nalLengthSize)
-    {
-        nalLengthSize = 4;
-        if (config.Length < 7) return [];
-        nalLengthSize = (config[4] & 0x03) + 1;
-        using var ms = new MemoryStream(128);
-        int pos = 6;
-        int numSps = config[5] & 0x1F;
-        for (int i = 0; i < numSps && pos + 2 <= config.Length; i++)
-        {
-            int len = BinaryPrimitives.ReadUInt16BigEndian(config.Slice(pos, 2));
-            pos += 2;
-            if (pos + len > config.Length) return ms.ToArray();
-            ms.Write(StartCode);
-            ms.Write(config.Slice(pos, len));
-            pos += len;
-        }
-        if (pos >= config.Length) return ms.ToArray();
-        int numPps = config[pos++];
-        for (int i = 0; i < numPps && pos + 2 <= config.Length; i++)
-        {
-            int len = BinaryPrimitives.ReadUInt16BigEndian(config.Slice(pos, 2));
-            pos += 2;
-            if (pos + len > config.Length) return ms.ToArray();
-            ms.Write(StartCode);
-            ms.Write(config.Slice(pos, len));
-            pos += len;
-        }
-        return ms.ToArray();
-    }
-
-    private static int ReadBigEndianInt(byte[] buffer, int offset, int length)
-    {
-        int value = 0;
-        for (int i = 0; i < length; i++) value = (value << 8) | buffer[offset + i];
-        return value;
-    }
-
-    private static async ValueTask<bool> ReadExactOrEofAsync(Stream stream, byte[] buffer, CancellationToken token)
-    {
-        int total = 0;
-        while (total < buffer.Length)
-        {
-            int read = await stream.ReadAsync(buffer.AsMemory(total, buffer.Length - total), token);
-            if (read == 0)
-            {
-                if (total == 0) return false;
-                throw new EndOfStreamException();
-            }
-            total += read;
-        }
-        return true;
     }
 }

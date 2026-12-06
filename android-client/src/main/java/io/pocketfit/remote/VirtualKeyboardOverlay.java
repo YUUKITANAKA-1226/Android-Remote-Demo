@@ -22,16 +22,33 @@ final class VirtualKeyboardOverlay {
         void sendKeyTap(byte modifiers, byte hidUsage, byte windowsVk);
     }
 
-    private static final int BG_PANEL = 0xe8141d26;
-    private static final int KEY_BG = 0xff253342;
-    private static final int KEY_SPECIAL_BG = 0xff2f4154;
-    private static final int KEY_ACTIVE_BG = 0xff3b6b61;
-    private static final int KEY_FOCUS_BG = 0xff82e3c2;
-    private static final int TEXT_LIGHT = 0xffeff4f9;
-    private static final int TEXT_MUTED = 0xffb2c1cf;
+    private static final int BG_PANEL = 0x30101820;
+    private static final int KEY_BG = 0x42182430;
+    private static final int KEY_SPECIAL_BG = 0x52223242;
+    private static final int KEY_ACTIVE_BG = 0x883b6b61;
+    private static final int KEY_FOCUS_BG = 0xb882e3c2;
+    private static final int KEY_BORDER = 0x44ffffff;
+    private static final int TEXT_LIGHT = 0xfff4f8fc;
+    private static final int TEXT_MUTED = 0xe6d6e2ee;
+    private static final int TEXT_RT_HINT = 0xff82e3c2;
     private static final int TEXT_DARK = 0xff111820;
     private static final long REPEAT_INITIAL_MS = 260;
     private static final long REPEAT_STEP_MS = 95;
+    private static final int HID_ENTER = 0x28, VK_ENTER = 0x0D;
+    private static final int HID_ESC = 0x29, VK_ESC = 0x1B;
+    private static final int HID_BS = 0x2A, VK_BS = 0x08;
+    private static final int HID_TAB = 0x2B, VK_TAB = 0x09;
+    private static final int HID_SPACE = 0x2C, VK_SPACE = 0x20;
+    private static final int HID_IME = 0x35, VK_IME = 0xF3;
+    private static final int HID_HOME = 0x4A, VK_HOME = 0x24;
+    private static final int HID_DEL = 0x4C, VK_DEL = 0x2E;
+    private static final int HID_END = 0x4D, VK_END = 0x23;
+    private static final int HID_RIGHT = 0x4F, VK_RIGHT = 0x27;
+    private static final int HID_LEFT = 0x50, VK_LEFT = 0x25;
+    private static final int HID_DOWN = 0x51, VK_DOWN = 0x28;
+    private static final int HID_UP = 0x52, VK_UP = 0x26;
+    private static final int HID_HENKAN = 0x8A, VK_HENKAN = 0x1C;
+    private static final int HID_MUHENKAN = 0x8B, VK_MUHENKAN = 0x1D;
 
     private enum KeyRole { CHAR, MOD_SHIFT, MOD_CTRL, MOD_ALT, CLOSE }
 
@@ -106,12 +123,12 @@ final class VirtualKeyboardOverlay {
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final FrameLayout container;
     private final List<TextView[]> keyViews = new ArrayList<>();
+    private final List<GradientDrawable[]> keyBackgrounds = new ArrayList<>();
     private final TextView statusBar;
     private boolean visible;
     private int focusRow = 2;
     private int focusCol = 4; // 'g' (center)
     private boolean shiftOn, ctrlOn, altOn;
-    private boolean ignoreInitialL3Up;
     private boolean ltDigitalHeld, ltAnalogHeld, rtDigitalHeld, rtAnalogHeld;
     private int repeatDx, repeatDy;
     private int stickDirX, stickDirY, hatDirX, hatDirY;
@@ -119,7 +136,7 @@ final class VirtualKeyboardOverlay {
     private final Runnable repeatMoveTask = new Runnable() {
         @Override public void run() {
             if (!visible || (repeatDx == 0 && repeatDy == 0)) return;
-            moveFocus(repeatDx, repeatDy);
+            applyDirection(repeatDx, repeatDy);
             handler.postDelayed(this, REPEAT_STEP_MS);
         }
     };
@@ -142,6 +159,7 @@ final class VirtualKeyboardOverlay {
         statusBar = new TextView(context);
         statusBar.setTextSize(11);
         statusBar.setTextColor(TEXT_MUTED);
+        statusBar.setShadowLayer(2f, 0f, 1f, 0xcc000000);
         statusBar.setGravity(Gravity.CENTER_HORIZONTAL);
         statusBar.setPadding(dp(4), 0, dp(4), dp(4));
         panel.addView(statusBar, new LinearLayout.LayoutParams(-1, -2));
@@ -151,6 +169,7 @@ final class VirtualKeyboardOverlay {
             rowLayout.setOrientation(LinearLayout.HORIZONTAL);
             KeyDef[] defs = LAYOUT[r];
             TextView[] views = new TextView[defs.length];
+            GradientDrawable[] bgs = new GradientDrawable[defs.length];
             for (int c = 0; c < defs.length; c++) {
                 final int row = r, col = c;
                 var keyView = new TextView(context);
@@ -158,6 +177,8 @@ final class VirtualKeyboardOverlay {
                 keyView.setTextSize(defs[c].normalLabel.length() > 2 ? 12 : 14);
                 keyView.setTypeface(Typeface.DEFAULT_BOLD);
                 keyView.setSingleLine(true);
+                var keyBg = roundRect(KEY_BG, 7, KEY_BORDER, 1);
+                keyView.setBackground(keyBg);
                 keyView.setOnClickListener(v -> {
                     focusRow = row;
                     focusCol = col;
@@ -168,8 +189,10 @@ final class VirtualKeyboardOverlay {
                 lp.setMargins(dp(2), dp(2), dp(2), dp(2));
                 rowLayout.addView(keyView, lp);
                 views[c] = keyView;
+                bgs[c] = keyBg;
             }
             keyViews.add(views);
+            keyBackgrounds.add(bgs);
             panel.addView(rowLayout, new LinearLayout.LayoutParams(-1, -2));
         }
 
@@ -182,10 +205,9 @@ final class VirtualKeyboardOverlay {
     View view() { return container; }
     boolean isVisible() { return visible; }
 
-    void show(boolean openedByL3) {
+    void show() {
         if (visible) return;
         visible = true;
-        ignoreInitialL3Up = openedByL3;
         ltDigitalHeld = ltAnalogHeld = rtDigitalHeld = rtAnalogHeld = false;
         stickDirX = stickDirY = hatDirX = hatDirY = 0;
         stopRepeat();
@@ -205,9 +227,9 @@ final class VirtualKeyboardOverlay {
         onVisibilityChanged.run();
     }
 
-    void toggle(boolean triggeredByL3) {
+    void toggle() {
         if (visible) hide();
-        else show(triggeredByL3);
+        else show();
     }
 
     boolean handleKeyEvent(KeyEvent event) {
@@ -218,44 +240,59 @@ final class VirtualKeyboardOverlay {
         boolean down = action == KeyEvent.ACTION_DOWN;
 
         if (code == KeyEvent.KEYCODE_BUTTON_THUMBL) {
-            if (!down) {
-                if (ignoreInitialL3Up) { ignoreInitialL3Up = false; return true; }
-                return true;
-            }
-            if (event.getRepeatCount() == 0) {
-                ignoreInitialL3Up = false;
-                hide();
-            }
+            if (down && event.getRepeatCount() == 0) hide();
             return true;
         }
 
+        boolean rt = isRtHeld();
         switch (code) {
             case KeyEvent.KEYCODE_DPAD_LEFT -> { handleDirectionKey(-1, 0, down, event.getRepeatCount()); return true; }
             case KeyEvent.KEYCODE_DPAD_RIGHT -> { handleDirectionKey(1, 0, down, event.getRepeatCount()); return true; }
             case KeyEvent.KEYCODE_DPAD_UP -> { handleDirectionKey(0, -1, down, event.getRepeatCount()); return true; }
             case KeyEvent.KEYCODE_DPAD_DOWN -> { handleDirectionKey(0, 1, down, event.getRepeatCount()); return true; }
             case KeyEvent.KEYCODE_BUTTON_A, KeyEvent.KEYCODE_DPAD_CENTER -> {
-                if (down && event.getRepeatCount() == 0) activateKey(LAYOUT[focusRow][focusCol]);
+                if (down && event.getRepeatCount() == 0) {
+                    if (rt) sendDirect(HID_HOME, VK_HOME);
+                    else activateKey(LAYOUT[focusRow][focusCol]);
+                }
                 return true;
             }
-            case KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BACK -> {
+            case KeyEvent.KEYCODE_BACK -> {
                 if (down && event.getRepeatCount() == 0) hide();
                 return true;
             }
-            case KeyEvent.KEYCODE_BUTTON_X -> {
-                if (down) sendDirect(0x2A, 0x08); // BackSpace
+            case KeyEvent.KEYCODE_BUTTON_B, KeyEvent.KEYCODE_BUTTON_X -> {
+                if (down) {
+                    if (rt) sendDirect(HID_DEL, VK_DEL);
+                    else sendDirect(HID_BS, VK_BS);
+                }
                 return true;
             }
             case KeyEvent.KEYCODE_BUTTON_Y -> {
-                if (down) sendDirect(0x2C, 0x20); // Space
+                if (down) {
+                    if (rt) sendDirect(HID_TAB, VK_TAB);
+                    else sendDirect(HID_SPACE, VK_SPACE);
+                }
                 return true;
             }
             case KeyEvent.KEYCODE_BUTTON_L1 -> {
-                if (down) sendDirect(0x50, 0x25); // Left
+                if (down) {
+                    if (rt) {
+                        if (event.getRepeatCount() == 0) sendDirect(HID_IME, VK_IME);
+                    } else {
+                        sendDirect(HID_LEFT, VK_LEFT);
+                    }
+                }
                 return true;
             }
             case KeyEvent.KEYCODE_BUTTON_R1 -> {
-                if (down) sendDirect(0x4F, 0x27); // Right
+                if (down) {
+                    if (rt) {
+                        if (event.getRepeatCount() == 0) sendDirect(HID_ENTER, VK_ENTER);
+                    } else {
+                        sendDirect(HID_RIGHT, VK_RIGHT);
+                    }
+                }
                 return true;
             }
             case KeyEvent.KEYCODE_BUTTON_L2 -> {
@@ -265,21 +302,24 @@ final class VirtualKeyboardOverlay {
                 return true;
             }
             case KeyEvent.KEYCODE_BUTTON_R2 -> {
-                boolean wasHeld = rtDigitalHeld || rtAnalogHeld;
+                boolean wasHeld = isRtHeld();
                 rtDigitalHeld = down;
-                if (down && !wasHeld) sendDirect(0x28, 0x0D); // Enter
+                onRtHeldChanged(wasHeld);
                 return true;
             }
             case KeyEvent.KEYCODE_BUTTON_START -> {
-                if (down && event.getRepeatCount() == 0) sendDirect(0x35, 0xF3); // 半角/全角
+                if (down && event.getRepeatCount() == 0 && rt) sendDirect(HID_END, VK_END);
                 return true;
             }
             case KeyEvent.KEYCODE_BUTTON_THUMBR -> {
-                if (down && event.getRepeatCount() == 0) sendDirect(0x29, 0x1B); // Esc
+                if (down && event.getRepeatCount() == 0) sendDirect(HID_ESC, VK_ESC);
                 return true;
             }
             case KeyEvent.KEYCODE_BUTTON_SELECT -> {
-                if (down) sendDirect(0x8A, 0x1C); // 変換
+                if (down) {
+                    if (rt) sendDirect(HID_MUHENKAN, VK_MUHENKAN);
+                    else sendDirect(HID_HENKAN, VK_HENKAN);
+                }
                 return true;
             }
             default -> {
@@ -328,13 +368,26 @@ final class VirtualKeyboardOverlay {
 
         float rt = Math.max(event.getAxisValue(MotionEvent.AXIS_RTRIGGER), event.getAxisValue(MotionEvent.AXIS_GAS));
         if (!rtAnalogHeld && rt >= 0.50f) {
-            boolean wasHeld = rtDigitalHeld;
+            boolean wasHeld = isRtHeld();
             rtAnalogHeld = true;
-            if (!wasHeld) sendDirect(0x28, 0x0D); // Enter
+            onRtHeldChanged(wasHeld);
         } else if (rtAnalogHeld && rt < 0.20f) {
+            boolean wasHeld = isRtHeld();
             rtAnalogHeld = false;
+            onRtHeldChanged(wasHeld);
         }
         return true;
+    }
+
+    private boolean isRtHeld() {
+        return rtDigitalHeld || rtAnalogHeld;
+    }
+
+    private void onRtHeldChanged(boolean wasHeld) {
+        if (wasHeld != isRtHeld()) {
+            stopRepeat();
+            refreshVisuals();
+        }
     }
 
     private void handleDirectionKey(int dx, int dy, boolean down, int repeatCount) {
@@ -349,8 +402,19 @@ final class VirtualKeyboardOverlay {
         stopRepeat();
         repeatDx = dx;
         repeatDy = dy;
-        moveFocus(dx, dy);
+        applyDirection(dx, dy);
         handler.postDelayed(repeatMoveTask, REPEAT_INITIAL_MS);
+    }
+
+    private void applyDirection(int dx, int dy) {
+        if (isRtHeld()) {
+            if (dx < 0) sendDirect(HID_LEFT, VK_LEFT);
+            else if (dx > 0) sendDirect(HID_RIGHT, VK_RIGHT);
+            else if (dy < 0) sendDirect(HID_UP, VK_UP);
+            else if (dy > 0) sendDirect(HID_DOWN, VK_DOWN);
+        } else {
+            moveFocus(dx, dy);
+        }
     }
 
     private void stopRepeat() {
@@ -399,11 +463,18 @@ final class VirtualKeyboardOverlay {
         if (shiftOn) mods.append(" [SHIFT]");
         if (ctrlOn) mods.append(" [CTRL]");
         if (altOn) mods.append(" [ALT]");
-        statusBar.setText("[十字/L]移動 [A]入力 [X]BS [Y]Space [SEL]変換 [LB/RB]←→ [LT]Shift [RT]Enter [START]あ/A [B/L3]閉" + mods);
+        if (isRtHeld()) {
+            statusBar.setTextColor(TEXT_RT_HINT);
+            statusBar.setText("[RT] 十字/L:矢印↑↓←→  RB:Enter  LB:あ/A  B/X:Del  Y:Tab  SEL:無変  A:Home  START:End" + mods);
+        } else {
+            statusBar.setTextColor(TEXT_MUTED);
+            statusBar.setText("[十字/L]移動 [A]入力 [B/X]BS [Y]Space [LB/RB]←→ [LT]Shift [SEL]変換 [RT長押]拡張 [L3]閉" + mods);
+        }
 
         for (int r = 0; r < LAYOUT.length; r++) {
             KeyDef[] defs = LAYOUT[r];
             TextView[] views = keyViews.get(r);
+            GradientDrawable[] bgs = keyBackgrounds.get(r);
             for (int c = 0; c < defs.length; c++) {
                 KeyDef def = defs[c];
                 TextView view = views[c];
@@ -417,16 +488,23 @@ final class VirtualKeyboardOverlay {
                         : (def.weight > 1.05f || def.role != KeyRole.CHAR) ? KEY_SPECIAL_BG : KEY_BG;
                 int fg = focused ? TEXT_DARK : TEXT_LIGHT;
                 view.setTextColor(fg);
-                view.setBackground(roundRect(bg, 7, focused ? 0xffffffff : 0));
+                view.setShadowLayer(focused ? 0f : 3f, 0f, 1f, focused ? 0 : 0xe8000000);
+                GradientDrawable keyBg = bgs[c];
+                keyBg.setColor(bg);
+                keyBg.setStroke(dp(focused ? 2 : 1), focused ? 0xffffffff : KEY_BORDER);
             }
         }
     }
 
     private GradientDrawable roundRect(int fill, int radiusDp, int strokeColor) {
+        return roundRect(fill, radiusDp, strokeColor, 2);
+    }
+
+    private GradientDrawable roundRect(int fill, int radiusDp, int strokeColor, int strokeDp) {
         var d = new GradientDrawable();
         d.setColor(fill);
         d.setCornerRadius(dp(radiusDp));
-        if (strokeColor != 0) d.setStroke(dp(2), strokeColor);
+        if (strokeColor != 0) d.setStroke(dp(strokeDp), strokeColor);
         return d;
     }
 

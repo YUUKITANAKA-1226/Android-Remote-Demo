@@ -1,4 +1,3 @@
-using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
@@ -15,7 +14,6 @@ internal sealed class UdpMediaSession : IDisposable
     private const int HeaderBytes = 16; // 8B sessionId + 8B nonceCounter
     private const int TagBytes = 16;
     private const byte KindHello = 1;
-    private const byte KindAudio = 2;
     private const byte KindVideoData = 3;
     private const byte KindVideoFec = 4;
 
@@ -33,7 +31,6 @@ internal sealed class UdpMediaSession : IDisposable
     private ulong sendCounter;
     private ulong maxClientCounter;
     private uint videoFrameId;
-    private uint audioSeq;
     private int disposed;
 
     public int LocalPort { get; }
@@ -121,21 +118,6 @@ internal sealed class UdpMediaSession : IDisposable
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (ObjectDisposedException) { }
         catch (SocketException) { }
-    }
-
-    public bool TrySendAudio(ReadOnlySpan<byte> audioPacket)
-    {
-        var target = clientEndpoint;
-        if (target == null || Volatile.Read(ref disposed) != 0 || audioPacket.Length > ShardPayloadBytes) return false;
-        lock (sendGate)
-        {
-            if (Volatile.Read(ref disposed) != 0) return false;
-            uint seq = ++audioSeq;
-            encryptPlain[0] = KindAudio;
-            BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(1, 4), seq);
-            audioPacket.CopyTo(encryptPlain.AsSpan(5));
-            return SendEncryptedLocked(target, 5 + audioPacket.Length);
-        }
     }
 
     public bool TrySendVideoFrame(ReadOnlySpan<byte> frame)

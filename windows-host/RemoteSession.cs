@@ -6,38 +6,72 @@ using System.Threading.Channels;
 using NAudio.Wave;
 using PocketFit.Hosting;
 
-internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder,
-    DxgiMonitor? monitor, (int Left, int Top, int Width, int Height) monitorBounds,
-    (int Width, int Height) size, int fps, int bitrate, bool mutePcSpeaker,
-    SharedVirtualGamepad sharedGamepad, bool eagerVirtualInput, Action<string> log,
-    int monitorCount = 1, int activeMonitorIndex = 0, bool allowSecureDesktop = false,
-    VideoCodec videoCodec = VideoCodec.H264, bool adaptiveBitrate = false,
-    bool opusAudio = false, UdpMediaSession? udpMedia = null, bool supportsRumble = false) : IAsyncDisposable
+internal sealed record RemoteSessionConfig(
+    string Ffmpeg,
+    string Encoder,
+    DxgiMonitor? Monitor,
+    (int Left, int Top, int Width, int Height) MonitorBounds,
+    (int Width, int Height) Size,
+    int Fps,
+    int Bitrate,
+    bool MutePcSpeaker,
+    bool EagerVirtualInput,
+    int MonitorCount = 1,
+    int ActiveMonitorIndex = 0,
+    bool AllowSecureDesktop = false,
+    VideoCodec VideoCodec = VideoCodec.H264,
+    bool AdaptiveBitrate = false,
+    bool OpusAudio = false,
+    bool SupportsRumble = false);
+
+internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
+    SharedVirtualGamepad sharedGamepad, Action<string> log, UdpMediaSession? udpMedia = null) : IAsyncDisposable
 {
-    private readonly bool secureDesktopEnabled = allowSecureDesktop && WindowsInput.IsRunningAsSystem();
-    private readonly WindowsInput input = new(allowSecureDesktop && WindowsInput.IsRunningAsSystem());
+    private readonly bool secureDesktopEnabled = config.AllowSecureDesktop && WindowsInput.IsRunningAsSystem();
+    private readonly WindowsInput input = new(config.AllowSecureDesktop && WindowsInput.IsRunningAsSystem());
     private readonly Channel<byte[]> outgoingVideo = Channel.CreateBounded<byte[]>(1);
-    private readonly Channel<(byte Kind, byte[] Data)> outgoingAudioAndControl = Channel.CreateBounded<(byte, byte[])>(new BoundedChannelOptions(12)
+    private readonly Channel<(byte Kind, byte[] Data)> outgoingAudioAndControl = Channel.CreateBounded<(byte, byte[])>(new BoundedChannelOptions(32)
     {
         FullMode = BoundedChannelFullMode.DropOldest
     });
     private readonly Channel<bool> mediaReady = Channel.CreateBounded<bool>(1);
-    private readonly CancellationTokenSource videoSendDeadline = new();
-    private readonly AdaptiveVideoRate? adaptiveRate = adaptiveBitrate ? new(bitrate) : null;
+    private readonly AdaptiveVideoRate? adaptiveRate = config.AdaptiveBitrate ? new(config.Bitrate) : null;
     private readonly object captureGate = new();
     private readonly RumbleThrottle rumbleThrottle = new();
+    private readonly long sessionStartedTick = Stopwatch.GetTimestamp();
     private CancellationTokenSource captureRestart = new();
     private volatile string currentDesktop = WindowsInput.GetInputDesktopName() ?? "Default";
+    private volatile string activeCaptureMode = "unknown";
     private volatile bool videoPaused;
+    private bool dropUntilKeyframe;
+    private bool gpuScaleDisabled;
     private AudioRedirectSession? audioRedirect;
     private WasapiRecorder? capture;
     private OpusAudioEncoder? opusEncoder;
     private VirtualGamepadLease? gamepadLease;
     private bool gamepadChecked;
-    private long ffmpegFrames, sentFrames, sentVideoBytes, videoQueueWaits, videoWriteTicks;
+    private long ffmpegFrames, sentFrames, droppedVideoFrames, sentVideoBytes, videoQueueWaits, videoWriteTicks;
+    private long totalSentFrames, totalDroppedFrames;
+    private int abrChanges, abrRestartSamples;
+    private long abrRestartRequestedAt, abrRestartTotalMs, abrRestartMaxMs;
     private long videoQueueWaitTicks, videoQueueWaitStarted;
     private int pendingRateNotice;
     private NetworkSample? networkSample;
+
+    private string ffmpeg => config.Ffmpeg;
+    private string encoder => config.Encoder;
+    private DxgiMonitor? monitor => config.Monitor;
+    private (int Left, int Top, int Width, int Height) monitorBounds => config.MonitorBounds;
+    private (int Width, int Height) size => config.Size;
+    private int fps => config.Fps;
+    private int bitrate => config.Bitrate;
+    private bool mutePcSpeaker => config.MutePcSpeaker;
+    private bool eagerVirtualInput => config.EagerVirtualInput;
+    private int monitorCount => config.MonitorCount;
+    private int activeMonitorIndex => config.ActiveMonitorIndex;
+    private VideoCodec videoCodec => config.VideoCodec;
+    private bool opusAudio => config.OpusAudio;
+    private bool supportsRumble => config.SupportsRumble;
 
     private sealed record NetworkSample(int Rtt, int ArrivalFps, long RecordedAt);
 
@@ -93,7 +127,12 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
             await stop.CancelAsync();
             try { await Task.WhenAll(tasks); }
             catch (Exception ex) when (ex is IOException or OperationCanceledException or ObjectDisposedException) { }
-            finally { input.Release(); }
+            finally
+            {
+                input.Release();
+                if (gamepadLease != null) await gamepadLease.Gamepad.ReleaseAllAsync(CancellationToken.None);
+            }
+            LogSessionSummary();
         }
     }
 
@@ -117,6 +156,9 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
     private async Task RunVideo(CancellationToken token)
     {
         bool supportsDda = await VideoCapture.SupportsDdaGrabAsync(ffmpeg, token);
+        string? gpuScaleFilter = monitor != null ? VideoCapture.GetGpuScaleFilterName(encoder, monitor) : null;
+        bool supportsGpuScale = supportsDda && gpuScaleFilter != null &&
+            await VideoCapture.SupportsFilterAsync(ffmpeg, gpuScaleFilter, token);
         int consecutiveFailures = 0;
 
         while (!token.IsCancellationRequested)
@@ -135,7 +177,7 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
 
             try
             {
-                gotAnyFrame = await CaptureVideo(supportsDda, targetDesktop, targetRate, attemptCts.Token);
+                gotAnyFrame = await CaptureVideo(supportsDda, supportsGpuScale, targetDesktop, targetRate, attemptCts.Token);
             }
             catch (OperationCanceledException) when (restartToken.IsCancellationRequested && !token.IsCancellationRequested) { }
             catch (Exception ex) when (!token.IsCancellationRequested && (restartToken.IsCancellationRequested || secureDesktopEnabled))
@@ -179,7 +221,7 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
         }
     }
 
-    private async Task<bool> CaptureVideo(bool supportsDda, string targetDesktop, int targetRate, CancellationToken token)
+    private async Task<bool> CaptureVideo(bool supportsDda, bool supportsGpuScale, string targetDesktop, int targetRate, CancellationToken token)
     {
         var desktop = (monitorBounds.Width, monitorBounds.Height);
         bool isDefaultDesktop = string.Equals(targetDesktop, "Default", StringComparison.OrdinalIgnoreCase);
@@ -190,6 +232,7 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
             string captureTarget = $"{target.Label}, adapter {target.AdapterIndex}, output {target.OutputIndex}, desktop {targetDesktop}";
             if (isDefaultDesktop && size == desktop && encoder == "nvenc" && target.IsNvidia)
             {
+                activeCaptureMode = "ddagrab zero-copy";
                 log($"Video capture: DXGI ddagrab zero-copy ({captureTarget})");
                 if (await StreamProcess(
                     VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec),
@@ -197,7 +240,20 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
                 if (token.IsCancellationRequested) return false;
                 log("DXGI zero-copy produced no frames; retrying ddagrab with download.");
             }
+            else if (isDefaultDesktop && size != desktop && supportsGpuScale && !gpuScaleDisabled)
+            {
+                string filterName = VideoCapture.GetGpuScaleFilterName(encoder, target) ?? "gpu";
+                activeCaptureMode = $"ddagrab GPU scale ({filterName})";
+                log($"Video capture: DXGI ddagrab GPU scale ({filterName}, {captureTarget})");
+                if (await StreamProcess(
+                    VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec),
+                    token, firstFrameTimeoutMs: 2000)) return true;
+                if (token.IsCancellationRequested) return false;
+                gpuScaleDisabled = true;
+                log($"DXGI GPU scale ({filterName}) produced no frames; falling back to ddagrab with CPU scaling.");
+            }
 
+            activeCaptureMode = size == desktop ? "ddagrab download" : "ddagrab CPU scale";
             log($"Video capture: DXGI ddagrab ({captureTarget})");
             if (await StreamProcess(
                 VideoCapture.CaptureDda(ffmpeg, encoder, target, false, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec),
@@ -207,6 +263,7 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
         }
 
         if (token.IsCancellationRequested) return false;
+        activeCaptureMode = "gdigrab";
         log($"Video capture: gdigrab ({monitorBounds.Width}x{monitorBounds.Height} at {monitorBounds.Left},{monitorBounds.Top}, desktop {targetDesktop})");
         return await StreamProcess(
             VideoCapture.CaptureGdi(ffmpeg, encoder, monitorBounds, size, fps, targetRate, log, explicitDesktop, videoCodec),
@@ -223,19 +280,31 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
 
         try
         {
-            Func<byte[], ValueTask> onFrame = async data =>
+            dropUntilKeyframe = false;
+            Func<byte[], bool, ValueTask> onFrame = async (data, isKeyframe) =>
             {
                 if (!gotFrame)
                 {
                     gotFrame = true;
                     if (firstFrameTimeoutMs > 0) frameCts.CancelAfter(Timeout.Infinite);
+                    long abrStart = Interlocked.Exchange(ref abrRestartRequestedAt, 0);
+                    if (abrStart != 0)
+                    {
+                        long pauseMs = (long)Stopwatch.GetElapsedTime(abrStart).TotalMilliseconds;
+                        Interlocked.Increment(ref abrRestartSamples);
+                        Interlocked.Add(ref abrRestartTotalMs, pauseMs);
+                        long prevMax = Volatile.Read(ref abrRestartMaxMs);
+                        while (pauseMs > prevMax && Interlocked.CompareExchange(ref abrRestartMaxMs, pauseMs, prevMax) != prevMax)
+                            prevMax = Volatile.Read(ref abrRestartMaxMs);
+                        log($"ABR capture restart resumed in {pauseMs} ms.");
+                    }
                 }
-                await SendVideo(data, token);
+                await SendVideo(data, isKeyframe, token);
             };
             if (videoCodec == VideoCodec.Av1)
-                await VideoCapture.ReadIvfFrames(process.StandardOutput, onFrame, frameCts.Token);
+                await VideoStreamDemuxer.ReadIvfFrames(process.StandardOutput, onFrame, frameCts.Token);
             else
-                await VideoCapture.ReadFlvFrames(process.StandardOutput, onFrame, frameCts.Token, videoCodec == VideoCodec.Hevc);
+                await VideoStreamDemuxer.ReadFlvFrames(process.StandardOutput, onFrame, frameCts.Token, videoCodec == VideoCodec.Hevc);
         }
         catch (Exception) when (frameCts.IsCancellationRequested && !token.IsCancellationRequested && !gotFrame)
         {
@@ -302,37 +371,66 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
         }
     }
 
-    private async ValueTask SendVideo(byte[] frame, CancellationToken token)
+    private async ValueTask SendVideo(byte[] frame, bool isKeyframe, CancellationToken token)
     {
         token.ThrowIfCancellationRequested();
         Interlocked.Increment(ref ffmpegFrames);
-        if (!outgoingVideo.Writer.TryWrite(frame))
+
+        if (adaptiveRate == null && dropUntilKeyframe && !isKeyframe)
         {
-            Interlocked.Increment(ref videoQueueWaits);
-            if (adaptiveRate != null)
-            {
-                long waitingSince = Stopwatch.GetTimestamp();
-                Volatile.Write(ref videoQueueWaitStarted, waitingSince);
-                try { await outgoingVideo.Writer.WriteAsync(frame, token); }
-                finally
-                {
-                    Interlocked.Add(ref videoQueueWaitTicks, Stopwatch.GetTimestamp() - waitingSince);
-                    Volatile.Write(ref videoQueueWaitStarted, 0);
-                }
-            }
-            else if (videoSendDeadline.TryReset())
-            {
-                using var cancelReg = token.Register(static s => ((CancellationTokenSource)s!).Cancel(), videoSendDeadline);
-                videoSendDeadline.CancelAfter(120);
-                await outgoingVideo.Writer.WriteAsync(frame, videoSendDeadline.Token);
-            }
-            else
-            {
-                using var fallback = CancellationTokenSource.CreateLinkedTokenSource(token);
-                fallback.CancelAfter(120);
-                await outgoingVideo.Writer.WriteAsync(frame, fallback.Token);
-            }
+            Interlocked.Increment(ref droppedVideoFrames);
+            Interlocked.Increment(ref totalDroppedFrames);
+            return;
         }
+
+        if (outgoingVideo.Writer.TryWrite(frame))
+        {
+            NotifyVideoQueued();
+            return;
+        }
+
+        Interlocked.Increment(ref videoQueueWaits);
+        if (adaptiveRate != null)
+        {
+            long waitingSince = Stopwatch.GetTimestamp();
+            Volatile.Write(ref videoQueueWaitStarted, waitingSince);
+            try { await outgoingVideo.Writer.WriteAsync(frame, token); }
+            finally
+            {
+                Interlocked.Add(ref videoQueueWaitTicks, Stopwatch.GetTimestamp() - waitingSince);
+                Volatile.Write(ref videoQueueWaitStarted, 0);
+            }
+            NotifyVideoQueued();
+            return;
+        }
+
+        if (isKeyframe)
+        {
+            await outgoingVideo.Writer.WriteAsync(frame, token);
+            NotifyVideoQueued();
+            return;
+        }
+
+        using var waitCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+        waitCts.CancelAfter(35);
+        try
+        {
+            await outgoingVideo.Writer.WriteAsync(frame, waitCts.Token);
+            NotifyVideoQueued();
+        }
+        catch (OperationCanceledException) when (!token.IsCancellationRequested)
+        {
+            // Fixed-bitrate send stalled (~2 frames); drop inter-frames cleanly until the next keyframe
+            // (<= 1 s GOP) to bound queueing latency without tearing down the session.
+            dropUntilKeyframe = true;
+            Interlocked.Increment(ref droppedVideoFrames);
+            Interlocked.Increment(ref totalDroppedFrames);
+        }
+    }
+
+    private void NotifyVideoQueued()
+    {
+        dropUntilKeyframe = false;
         mediaReady.Writer.TryWrite(true);
     }
 
@@ -356,9 +454,14 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
                     BinaryPrimitives.WriteInt32BigEndian(notice, rate);
                     await WritePacket(Wire.VideoRate, notice, token);
                 }
-                // Give each queue a turn so video can't crowd out audio, and audio can't starve video.
-                bool hasAudioOrControl = outgoingAudioAndControl.Reader.TryRead(out var packet);
-                if (hasAudioOrControl) await WritePacket(packet.Kind, packet.Data, token);
+                // Drain up to a few queued audio/control packets first so video framing never stalls 10 ms audio packets,
+                // while still giving video a turn every iteration.
+                bool hasAudioOrControl = false;
+                for (int i = 0; i < 4 && outgoingAudioAndControl.Reader.TryRead(out var packet); i++)
+                {
+                    hasAudioOrControl = true;
+                    await WritePacket(packet.Kind, packet.Data, token);
+                }
                 if (outgoingVideo.Reader.TryRead(out var frame))
                 {
                     long started = Stopwatch.GetTimestamp();
@@ -373,6 +476,7 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
                     Interlocked.Add(ref videoWriteTicks, Stopwatch.GetTimestamp() - started);
                     Interlocked.Add(ref sentVideoBytes, frame.Length);
                     Interlocked.Increment(ref sentFrames);
+                    Interlocked.Increment(ref totalSentFrames);
                 }
                 else if (!hasAudioOrControl) break;
             }
@@ -391,6 +495,7 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
             started = now;
             long captured = Interlocked.Exchange(ref ffmpegFrames, 0);
             long sent = Interlocked.Exchange(ref sentFrames, 0);
+            long dropped = Interlocked.Exchange(ref droppedVideoFrames, 0);
             long bytes = Interlocked.Exchange(ref sentVideoBytes, 0);
             long waits = Interlocked.Exchange(ref videoQueueWaits, 0);
             long writeTicks = Interlocked.Exchange(ref videoWriteTicks, 0);
@@ -401,10 +506,11 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
 
             double sentFps = sent / seconds;
             bool slow = sentFps < fps * 0.9;
-            if (slow || wasSlow != slow)
+            if (slow || dropped > 0 || wasSlow != slow)
             {
                 double writeMs = sent == 0 ? 0 : Stopwatch.GetElapsedTime(0, writeTicks).TotalMilliseconds / sent;
-                log(FormattableString.Invariant($"Video throughput: FFmpeg {captureFps:F1} FPS, sent {sentFps:F1} FPS, {sentMbps:F1} Mbps, queue waits {waits}, TLS write avg {writeMs:F2} ms."));
+                string droppedNote = dropped > 0 ? $", dropped {dropped}" : "";
+                log(FormattableString.Invariant($"Video throughput: FFmpeg {captureFps:F1} FPS, sent {sentFps:F1} FPS, {sentMbps:F1} Mbps, queue waits {waits}{droppedNote}, TLS write avg {writeMs:F2} ms."));
             }
             wasSlow = slow;
         }
@@ -424,10 +530,27 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
         int rate = adaptiveRate.Update(current, fps, captureFps, sample?.Rtt, sample?.ArrivalFps, sendBlocked, sentMbps);
         if (rate == 0) return;
 
+        Interlocked.Increment(ref abrChanges);
+        Volatile.Write(ref abrRestartRequestedAt, Stopwatch.GetTimestamp());
         log($"Adaptive video rate: {previous} -> {rate} Mbps (RTT {sample?.Rtt.ToString() ?? "–"} ms, send blocked {sendBlocked}).");
         Interlocked.Exchange(ref pendingRateNotice, rate);
         mediaReady.Writer.TryWrite(true);
         RequestCaptureRestart();
+    }
+
+    private void LogSessionSummary()
+    {
+        double seconds = Stopwatch.GetElapsedTime(sessionStartedTick).TotalSeconds;
+        if (seconds < 2.0) return;
+        long sent = Volatile.Read(ref totalSentFrames);
+        long dropped = Volatile.Read(ref totalDroppedFrames);
+        double avgFps = sent / seconds;
+        int changes = Volatile.Read(ref abrChanges);
+        int samples = Volatile.Read(ref abrRestartSamples);
+        long avgRestart = samples > 0 ? Volatile.Read(ref abrRestartTotalMs) / samples : 0;
+        long maxRestart = Volatile.Read(ref abrRestartMaxMs);
+        string abrNote = changes > 0 ? $", ABR {changes} (restart avg {avgRestart}ms / max {maxRestart}ms)" : "";
+        log(FormattableString.Invariant($"Session summary: {(int)seconds}s, {activeCaptureMode}, avg {avgFps:F1} FPS, sent {sent}, dropped {dropped}{abrNote}."));
     }
 
     private async Task WritePacket(byte kind, byte[] data, CancellationToken token)
@@ -495,11 +618,7 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
 
     private async Task ReadInput(CancellationToken token)
     {
-        long nextInteractiveCheck = 0;
-        bool interactive = true;
-        bool releasedForLock = false;
-        bool usingViiperPointer = false;
-        bool usingViiperKeyboard = false;
+        var router = new InputRouter(input, EnsureVirtualGamepad, secureDesktopEnabled);
         using var deadline = new CancellationTokenSource();
         using var cancelRegistration = token.Register(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
         while (!token.IsCancellationRequested)
@@ -523,68 +642,20 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
             }
             if (kind == Wire.KeyframeRequest && data.Length == 0)
             {
+                // Accepted for wire compatibility; fixed-GOP FFmpeg emits keyframes every 1 s automatically.
                 continue;
             }
-            if (!secureDesktopEnabled)
-            {
-                long now = Environment.TickCount64;
-                if (now >= nextInteractiveCheck)
-                {
-                    interactive = WindowsInput.IsInteractive();
-                    nextInteractiveCheck = now + 250;
-                }
-                if (!interactive)
-                {
-                    if (!releasedForLock)
-                    {
-                        input.Release();
-                        releasedForLock = true;
-                    }
-                    continue;
-                }
-                releasedForLock = false;
-            }
+            if (router.IsBlockedByLockScreen()) continue;
             if (kind == Wire.Pointer && data.Length == 8 && data[0] <= 1 && data[1] <= 2)
             {
                 input.Update(data[0], data[1], BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(2)),
                     BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(4)), BinaryPrimitives.ReadInt16BigEndian(data.AsSpan(6)),
                     monitorBounds);
             }
-            else if (kind == Wire.Pointer && data.Length == 8 && data[0] == 2 && data[1] <= 31)
+            else if (!await router.TryDispatchCommonAsync(kind, data, deadline.Token))
             {
-                var gamepad = EnsureVirtualGamepad();
-                short dx = BinaryPrimitives.ReadInt16BigEndian(data.AsSpan(2));
-                short dy = BinaryPrimitives.ReadInt16BigEndian(data.AsSpan(4));
-                short wheel = BinaryPrimitives.ReadInt16BigEndian(data.AsSpan(6));
-                if (gamepad?.SupportsPointer == true)
-                {
-                    if (!usingViiperPointer) { input.Release(); usingViiperPointer = true; }
-                    await gamepad.UpdatePointerAsync(data[1], dx, dy, wheel, deadline.Token);
-                }
-                else
-                {
-                    input.Update(2, data[1], (ushort)dx, (ushort)dy, wheel);
-                }
+                throw new IOException("Invalid control message.");
             }
-            else if (kind == Wire.Gamepad && data.Length == 9 && data[2] <= 8)
-            {
-                var gamepad = EnsureVirtualGamepad();
-                if (gamepad != null) await gamepad.UpdateAsync(data, deadline.Token);
-            }
-            else if (kind == Wire.Keyboard && data.Length == 7 && data[0] <= 15)
-            {
-                var gamepad = EnsureVirtualGamepad();
-                if (gamepad?.SupportsKeyboard == true)
-                {
-                    if (!usingViiperKeyboard) { input.Release(); usingViiperKeyboard = true; }
-                    await gamepad.UpdateKeyboardAsync(data[0], data.AsMemory(1, 6), deadline.Token);
-                }
-                else
-                {
-                    input.UpdateKeyboard(data[0], data.AsSpan(1, 6));
-                }
-            }
-            else throw new IOException("Invalid control message.");
         }
     }
 
@@ -603,7 +674,6 @@ internal sealed class RemoteSession(Stream stream, string ffmpeg, string encoder
         audioRedirect?.Dispose();
         audioRedirect = null;
         input.Dispose();
-        videoSendDeadline.Dispose();
         lock (captureGate) captureRestart.Dispose();
     }
 }

@@ -10,9 +10,9 @@ public static class FirewallSetup
 
     private static readonly (string Name, string Protocol, int Port)[] Rules =
     [
-        (StreamingRuleName, "TCP", 47990),
+        (StreamingRuleName, "TCP", HostNetwork.StreamingPort),
         (DiscoveryRuleName, "UDP", 47991),
-        (MediaUdpRuleName, "UDP", 47992)
+        (MediaUdpRuleName, "UDP", UdpMediaSession.Port)
     ];
 
     public static void EnsurePrivateLanRules(string executablePath, Action<string> log)

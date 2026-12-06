@@ -1,4 +1,3 @@
-using System.Collections.Concurrent;
 using System.Net;
 using System.Text.Json;
 using PocketFit.Hosting;
@@ -8,7 +7,7 @@ namespace PocketFit.Tray;
 internal sealed class ServiceWorker
 {
     private readonly object gate = new();
-    private readonly ConcurrentQueue<string> logs = new();
+    private readonly LogRingBuffer logs = new();
     private readonly TrustedDevices trustedDevices = new(HostStorage.MachineDataDirectory);
     private readonly bool secureDesktopCapable = HostStorage.IsRunningAsSystem();
     private ServiceSettings settings;
@@ -98,43 +97,64 @@ internal sealed class ServiceWorker
         }
     }
 
-    private async Task<ServiceResponse> HandleRequestAsync(ServiceRequest request, CancellationToken shutdown)
+    private async Task<ServiceResponse> HandleRequestAsync(ServiceRequest request, ServiceCaller caller, CancellationToken shutdown)
     {
+        bool includeSecrets = caller.IsElevatedAdmin;
         switch (request.Action)
         {
-            case "status":
-                return new ServiceResponse(true, null, BuildSnapshot());
+            case ServiceActions.Status:
+                return new ServiceResponse(true, null, BuildSnapshot(request.IncludeLogs, includeSecrets));
 
-            case "start":
-                if (request.Settings != null) SaveSettings(SanitizeSettings(request.Settings));
+            case ServiceActions.Start:
+                if (request.Settings != null)
+                {
+                    var sanitized = SanitizeSettings(request.Settings);
+                    bool settingsChanged;
+                    lock (gate) settingsChanged = sanitized != settings;
+                    if (settingsChanged)
+                    {
+                        if (!caller.IsElevatedAdmin)
+                            return DenyUnprivileged("start (settings change)", caller);
+                        SaveSettings(sanitized);
+                    }
+                }
                 StartHostInternal();
-                return new ServiceResponse(true, null, BuildSnapshot());
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: includeSecrets));
 
-            case "stop":
+            case ServiceActions.Stop:
                 await StopHostInternalAsync();
-                return new ServiceResponse(true, null, BuildSnapshot());
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: includeSecrets));
 
-            case "disconnect":
+            case ServiceActions.Disconnect:
                 lock (gate) host?.Disconnect();
-                return new ServiceResponse(true, null, BuildSnapshot());
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: includeSecrets));
 
-            case "new_pin":
+            case ServiceActions.NewPin:
+                if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
                 lock (gate) host?.NewPin();
-                return new ServiceResponse(true, null, BuildSnapshot());
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
 
-            case "approve":
+            case ServiceActions.Approve:
+                if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
                 if (!HostStorage.IsDefaultDesktop())
-                    return new ServiceResponse(false, "PCがロック中は端末を承認できません。", BuildSnapshot());
-                if (request.RequestId is { } approveId)
-                    lock (gate) host?.Approve(approveId);
-                return new ServiceResponse(true, null, BuildSnapshot());
+                    return new ServiceResponse(false, "PCがロック中は端末を承認できません。", BuildSnapshot(includeSecrets: true));
+                if (request.RequestId is not { } approveId || approveId == Guid.Empty)
+                    return new ServiceResponse(false, "承認対象の接続要求が指定されていません。", BuildSnapshot(includeSecrets: true));
+                bool approved;
+                lock (gate) approved = host?.Approve(approveId) == true;
+                if (!approved)
+                    return new ServiceResponse(false, "承認待ちの接続要求は既に終了しています。", BuildSnapshot(includeSecrets: true));
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
 
-            case "reject":
-                if (request.RequestId is { } rejectId)
+            case ServiceActions.Reject:
+                if (request.RequestId is { } rejectId && rejectId != Guid.Empty)
                     lock (gate) host?.Reject(rejectId);
-                return new ServiceResponse(true, null, BuildSnapshot());
+                else
+                    lock (gate) host?.RejectPending();
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: includeSecrets));
 
-            case "forget_device":
+            case ServiceActions.ForgetDevice:
+                if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
                 if (!string.IsNullOrWhiteSpace(request.KeyId))
                 {
                     HostRuntime? active;
@@ -142,15 +162,17 @@ internal sealed class ServiceWorker
                     if (active != null) active.ForgetDevice(request.KeyId);
                     else trustedDevices.Forget(request.KeyId);
                 }
-                return new ServiceResponse(true, null, BuildSnapshot());
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
 
-            case "update_settings":
-                if (request.Settings == null) return new ServiceResponse(false, "設定が指定されていません。", BuildSnapshot());
+            case ServiceActions.UpdateSettings:
+                if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
+                if (request.Settings == null) return new ServiceResponse(false, "設定が指定されていません。", BuildSnapshot(includeSecrets: true));
                 SaveSettings(SanitizeSettings(request.Settings));
-                return new ServiceResponse(true, null, BuildSnapshot());
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
 
-            case "setup_ffmpeg":
-                return StartToolInstall("FFmpeg", async token =>
+            case ServiceActions.SetupFfmpeg:
+                if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
+                return StartToolInstall(ServiceToolLabels.Ffmpeg, async token =>
                 {
                     Log("FFmpegのWindows用ビルドを取得・検証中です（ProgramData）。");
                     await FfmpegSetup.InstallAsync(HostStorage.MachineFfmpegPath, token);
@@ -160,8 +182,9 @@ internal sealed class ServiceWorker
                     Log("FFmpeg をサービス領域へセットアップしました。");
                 }, shutdown);
 
-            case "setup_viiper":
-                return StartToolInstall("VIIPER", async token =>
+            case ServiceActions.SetupViiper:
+                if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
+                return StartToolInstall(ServiceToolLabels.Viiper, async token =>
                 {
                     Log("VIIPER (v0.9.0) を取得・検証中です（ProgramData）。");
                     await ViiperSetup.InstallAsync(HostStorage.MachineViiperPath, token);
@@ -175,12 +198,18 @@ internal sealed class ServiceWorker
         }
     }
 
+    private ServiceResponse DenyUnprivileged(string action, ServiceCaller caller)
+    {
+        Log($"Blocked unprivileged IPC action '{action}' from PID {caller.ProcessId}.");
+        return new ServiceResponse(false, "この操作には管理者権限が必要です。", BuildSnapshot(includeLogs: false, includeSecrets: false));
+    }
+
     private ServiceResponse StartToolInstall(string label, Func<CancellationToken, Task> install, CancellationToken shutdown)
     {
         lock (gate)
         {
             if (installingTool)
-                return new ServiceResponse(false, $"{installingLabel} のセットアップを実行中です。", BuildSnapshot());
+                return new ServiceResponse(false, $"{installingLabel} のセットアップを実行中です。", BuildSnapshot(includeSecrets: true));
             installingTool = true;
             installingLabel = label;
         }
@@ -206,7 +235,7 @@ internal sealed class ServiceWorker
             }
         });
 
-        return new ServiceResponse(true, null, BuildSnapshot());
+        return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
     }
 
     private void StartHostInternal()
@@ -306,7 +335,7 @@ internal sealed class ServiceWorker
         }
     }
 
-    private ServiceSnapshot BuildSnapshot()
+    private ServiceSnapshot BuildSnapshot(bool includeLogs = true, bool includeSecrets = false)
     {
         var environment = RefreshEnvironmentCache(force: false);
         HostStatus? status;
@@ -327,6 +356,24 @@ internal sealed class ServiceWorker
         try { devices = trustedDevices.List(); }
         catch { devices = []; }
 
+        IReadOnlyList<string> snapshotLogs;
+        if (includeLogs)
+        {
+            snapshotLogs = logs.Snapshot();
+        }
+        else if (!running && logs.LastOrDefault() is { } lastLog)
+        {
+            snapshotLogs = [lastLog];
+        }
+        else
+        {
+            snapshotLogs = [];
+        }
+
+        HostApproval? exposedApproval = status?.Approval is { } approval
+            ? (includeSecrets ? approval : approval with { Id = Guid.Empty })
+            : null;
+
         return new ServiceSnapshot(
             Running: running,
             Stopping: stopping,
@@ -336,8 +383,8 @@ internal sealed class ServiceWorker
             VideoAddress: status?.Video?.Address.ToString(),
             VideoPort: status?.Video?.Port ?? 0,
             Fingerprint: status?.Video?.Fingerprint,
-            Pin: status?.Pin,
-            Approval: status?.Approval,
+            Pin: includeSecrets ? status?.Pin : null,
+            Approval: exposedApproval,
             StreamingClient: status?.StreamingClient,
             BluetoothListening: status?.BluetoothListening == true,
             BluetoothClient: status?.BluetoothClient,
@@ -352,8 +399,9 @@ internal sealed class ServiceWorker
             Monitors: environment.Monitors,
             LocalAddresses: environment.Addresses,
             TrustedDevices: devices,
-            Logs: logs.ToArray(),
-            AvailableEncoders: environment.AvailableEncoders);
+            Logs: snapshotLogs,
+            AvailableEncoders: environment.AvailableEncoders,
+            WorkerVersion: TrayHelpers.AppVersion);
     }
 
     private EnvironmentStatus RefreshEnvironmentCache(bool force)
@@ -363,12 +411,13 @@ internal sealed class ServiceWorker
             long now = Environment.TickCount64;
             if (!force && environmentStatus is { } cached && now < cached.RefreshAfter) return cached;
 
+            var (hasDriver, hasViiper, viiperStatus) = ViiperEnvironment.GetStatus(trustedOnly: true);
             environmentStatus = new EnvironmentStatus(
                 RefreshAfter: now + 4000,
                 FfmpegPath: HostStorage.FindTrustedFfmpeg(),
-                ViiperReady: HostStorage.FindTrustedViiper() != null,
-                UsbIpInstalled: ViiperEnvironment.IsUsbIpDriverInstalled(),
-                ViiperStatus: ViiperEnvironment.DescribeStatus(trustedOnly: true),
+                ViiperReady: hasViiper,
+                UsbIpInstalled: hasDriver,
+                ViiperStatus: viiperStatus,
                 AudioSink: AudioRouting.FindVirtualSinkName(),
                 Addresses: HostNetwork.GetLocalAddresses().Where(ip => !IPAddress.IsLoopback(ip)).Select(ip => ip.ToString()).ToArray(),
                 Monitors: DxgiDisplay.EnumerateMonitors().Select(m => new ServiceMonitorInfo(m.Id, m.Label)).ToArray(),
@@ -410,11 +459,7 @@ internal sealed class ServiceWorker
         lock (gate) settings = updated;
         try
         {
-            Directory.CreateDirectory(HostStorage.MachineDataDirectory);
-            string tmp = HostStorage.MachineSettingsPath + ".tmp";
-            File.WriteAllText(tmp, JsonSerializer.Serialize(updated));
-            File.Move(tmp, HostStorage.MachineSettingsPath, overwrite: true);
-            HostStorage.ApplyAdminOnlyFileAcl(HostStorage.MachineSettingsPath);
+            HostStorage.WriteJsonAtomic(HostStorage.MachineSettingsPath, updated, adminOnlyAcl: true);
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
@@ -445,9 +490,7 @@ internal sealed class ServiceWorker
 
     private void Log(string message)
     {
-        string line = $"{DateTime.Now:HH:mm:ss}  {message}";
-        logs.Enqueue(line);
-        while (logs.Count > 120) logs.TryDequeue(out _);
+        string line = logs.Append(message);
         try
         {
             string logPath = Path.Combine(HostStorage.MachineDataDirectory, "worker.log");

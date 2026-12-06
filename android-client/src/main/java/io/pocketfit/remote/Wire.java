@@ -1,8 +1,13 @@
 package io.pocketfit.remote;
 
 import java.nio.ByteBuffer;
+import java.util.Locale;
 
 final class Wire {
+    static final int STREAM_PORT = 47990;
+    static final String USB_LOOPBACK_HOST = "127.0.0.1";
+    static final int MAX_FRAME_BYTES = 4 * 1024 * 1024;
+
     static final int HELLO = 1, READY = 2, ERROR = 3, VIDEO = 4, AUDIO = 5;
     static final int POINTER = 6, PING = 7, PONG = 8, GAMEPAD = 9;
     static final int CHALLENGE = 10, PROOF = 11, PAIRING_REQUIRED = 12, PAIRED = 13, KEYBOARD = 14;
@@ -12,5 +17,24 @@ final class Wire {
 
     static byte[] frame(int kind, byte[] payload) {
         return ByteBuffer.allocate(5 + payload.length).put((byte) kind).putInt(payload.length).put(payload).array();
+    }
+
+    static boolean validIp(String value) {
+        if (value == null || !value.matches("[0-9]{1,3}(\\.[0-9]{1,3}){3}")) return false;
+        for (String part : value.split("\\.")) if (Integer.parseInt(part) > 255) return false;
+        return true;
+    }
+
+    static String normalizeFingerprint(String value) {
+        return value == null ? "" : value.replaceAll("[\\s:]", "").toLowerCase(Locale.ROOT);
+    }
+
+    static byte[] hexBytes(String hex) {
+        String clean = hex.replaceAll("\\s+", "");
+        byte[] out = new byte[clean.length() / 2];
+        for (int i = 0; i < out.length; i++) {
+            out[i] = (byte) Integer.parseInt(clean.substring(i * 2, i * 2 + 2), 16);
+        }
+        return out;
     }
 }

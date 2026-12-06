@@ -13,18 +13,19 @@ import java.io.OutputStream;
 import java.nio.charset.StandardCharsets;
 import java.util.UUID;
 import java.util.function.BiConsumer;
-import java.util.function.Consumer;
 
 final class RfcommClient implements AutoCloseable {
+    enum State { CONNECTING, CONNECTED, DISCONNECTED }
+
     private static final UUID SERVICE = UUID.fromString("76513d1a-238f-4a30-a3fe-2c31619d285d");
     private final BluetoothDevice device;
-    private final Consumer<String> status;
+    private final BiConsumer<State, String> status;
     private final BiConsumer<Integer, Integer> onRumble;
     private final ControlQueue controls = new ControlQueue();
     private volatile BluetoothSocket socket;
     private volatile boolean connected, closed, gamepadSupported, keyboardSupported;
 
-    RfcommClient(BluetoothDevice device, Consumer<String> status, BiConsumer<Integer, Integer> onRumble) {
+    RfcommClient(BluetoothDevice device, BiConsumer<State, String> status, BiConsumer<Integer, Integer> onRumble) {
         this.device = device;
         this.status = status;
         this.onRumble = onRumble;
@@ -32,10 +33,9 @@ final class RfcommClient implements AutoCloseable {
 
     void start() { new Thread(this::connect, "PocketFit RFCOMM").start(); }
     boolean ready() { return connected && !closed; }
-    boolean keyboardSupported() { return keyboardSupported; }
 
     private void connect() {
-        String state = "RFCOMM 切断済み";
+        String message = "RFCOMM 切断済み";
         try {
             if (!connectSession(3) && !closed) {
                 if (!connectSession(2) && !closed) {
@@ -46,11 +46,11 @@ final class RfcommClient implements AutoCloseable {
         } catch (IOException | SecurityException error) {
             if (!closed) {
                 Log.w("PocketFitRfcomm", "Connection closed: " + error.getMessage());
-                state = "RFCOMM 切断 · PCホストの待ち受けを確認してください";
+                message = "RFCOMM 切断 · PCホストの待ち受けを確認してください";
             }
         } finally {
             close();
-            status.accept(state);
+            status.accept(State.DISCONNECTED, message);
         }
     }
 
@@ -82,7 +82,7 @@ final class RfcommClient implements AutoCloseable {
             connected = true;
             if (closed) return true;
             Log.i("PocketFitRfcomm", "Connected (v" + version + "): " + features);
-            status.accept("RFCOMM 接続済み · " + HidService.name(device)
+            status.accept(State.CONNECTED, "RFCOMM 接続済み · " + HidService.name(device)
                     + (gamepadSupported ? "" : " · マウスのみ (ViGEmBusが必要)"));
             sender = new Thread(() -> send(output), "PocketFit RFCOMM input");
             sender.setPriority(Thread.MAX_PRIORITY - 2);
@@ -103,7 +103,11 @@ final class RfcommClient implements AutoCloseable {
             connected = false;
             if (onRumble != null) onRumble.accept(0, 0);
             synchronized (controls) { controls.notifyAll(); }
-            if (sender != null) sender.interrupt();
+            if (sender != null) {
+                sender.interrupt();
+                try { sender.join(200); }
+                catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            }
         }
     }
 

@@ -10,8 +10,8 @@ android {
         applicationId 'io.pocketfit.remote'
         minSdk 28
         targetSdk 35
-        versionCode 12
-        versionName '0.12'
+        versionCode 26
+        versionName '0.26'
     }
 
     compileOptions {

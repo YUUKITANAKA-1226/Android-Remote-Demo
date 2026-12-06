@@ -7,11 +7,13 @@ import android.media.MediaCodec;
 import android.media.MediaFormat;
 import android.os.Build;
 import android.os.Process;
+import android.os.SystemClock;
 import android.util.Log;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
 import java.nio.ByteOrder;
+import java.nio.charset.StandardCharsets;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 
@@ -24,6 +26,21 @@ final class StreamAudio implements AutoCloseable {
 
     private static final String TAG = "PocketFitStream";
     private static final int FRAME_BYTES = 4;
+    private static final int MAX_PCM_BLOCK_BYTES = 192_000;
+    private static final int MAX_OPUS_PACKET_BYTES = 4096;
+    private static final long IDLE_PAUSE_MS = 120L;
+    private static final long UNDERRUN_REPRIME_COOLDOWN_MS = 500L;
+    private static final long RATE_ADJUST_INTERVAL_MS = 250L;
+    private static final float QUEUE_EMA_DECAY = 0.92f;
+    private static final float QUEUE_EMA_ALPHA = 0.08f;
+    private static final float DRIFT_FAST_THRESHOLD = 6.0f;
+    private static final float DRIFT_MEDIUM_THRESHOLD = 3.0f;
+    private static final float DRIFT_NORMAL_THRESHOLD = 1.2f;
+    private static final float DRIFT_FAST_RATE = 1.015f;
+    private static final float DRIFT_MEDIUM_RATE = 1.005f;
+    private static final long OPUS_DEQUEUE_IN_TIMEOUT_US = 5_000L;
+    private static final long OPUS_DEQUEUE_OUT_TIMEOUT_US = 2_000L;
+    private static final long OPUS_FRAME_STEP_US = 10_000L;
     private final AudioTrack track;
     private final MediaCodec opusDecoder;
     private final MediaCodec.BufferInfo opusInfo = new MediaCodec.BufferInfo();
@@ -31,14 +48,24 @@ final class StreamAudio implements AutoCloseable {
     private final int maxPending;
     private final int startBytes;
     private final int targetBufferMs;
+    private final int baseSampleRate;
     private final boolean opus;
     private final Thread writer;
     private volatile float volume;
     private volatile boolean closed;
     private volatile boolean playing;
     private volatile int discarded;
+    private boolean loggedPlaybackStart;
+    private int reprimed;
+    private int rateAdjusts;
+    private int currentSampleRate;
+    private int lastUnderrunCount;
+    private long lastUnderrunReprimeMs;
+    private long lastRateAdjustMs;
+    private float smoothedQueueDepth;
     private byte[] decodedScratch = new byte[4096];
     private long opusPtsUs;
+    private int bytesToPrime;
 
     static int clampBufferMs(int ms) {
         return Math.max(MIN_BUFFER_MS, Math.min(MAX_BUFFER_MS, ms));
@@ -50,8 +77,10 @@ final class StreamAudio implements AutoCloseable {
 
     static StreamAudio open(int rate, int requestedStartMs, boolean opus) {
         int startMs = clampBufferMs(requestedStartMs);
-        int capacityMs = Math.max(startMs + 30, (int) Math.round(startMs * 1.4));
-        int maxPendingBlocks = opus ? Math.max(12, (startMs / 10) + 8) : Math.max(6, (startMs / 10) + 4);
+        // Keep AudioTrack ring buffer roomy to absorb Wi-Fi jitter and OS scheduling hiccups;
+        // on API 31+ setStartThresholdInFrames preserves the requested startMs latency.
+        int capacityMs = Math.max(startMs + 80, startMs * 2);
+        int maxPendingBlocks = opus ? Math.max(20, (startMs / 10) + 14) : Math.max(10, (startMs / 10) + 6);
         int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
         if (min <= 0) return null;
         int bufferFrames = Math.max((min + FRAME_BYTES - 1) / FRAME_BYTES, rate * capacityMs / 1_000);
@@ -73,7 +102,7 @@ final class StreamAudio implements AutoCloseable {
             Log.i(TAG, "Audio configured: codec=" + (opus ? "Opus" : "PCM") + ", target=" + startMs
                     + " ms, start=" + startFrames + " frames, capacity=" + track.getBufferSizeInFrames()
                     + " frames, queue=" + maxPendingBlocks);
-            return new StreamAudio(track, decoder, maxPendingBlocks, startFrames * FRAME_BYTES, startMs, opus);
+            return new StreamAudio(track, decoder, maxPendingBlocks, startFrames * FRAME_BYTES, startMs, rate, opus);
         } catch (IOException | RuntimeException error) {
             if (decoder != null) try { decoder.release(); } catch (RuntimeException ignored) { }
             if (track != null) track.release();
@@ -85,7 +114,7 @@ final class StreamAudio implements AutoCloseable {
     private static MediaCodec openOpusDecoder(int rate) throws IOException {
         var format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_OPUS, rate, 2);
         byte[] head = ByteBuffer.allocate(19).order(ByteOrder.LITTLE_ENDIAN)
-                .put("OpusHead".getBytes(java.nio.charset.StandardCharsets.US_ASCII))
+                .put("OpusHead".getBytes(StandardCharsets.US_ASCII))
                 .put((byte) 1)       // version
                 .put((byte) 2)       // stereo
                 .putShort((short) 0) // pre-skip (low-delay encoder)
@@ -105,12 +134,14 @@ final class StreamAudio implements AutoCloseable {
         return codec;
     }
 
-    private StreamAudio(AudioTrack track, MediaCodec opusDecoder, int maxPending, int startBytes, int targetBufferMs, boolean opus) {
+    private StreamAudio(AudioTrack track, MediaCodec opusDecoder, int maxPending, int startBytes, int targetBufferMs, int baseSampleRate, boolean opus) {
         this.track = track;
         this.opusDecoder = opusDecoder;
         this.maxPending = maxPending;
         this.startBytes = startBytes;
         this.targetBufferMs = targetBufferMs;
+        this.baseSampleRate = baseSampleRate;
+        this.currentSampleRate = baseSampleRate;
         this.opus = opus;
         writer = new Thread(this::play, "PocketFit audio output");
         writer.start();
@@ -129,9 +160,11 @@ final class StreamAudio implements AutoCloseable {
 
     void enqueue(byte[] packet, int length, float gain) throws IOException {
         if (opus) {
-            if (length <= 0 || length > 4096) throw new IOException("不正なOpusパケットです");
+            if (length <= 0 || length > MAX_OPUS_PACKET_BYTES) throw new IOException("不正なOpusパケットです");
         } else {
-            if ((length % FRAME_BYTES) != 0 || length > 192_000) throw new IOException("不正なPCMブロックです");
+            if (length < 0 || (length % FRAME_BYTES) != 0 || length > MAX_PCM_BLOCK_BYTES) {
+                throw new IOException("不正なPCMブロックです");
+            }
             if (length == 0) return;
         }
         byte[] copy = Arrays.copyOf(packet, length);
@@ -150,15 +183,51 @@ final class StreamAudio implements AutoCloseable {
     private void play() {
         try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_AUDIO); }
         catch (SecurityException | IllegalArgumentException ignored) { }
-        int[] bytesToPrime = { startBytes };
+        bytesToPrime = startBytes;
         float lastVolume = -1;
         try {
             while (!closed) {
-                byte[] packet;
+                byte[] packet = null;
+                int queuedAfterTake = 0;
+                boolean timedOutWhilePlaying = false;
                 synchronized (pending) {
-                    while (pending.isEmpty() && !closed) pending.wait();
+                    while (pending.isEmpty() && !closed) {
+                        if (playing) {
+                            long waitStart = SystemClock.elapsedRealtime();
+                            pending.wait(IDLE_PAUSE_MS);
+                            if (pending.isEmpty() && !closed
+                                    && SystemClock.elapsedRealtime() - waitStart >= IDLE_PAUSE_MS - 5) {
+                                timedOutWhilePlaying = true;
+                                break;
+                            }
+                        } else {
+                            pending.wait();
+                        }
+                    }
                     if (closed) break;
-                    packet = pending.removeFirst();
+                    if (!timedOutWhilePlaying) {
+                        packet = pending.removeFirst();
+                        queuedAfterTake = pending.size();
+                    }
+                }
+                if (timedOutWhilePlaying) {
+                    // WASAPI loopback stops sending during PC silence; pause and flush cleanly
+                    // so AudioTrack doesn't spin into underruns and properly re-primes on resume.
+                    pauseForReprime();
+                    continue;
+                }
+                if (playing) {
+                    int currentUnderruns = safeUnderrunCount();
+                    if (currentUnderruns > lastUnderrunCount) {
+                        lastUnderrunCount = currentUnderruns;
+                        long now = SystemClock.elapsedRealtime();
+                        if (queuedAfterTake <= 1 && now - lastUnderrunReprimeMs >= UNDERRUN_REPRIME_COOLDOWN_MS) {
+                            lastUnderrunReprimeMs = now;
+                            pauseForReprime();
+                        }
+                    } else {
+                        adjustPlaybackRateForDrift(queuedAfterTake);
+                    }
                 }
                 float gain = volume;
                 if (gain != lastVolume) {
@@ -166,9 +235,9 @@ final class StreamAudio implements AutoCloseable {
                     lastVolume = gain;
                 }
                 if (opus && opusDecoder != null) {
-                    decodeAndWriteOpus(packet, bytesToPrime);
+                    decodeAndWriteOpus(packet);
                 } else {
-                    writePcm(packet, packet.length, bytesToPrime);
+                    writePcm(packet, packet.length);
                 }
             }
         } catch (InterruptedException ignored) {
@@ -184,25 +253,90 @@ final class StreamAudio implements AutoCloseable {
                 if (opusDecoder != null) opusDecoder.release();
             } catch (RuntimeException ignored) { }
             try {
-                if (playing) Log.i(TAG, "Audio stopped: underruns=" + track.getUnderrunCount() + ", skipped blocks=" + discarded);
+                if (playing || reprimed > 0) {
+                    Log.i(TAG, "Audio stopped: underruns=" + safeUnderrunCount()
+                            + ", skipped blocks=" + discarded
+                            + ", reprimes=" + reprimed
+                            + ", rateAdjusts=" + rateAdjusts);
+                }
             } finally { track.release(); }
         }
     }
 
-    private void decodeAndWriteOpus(byte[] packet, int[] bytesToPrime) {
-        int inIndex = opusDecoder.dequeueInputBuffer(5_000);
+    private int safeUnderrunCount() {
+        try { return track.getUnderrunCount(); }
+        catch (IllegalStateException ignored) { return lastUnderrunCount; }
+    }
+
+    private void pauseForReprime() {
+        if (!playing) return;
+        try {
+            track.pause();
+            track.flush();
+        } catch (IllegalStateException ignored) { }
+        playing = false;
+        bytesToPrime = startBytes;
+        smoothedQueueDepth = 0f;
+        resetPlaybackRate();
+        lastUnderrunCount = safeUnderrunCount();
+        reprimed++;
+    }
+
+    private void resetPlaybackRate() {
+        if (currentSampleRate == baseSampleRate) return;
+        try {
+            if (track.setPlaybackRate(baseSampleRate) == AudioTrack.SUCCESS) {
+                currentSampleRate = baseSampleRate;
+            }
+        } catch (RuntimeException ignored) { }
+    }
+
+    private void adjustPlaybackRateForDrift(int queuedBlocks) {
+        smoothedQueueDepth = smoothedQueueDepth * QUEUE_EMA_DECAY + queuedBlocks * QUEUE_EMA_ALPHA;
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastRateAdjustMs < RATE_ADJUST_INTERVAL_MS) return;
+
+        int desired = currentSampleRate;
+        if (smoothedQueueDepth >= DRIFT_FAST_THRESHOLD) {
+            desired = Math.round(baseSampleRate * DRIFT_FAST_RATE);
+        } else if (smoothedQueueDepth >= DRIFT_MEDIUM_THRESHOLD) {
+            desired = Math.round(baseSampleRate * DRIFT_MEDIUM_RATE);
+        } else if (smoothedQueueDepth <= DRIFT_NORMAL_THRESHOLD) {
+            desired = baseSampleRate;
+        }
+        if (desired != currentSampleRate) {
+            try {
+                if (track.setPlaybackRate(desired) == AudioTrack.SUCCESS) {
+                    currentSampleRate = desired;
+                    lastRateAdjustMs = now;
+                    rateAdjusts++;
+                }
+            } catch (RuntimeException ignored) { }
+        }
+    }
+
+    private void decodeAndWriteOpus(byte[] packet) {
+        int inIndex = opusDecoder.dequeueInputBuffer(OPUS_DEQUEUE_IN_TIMEOUT_US);
+        if (inIndex < 0 && !closed) {
+            drainOpusOutput(0);
+            inIndex = opusDecoder.dequeueInputBuffer(OPUS_DEQUEUE_IN_TIMEOUT_US);
+        }
         if (inIndex >= 0) {
             ByteBuffer inBuf = opusDecoder.getInputBuffer(inIndex);
             if (inBuf != null && inBuf.capacity() >= packet.length) {
                 inBuf.clear();
                 inBuf.put(packet);
                 opusDecoder.queueInputBuffer(inIndex, 0, packet.length, opusPtsUs, 0);
-                opusPtsUs += 10_000L;
+                opusPtsUs += OPUS_FRAME_STEP_US;
             }
         }
+        drainOpusOutput(OPUS_DEQUEUE_OUT_TIMEOUT_US);
+    }
+
+    private void drainOpusOutput(long initialTimeoutUs) {
         boolean produced = false;
         while (!closed) {
-            int outIndex = opusDecoder.dequeueOutputBuffer(opusInfo, produced ? 0 : 2_000);
+            int outIndex = opusDecoder.dequeueOutputBuffer(opusInfo, produced ? 0 : initialTimeoutUs);
             if (outIndex == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) continue;
             if (outIndex < 0) break;
             produced = true;
@@ -212,15 +346,15 @@ final class StreamAudio implements AutoCloseable {
                 if (decodedScratch.length < size) decodedScratch = new byte[size];
                 outBuf.position(opusInfo.offset);
                 outBuf.get(decodedScratch, 0, size);
-                writePcm(decodedScratch, size, bytesToPrime);
+                writePcm(decodedScratch, size);
             }
             opusDecoder.releaseOutputBuffer(outIndex, false);
         }
     }
 
-    private void writePcm(byte[] pcm, int totalLength, int[] bytesToPrime) {
+    private void writePcm(byte[] pcm, int totalLength) {
         for (int offset = 0; offset < totalLength && !closed;) {
-            int length = playing ? totalLength - offset : Math.min(totalLength - offset, bytesToPrime[0]);
+            int length = playing ? totalLength - offset : Math.min(totalLength - offset, bytesToPrime);
             int written = track.write(pcm, offset, length, playing ? AudioTrack.WRITE_BLOCKING : AudioTrack.WRITE_NON_BLOCKING);
             if (written < 0 || (playing && written == 0)) {
                 if (closed) break;
@@ -228,12 +362,16 @@ final class StreamAudio implements AutoCloseable {
             }
             offset += written;
             if (!playing) {
-                bytesToPrime[0] -= written;
-                if (bytesToPrime[0] <= 0 || written < length) {
+                bytesToPrime -= written;
+                if (bytesToPrime <= 0 || written < length) {
                     if (closed) break;
                     track.play();
                     playing = true;
-                    Log.i(TAG, "Playback started: " + (opus ? "Opus -> stereo PCM" : "stereo PCM"));
+                    lastUnderrunCount = safeUnderrunCount();
+                    if (!loggedPlaybackStart) {
+                        loggedPlaybackStart = true;
+                        Log.i(TAG, "Playback started: " + (opus ? "Opus -> stereo PCM" : "stereo PCM"));
+                    }
                 }
             }
         }

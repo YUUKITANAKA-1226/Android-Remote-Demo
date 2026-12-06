@@ -3,6 +3,7 @@ using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
 using System.Threading.Channels;
+using PocketFit.Hosting;
 
 internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, SharedVirtualGamepad sharedGamepad, Action<string> log,
     bool allowSecureDesktop = false) : IDisposable
@@ -122,11 +123,7 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
         }
         try
         {
-            long nextInteractiveCheck = 0;
-            bool interactive = true;
-            bool releasedForLock = false;
-            bool usingViiperPointer = false;
-            bool usingViiperKeyboard = false;
+            var router = new InputRouter(input, () => gamepadLease?.Gamepad, secureDesktopEnabled);
             using var deadline = new CancellationTokenSource();
             using var cancelRegistration = token.Register(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
             while (!token.IsCancellationRequested)
@@ -143,57 +140,9 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
                     finally { writeGate.Release(); }
                     continue;
                 }
-                if (!secureDesktopEnabled)
-                {
-                    long now = Environment.TickCount64;
-                    if (now >= nextInteractiveCheck)
-                    {
-                        interactive = WindowsInput.IsInteractive();
-                        nextInteractiveCheck = now + 250;
-                    }
-                    if (!interactive)
-                    {
-                        if (!releasedForLock)
-                        {
-                            input.Release();
-                            releasedForLock = true;
-                        }
-                        continue;
-                    }
-                    releasedForLock = false;
-                }
-                if (kind == Wire.Gamepad && report.Length == 9 && report[2] <= 8)
-                {
-                    if (gamepad != null) await gamepad.UpdateAsync(report, deadline.Token);
-                }
-                else if (kind == Wire.Pointer && report.Length == 8 && report[0] == 2 && report[1] <= 31)
-                {
-                    short dx = BinaryPrimitives.ReadInt16BigEndian(report.AsSpan(2));
-                    short dy = BinaryPrimitives.ReadInt16BigEndian(report.AsSpan(4));
-                    short wheel = BinaryPrimitives.ReadInt16BigEndian(report.AsSpan(6));
-                    if (gamepad?.SupportsPointer == true)
-                    {
-                        if (!usingViiperPointer) { input.Release(); usingViiperPointer = true; }
-                        await gamepad.UpdatePointerAsync(report[1], dx, dy, wheel, deadline.Token);
-                    }
-                    else
-                    {
-                        input.Update(2, report[1], (ushort)dx, (ushort)dy, wheel);
-                    }
-                }
-                else if (kind == Wire.Keyboard && report.Length == 7 && report[0] <= 15)
-                {
-                    if (gamepad?.SupportsKeyboard == true)
-                    {
-                        if (!usingViiperKeyboard) { input.Release(); usingViiperKeyboard = true; }
-                        await gamepad.UpdateKeyboardAsync(report[0], report.AsMemory(1, 6), deadline.Token);
-                    }
-                    else
-                    {
-                        input.UpdateKeyboard(report[0], report.AsSpan(1, 6));
-                    }
-                }
-                else throw new IOException("Invalid RFCOMM input report.");
+                if (router.IsBlockedByLockScreen()) continue;
+                if (!await router.TryDispatchCommonAsync(kind, report, deadline.Token))
+                    throw new IOException("Invalid RFCOMM input report.");
             }
         }
         finally
@@ -206,6 +155,7 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
             await sessionStop.CancelAsync();
             if (rumbleTask != null) await rumbleTask;
             input.Release();
+            if (gamepadLease != null) await gamepadLease.Gamepad.ReleaseAllAsync(CancellationToken.None);
         }
     }
 

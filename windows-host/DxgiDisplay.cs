@@ -6,6 +6,8 @@ public sealed record DxgiMonitor(int AdapterIndex, int OutputIndex, uint VendorI
     int Left, int Top, int Width, int Height, bool IsPrimary)
 {
     public bool IsNvidia => VendorId == 0x10DE;
+    public bool IsAmd => VendorId == 0x1002;
+    public bool IsIntel => VendorId == 0x8086;
     public string Id => $"{AdapterIndex}:{OutputIndex}";
     public string Label => $"{DeviceName.Replace(@"\\.\", "")} · {Width}×{Height}{(IsPrimary ? "（メイン）" : "")}";
 }

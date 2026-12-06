@@ -29,13 +29,7 @@ internal sealed record TraySettings(bool Bluetooth, bool Video, string? Address,
         return new TraySettings(true, ffmpeg != null, null, ffmpeg ?? "", defaultEncoder, null, hasVirtualSink);
     }
 
-    public void Save()
-    {
-        Directory.CreateDirectory(HostNetwork.DataDirectory);
-        var temporary = SettingsPath + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(this));
-        File.Move(temporary, SettingsPath, overwrite: true);
-    }
+    public void Save() => HostStorage.WriteJsonAtomic(SettingsPath, this);
 
     public static bool StartsWithWindows()
     {
@@ -66,14 +60,6 @@ internal sealed record TraySettings(bool Bluetooth, bool Video, string? Address,
         if (File.Exists(FfmpegSetup.InstalledPath)) return FfmpegSetup.InstalledPath;
         string sibling = Path.Combine(AppContext.BaseDirectory, "ffmpeg.exe");
         if (File.Exists(sibling)) return sibling;
-
-        foreach (string folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            string path = folder.Trim().Trim('"');
-            if (!Path.IsPathFullyQualified(path)) continue;
-            string executable = Path.Combine(path, "ffmpeg.exe");
-            if (File.Exists(executable)) return executable;
-        }
-        return null;
+        return HostStorage.FindExecutableInPath("ffmpeg.exe");
     }
 }

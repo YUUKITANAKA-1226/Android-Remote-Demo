@@ -57,7 +57,7 @@ flowchart LR
 ### ローカル権限昇格（LPE）対策
 - **管理者限定ストレージ**: 証明書（`host.pfx`, `MachineKeySet`）、登録済み端末、サービス設定、サービス用ツール（`ffmpeg.exe` / `viiper.exe`）は `%ProgramData%\PocketFitRemote` に配置し、`SYSTEM`・`Administrators` のみ書込可（データルートは管理者のみ読取可）。
 - **信頼済みバイナリ固定**: サービスワーカーは `ProgramData\PocketFitRemote\tools` または `Program Files` 配下の非リパースポイント実行ファイルのみ起動し、IPC 経由の任意パス指定を受け付けない。セットアップ取得時は固定 SHA-256 を検証。
-- **IPC 名前付きパイプ ACL**: SDDL で `Network` / `Anonymous` を明示拒否し、`SYSTEM`・`Administrators`・ローカル対話セッション（`Interactive`）のみ許可。
+- **IPC 名前付きパイプ ACL と特権分離**: SDDL で `Network` / `Anonymous` を明示拒否し、`SYSTEM`・`Administrators`・ローカル対話セッション（`Interactive`）のみ許可したうえで、ワーカー側で接続元トークン（`RunAsClient`）とプロセス実体パス・セッション ID（`GetNamedPipeClientProcessId` + `QueryFullProcessImageNameW`）を検証する。同一バイナリの通常権限トレイ UI には `status`（PIN・承認 ID を秘匿）・`reject`・`disconnect`・`stop`・設定無変更の `start` のみ許可し、`approve`（High-IL 確認ダイアログ付き）・`forget_device`・`new_pin`・設定変更・ツール導入は管理者昇格（High IL + 有効な `Administrators`）を必須としている。
 
 ---
 
@@ -68,7 +68,7 @@ flowchart LR
 - **安定化・自動復旧**:
   - Xbox 360 の振動出力（2B）とキーボード LED 出力（1B）を `OnOutput` で常時ドレインし、ゲーム中の振動によるバッファ詰まりを防止すると同時に、振動値（左右モーター強度）を配信経路および Bluetooth RFCOMM（`PFR-RFCOMM3`）経由で Pocket Fit の `VibratorManager` へフィードバックする。
   - `OnDisconnect` や送信失敗時はログを記録して壊れたデバイスを破棄し、`xbox360` の自動再アタッチ（サーバー不調時は `SharedVirtualGamepad` による透過再起動）を行う。
-  - 750 ms 以上の無通信時にニュートラル送信で押しっぱなしを防止。
+  - Xbox 360 ゲームパッドは 750 ms 以上の無通信時にニュートラル送信で押しっぱなしを防止（USB マウス・キーボードの長押しは定期 Ping では解放せず、セッション切断時に `ReleaseAllAsync` で全仮想デバイスを確実に解放）。
 
 ---
 
@@ -84,16 +84,28 @@ flowchart LR
 
 ---
 
-## 5. プロトコル仕様・主要モジュール対応表（Windows v1.3.4 / Android v0.12）
+## 5. プロトコル仕様・主要モジュール対応表（Windows v1.3.11 / Android v0.26）
 
 後続の開発・保守（別エージェントへの引き継ぎ含む）向けの最新プロトコル要点です。
+
+### 主要モジュール構成
+- **Android (`android-client/src/main/java/io/pocketfit/remote/`)**:
+  - 画面・UI 制御: `MainActivity`（ライフサイクル・オーケストレーション）、`PlaybackOverlayController`（映像表示・HUD・右上モードバッジ・トースト）、`BluetoothController`（RFCOMM/HID 接続・権限管理）、`MouseMappingDialog` / `SettingsDialogs` / `UiKit` / `RemotePrefs`、`VirtualKeyboardOverlay`
+  - 入力処理: `PadInput`（コントローラー入力・マウスエミュレーション）、`MouseMapping`（十字・WASD 1・WASD 2 の通常／RT 長押しと WASD の LT 長押しの割り当て）、`InputTransport`（Stream/RFCOMM/HID 経路統合）、`TouchInput`、`ControllerMenuNavigation`、`HapticFeedback`、`HidService`、`RfcommClient`
+  - 配信メディア: `StreamClient`、`StreamMedia`、`StreamStats`、`StreamAudio`、`UdpMediaReceiver`、`HostDiscovery`、`SessionLogStore`、`Wire`、`ControlQueue`、`DeviceKeys`
+- **Windows ホスト (`windows-host/`)**:
+  - 配信・入力コア: `HostRuntime`、`HostState` + `PeerThrottleTable`、`RemoteSession`、`InputRouter`、`RfcommHost`、`WindowsInput`、`ViiperGamepad` + `HidKeyMapper`、`VirtualGamepad`、`AudioRouting`、`OpusAudioEncoder`
+  - 映像・転送: `VideoCapture` + `VideoStreamDemuxer`、`DxgiDisplay`、`AdaptiveVideoRate`、`UdpMediaSession`、`DesktopProcess`、`StreamHelpers`、`Wire`
+  - サービス・IPC・セキュリティ: `ServiceProtocol`（DTO/定数）、`ServiceIpc`（Server/Client・パイプ ACL）、`CallerIdentity`（トークン/PID/実行ファイル検査）、`WindowsServiceHost`、`ServiceInstaller`、`HostStorage`、`TrustedDevices`、`FirewallSetup`、`UsbAdbBridge`
+- **Windows トレイ (`windows-tray/`)**:
+  - `Program`、`ServiceWorker`、`HostForm`（`.cs` / `.Settings.cs` / `.Hosting.cs` / `.Status.cs`）、`UiBuilder`、`TrayDialogs`、`EncoderPresentation`、`BinaryUpdateWatcher`、`TrayHelpers`、`TraySettings`、`FfmpegSetup`、`ViiperSetup`
 
 ### ポートとファイアウォール境界
 | ポート | 用途 | 暗号化・認証 | ファイアウォール範囲 |
 | --- | --- | --- | --- |
 | TCP `47990` | 認証・制御・入力・振動・USB 配信・UDP フォールバック | TLS 1.2/1.3 + ECDSA P-256 | Private Profile / `LocalSubnet` |
 | UDP `47991` | LAN 自動検出（`PFR-DISCOVER1` / `PFR-HOST1`） | プライベート IP 制限 | Private Profile / `LocalSubnet` |
-| UDP `47992` | Wi-Fi 低遅延メディア転送（映像シャード＋XOR FEC・Opus 音声） | セッション鍵 AES-256-GCM + スライディングリプレイ保護 | Private Profile / `LocalSubnet` |
+| UDP `47992` | Wi-Fi 低遅延メディア転送（映像シャード＋XOR FEC）※Opus 音声は TCP 47990 固定 | セッション鍵 AES-256-GCM + スライディングリプレイ保護 | Private Profile / `LocalSubnet` |
 
 ### `Wire` パケット種別（`windows-host/Wire.cs` ↔ `android-client/.../Wire.java`）
 - `Hello (1)` / `Ready (2)` / `Video (3)` / `Audio (4)` / `Pointer (5)` / `Error (6)` / `Ping (7)` / `Pong (8)` / `Gamepad (9)` / `Challenge (10)` / `Proof (11)` / `Paired (12)` / `PairingRequired (13)` / `Keyboard (14)` / `NetworkFeedback (15)` / `VideoRate (16)` / **`Rumble (17)`**（2B: `[left, right]`） / **`KeyframeRequest (18)`**（0B）

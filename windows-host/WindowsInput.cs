@@ -226,11 +226,7 @@ internal sealed class WindowsInput : IDisposable
             else SendMouse(0x8001, x, y);
         }
         if (movement == 2 && (x != 0 || y != 0)) SendMouse(0x0001, (short)x, (short)y);
-        UpdateButton(buttons, 0x01, 0x0002u, 0x0004u);        // Left
-        UpdateButton(buttons, 0x02, 0x0008u, 0x0010u);        // Right
-        UpdateButton(buttons, 0x04, 0x0020u, 0x0040u);        // Middle
-        UpdateButton(buttons, 0x08, 0x0080u, 0x0100u, 1);     // X1 (Back)
-        UpdateButton(buttons, 0x10, 0x0080u, 0x0100u, 2);     // X2 (Forward)
+        UpdateMouseButtons(buttons);
         if (wheel != 0) SendMouse(0x0800, data: Math.Clamp((int)wheel, -12, 12) * 120);
     }
 
@@ -298,21 +294,29 @@ internal sealed class WindowsInput : IDisposable
         }
     }
 
-    private void UpdateButton(byte desired, byte mask, uint down, uint up, int data = 0)
+    private static readonly (byte Mask, uint Down, uint Up, int Data)[] MouseButtonTable =
+    [
+        (0x01, 0x0002u, 0x0004u, 0), // Left
+        (0x02, 0x0008u, 0x0010u, 0), // Right
+        (0x04, 0x0020u, 0x0040u, 0), // Middle
+        (0x08, 0x0080u, 0x0100u, 1), // X1 (Back)
+        (0x10, 0x0080u, 0x0100u, 2), // X2 (Forward)
+    ];
+
+    private void UpdateMouseButtons(byte desired)
     {
-        if ((heldMouseButtons & mask) != (desired & mask) && SendMouse((desired & mask) != 0 ? down : up, data: data))
+        foreach (var (mask, down, up, data) in MouseButtonTable)
         {
-            heldMouseButtons ^= mask;
+            if ((heldMouseButtons & mask) != (desired & mask) && SendMouse((desired & mask) != 0 ? down : up, data: data))
+            {
+                heldMouseButtons ^= mask;
+            }
         }
     }
 
     private void ReleaseCore()
     {
-        UpdateButton(0, 0x01, 0x0002u, 0x0004u);
-        UpdateButton(0, 0x02, 0x0008u, 0x0010u);
-        UpdateButton(0, 0x04, 0x0020u, 0x0040u);
-        UpdateButton(0, 0x08, 0x0080u, 0x0100u, 1);
-        UpdateButton(0, 0x10, 0x0080u, 0x0100u, 2);
+        UpdateMouseButtons(0);
         UpdateKeyboardCore(0, []);
     }
 
@@ -323,13 +327,7 @@ internal sealed class WindowsInput : IDisposable
             Type = 0,
             Union = new InputUnion { Mouse = new MouseInput { X = x, Y = y, Data = data, Flags = flags } }
         };
-        if (SendInput(1, ref input, Marshal.SizeOf<Input>()) == 1) return true;
-        if (followSecureDesktop)
-        {
-            EnsureAttachedToInputDesktop(force: true);
-            return SendInput(1, ref input, Marshal.SizeOf<Input>()) == 1;
-        }
-        return false;
+        return SendInputWithRetry(ref input);
     }
 
     private bool SendKey(byte vk, bool down)
@@ -341,6 +339,11 @@ internal sealed class WindowsInput : IDisposable
             Type = 1,
             Union = new InputUnion { Keyboard = new KeybdInput { Vk = vk, Scan = scan, Flags = flags } }
         };
+        return SendInputWithRetry(ref input);
+    }
+
+    private bool SendInputWithRetry(ref Input input)
+    {
         if (SendInput(1, ref input, Marshal.SizeOf<Input>()) == 1) return true;
         if (followSecureDesktop)
         {

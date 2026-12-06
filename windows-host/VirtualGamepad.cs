@@ -13,6 +13,7 @@ internal interface IVirtualGamepad : IAsyncDisposable
     ValueTask UpdatePointerAsync(byte buttons, short dx, short dy, short wheel, CancellationToken token);
     ValueTask UpdateKeyboardAsync(byte modifiers, ReadOnlyMemory<byte> windowsVks, CancellationToken token);
     ValueTask ReleaseIfStaleAsync(CancellationToken token);
+    ValueTask ReleaseAllAsync(CancellationToken token);
 }
 
 internal sealed class SharedVirtualGamepad(Action<string> log) : IAsyncDisposable
@@ -310,6 +311,22 @@ internal sealed class ViGEmGamepad : IVirtualGamepad
             if (!needsRelease || Environment.TickCount64 - lastUpdate < 750) return ValueTask.CompletedTask;
             device.ResetReport();
             Submit();
+            needsRelease = false;
+        }
+        return ValueTask.CompletedTask;
+    }
+
+    public ValueTask ReleaseAllAsync(CancellationToken token)
+    {
+        lock (gate)
+        {
+            if (!needsRelease) return ValueTask.CompletedTask;
+            try
+            {
+                device.ResetReport();
+                Submit();
+            }
+            catch (IOException) { }
             needsRelease = false;
         }
         return ValueTask.CompletedTask;

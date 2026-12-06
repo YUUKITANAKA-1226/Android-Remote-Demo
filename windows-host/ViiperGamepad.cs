@@ -40,28 +40,24 @@ public static class ViiperEnvironment
         if (File.Exists(InstalledPath)) return InstalledPath;
         string sibling = Path.Combine(AppContext.BaseDirectory, "viiper.exe");
         if (File.Exists(sibling)) return sibling;
-        foreach (string folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            string trimmed = folder.Trim().Trim('"');
-            if (!Path.IsPathFullyQualified(trimmed)) continue;
-            string candidate = Path.Combine(trimmed, "viiper.exe");
-            if (File.Exists(candidate)) return candidate;
-        }
-        return null;
+        return HostStorage.FindExecutableInPath("viiper.exe");
     }
 
-    public static string DescribeStatus(bool trustedOnly = false)
+    public static (bool HasDriver, bool HasViiper, string Status) GetStatus(bool trustedOnly = false)
     {
         bool hasDriver = IsUsbIpDriverInstalled();
         bool hasViiper = FindExecutable(trustedOnly) != null;
-        return (hasDriver, hasViiper) switch
+        string status = (hasDriver, hasViiper) switch
         {
             (true, true) => "準備完了（VIIPER + usbip-win2）",
             (false, true) => "usbip-win2 未導入（VIIPER 導入済み）",
             (true, false) => "VIIPER 未導入（usbip-win2 導入済み）",
             (false, false) => "未導入（VIIPER + usbip-win2 で XInput 対応）"
         };
+        return (hasDriver, hasViiper, status);
     }
+
+    public static string DescribeStatus(bool trustedOnly = false) => GetStatus(trustedOnly).Status;
 }
 
 internal sealed class ViiperGamepad : IVirtualGamepad
@@ -81,8 +77,6 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     private volatile ViiperDevice? mouseDevice;
     private volatile ViiperDevice? keyboardDevice;
     private volatile string? gamepadDevId;
-    private volatile string? mouseDevId;
-    private volatile string? keyboardDevId;
     private volatile bool initialized;
     private volatile bool faulted;
     private int consecutiveGamepadFailures;
@@ -90,8 +84,8 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     private uint busId;
     private byte lastKeyModifiers;
     private byte[] lastHidKeys = [];
-    private long lastUpdate;
-    private bool needsRelease;
+    private long lastGamepadUpdate;
+    private bool needsGamepadRelease;
 
     public string BackendName => "VIIPER";
     public bool SupportsPointer => mouseDevice != null;
@@ -174,13 +168,11 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             gamepadDevice = pad;
             if (pad != null) await SendPadNeutralAsync(pad, startup.Token);
 
-            var (mouse, mId) = await AttachDeviceAsync(connectedClient, busId, "mouse", "USB Mouse", outputBytes: 0, startup.Token);
-            mouseDevId = mId;
+            var (mouse, _) = await AttachDeviceAsync(connectedClient, busId, "mouse", "USB Mouse", outputBytes: 0, startup.Token);
             mouseDevice = mouse;
             if (mouse != null) await SendMouseNeutralAsync(mouse, startup.Token);
 
-            var (kb, kbId) = await AttachDeviceAsync(connectedClient, busId, "keyboard", "USB Keyboard", outputBytes: 1, startup.Token);
-            keyboardDevId = kbId;
+            var (kb, _) = await AttachDeviceAsync(connectedClient, busId, "keyboard", "USB Keyboard", outputBytes: 1, startup.Token);
             keyboardDevice = kb;
             if (kb != null) await SendKeyboardNeutralAsync(kb, startup.Token);
 
@@ -272,8 +264,8 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             sendCts.CancelAfter(SendTimeoutMs);
             await dev.SendAsync(padBuffer, sendCts.Token);
             consecutiveGamepadFailures = 0;
-            lastUpdate = Environment.TickCount64;
-            needsRelease = true;
+            lastGamepadUpdate = Environment.TickCount64;
+            needsGamepadRelease = true;
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -303,8 +295,6 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             sendCts.CancelAfter(SendTimeoutMs);
             await dev.SendAsync(mouseBuffer, sendCts.Token);
-            lastUpdate = Environment.TickCount64;
-            if (mouseBuffer.Buttons != 0) needsRelease = true;
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -320,7 +310,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     {
         var dev = keyboardDevice;
         if (dev == null) return;
-        byte[] hidKeys = MapWindowsVksToHid(windowsVks.Span);
+        byte[] hidKeys = HidKeyMapper.MapWindowsVksToHid(windowsVks.Span);
         byte maskedMods = (byte)(modifiers & 0x0F);
 
         await gate.WaitAsync(token);
@@ -346,8 +336,6 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             await dev.SendAsync(new KeyboardInput { Modifiers = maskedMods, Count = (byte)hidKeys.Length, Keys = hidKeys }, sendCts.Token);
             lastKeyModifiers = maskedMods;
             lastHidKeys = hidKeys;
-            lastUpdate = Environment.TickCount64;
-            if (maskedMods != 0 || hasKeys) needsRelease = true;
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -364,11 +352,43 @@ internal sealed class ViiperGamepad : IVirtualGamepad
         await gate.WaitAsync(token);
         try
         {
-            if (!needsRelease || Environment.TickCount64 - lastUpdate < 750) return;
-            await SendAllNeutralLockedAsync(lifetime.Token);
-            needsRelease = false;
+            // Only release stale Xbox 360 gamepad state (which streams heartbeats every ~200 ms).
+            // USB keyboard keys (e.g. holding W in WASD mode) and mouse buttons only send packets on state change,
+            // so they must never be auto-released during an active connection's periodic ping.
+            if (!needsGamepadRelease || Environment.TickCount64 - lastGamepadUpdate < 750) return;
+            if (gamepadDevice is { } pad)
+            {
+                using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+                sendCts.CancelAfter(SendTimeoutMs);
+                try { await SendPadNeutralLockedAsync(pad, sendCts.Token); }
+                catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
+                {
+                    log($"VIIPER Xbox 360 stale reset failed ({ex.Message}); recovering gamepad.");
+                    if (ReferenceEquals(gamepadDevice, pad)) gamepadDevice = null;
+                    _ = SafeDisposeAsync(pad);
+                    TriggerGamepadRecovery();
+                }
+            }
+            needsGamepadRelease = false;
         }
         finally { gate.Release(); }
+    }
+
+    public async ValueTask ReleaseAllAsync(CancellationToken token)
+    {
+        try
+        {
+            using var stop = CancellationTokenSource.CreateLinkedTokenSource(token, lifetime.Token);
+            stop.CancelAfter(TimeSpan.FromSeconds(1));
+            await gate.WaitAsync(stop.Token);
+            try
+            {
+                await SendAllNeutralLockedAsync(stop.Token);
+                needsGamepadRelease = false;
+            }
+            finally { gate.Release(); }
+        }
+        catch { }
     }
 
     private void TriggerGamepadRecovery()
@@ -447,35 +467,41 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     private async Task SendPadNeutralAsync(ViiperDevice dev, CancellationToken token)
     {
         await gate.WaitAsync(token);
-        try
-        {
-            padBuffer.Buttons = 0; padBuffer.Lt = 0; padBuffer.Rt = 0;
-            padBuffer.Lx = 0; padBuffer.Ly = 0; padBuffer.Rx = 0; padBuffer.Ry = 0;
-            await dev.SendAsync(padBuffer, token);
-        }
+        try { await SendPadNeutralLockedAsync(dev, token); }
         finally { gate.Release(); }
     }
 
     private async Task SendMouseNeutralAsync(ViiperDevice dev, CancellationToken token)
     {
         await gate.WaitAsync(token);
-        try
-        {
-            mouseBuffer.Buttons = 0; mouseBuffer.Dx = 0; mouseBuffer.Dy = 0; mouseBuffer.Wheel = 0; mouseBuffer.Pan = 0;
-            await dev.SendAsync(mouseBuffer, token);
-        }
+        try { await SendMouseNeutralLockedAsync(dev, token); }
         finally { gate.Release(); }
     }
 
     private async Task SendKeyboardNeutralAsync(ViiperDevice dev, CancellationToken token)
     {
         await gate.WaitAsync(token);
-        try
-        {
-            lastKeyModifiers = 0; lastHidKeys = [];
-            await dev.SendAsync(new KeyboardInput { Modifiers = 0, Count = 0, Keys = [] }, token);
-        }
+        try { await SendKeyboardNeutralLockedAsync(dev, token); }
         finally { gate.Release(); }
+    }
+
+    private Task SendPadNeutralLockedAsync(ViiperDevice dev, CancellationToken token)
+    {
+        padBuffer.Buttons = 0; padBuffer.Lt = 0; padBuffer.Rt = 0;
+        padBuffer.Lx = 0; padBuffer.Ly = 0; padBuffer.Rx = 0; padBuffer.Ry = 0;
+        return dev.SendAsync(padBuffer, token);
+    }
+
+    private Task SendMouseNeutralLockedAsync(ViiperDevice dev, CancellationToken token)
+    {
+        mouseBuffer.Buttons = 0; mouseBuffer.Dx = 0; mouseBuffer.Dy = 0; mouseBuffer.Wheel = 0; mouseBuffer.Pan = 0;
+        return dev.SendAsync(mouseBuffer, token);
+    }
+
+    private Task SendKeyboardNeutralLockedAsync(ViiperDevice dev, CancellationToken token)
+    {
+        lastKeyModifiers = 0; lastHidKeys = [];
+        return dev.SendAsync(new KeyboardInput { Modifiers = 0, Count = 0, Keys = [] }, token);
     }
 
     private async Task SendAllNeutralLockedAsync(CancellationToken token)
@@ -484,9 +510,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
         sendCts.CancelAfter(SendTimeoutMs);
         if (gamepadDevice is { } pad)
         {
-            padBuffer.Buttons = 0; padBuffer.Lt = 0; padBuffer.Rt = 0;
-            padBuffer.Lx = 0; padBuffer.Ly = 0; padBuffer.Rx = 0; padBuffer.Ry = 0;
-            try { await pad.SendAsync(padBuffer, sendCts.Token); }
+            try { await SendPadNeutralLockedAsync(pad, sendCts.Token); }
             catch (Exception ex) when (ex is not OutOfMemoryException and not OperationCanceledException)
             {
                 log($"VIIPER Xbox 360 neutral reset failed ({ex.Message}); recovering gamepad.");
@@ -497,13 +521,11 @@ internal sealed class ViiperGamepad : IVirtualGamepad
         }
         if (mouseDevice is { } mouse)
         {
-            mouseBuffer.Buttons = 0; mouseBuffer.Dx = 0; mouseBuffer.Dy = 0; mouseBuffer.Wheel = 0; mouseBuffer.Pan = 0;
-            try { await mouse.SendAsync(mouseBuffer, sendCts.Token); } catch { }
+            try { await SendMouseNeutralLockedAsync(mouse, sendCts.Token); } catch { }
         }
         if (keyboardDevice is { } kb)
         {
-            lastKeyModifiers = 0; lastHidKeys = [];
-            try { await kb.SendAsync(new KeyboardInput { Modifiers = 0, Count = 0, Keys = [] }, sendCts.Token); } catch { }
+            try { await SendKeyboardNeutralLockedAsync(kb, sendCts.Token); } catch { }
         }
     }
 
@@ -543,60 +565,6 @@ internal sealed class ViiperGamepad : IVirtualGamepad
         gate.Dispose();
         recoveryGate.Dispose();
     }
-
-    private static byte[] MapWindowsVksToHid(ReadOnlySpan<byte> vks)
-    {
-        Span<byte> result = stackalloc byte[6];
-        int count = 0;
-        for (int i = 0; i < vks.Length && count < result.Length; i++)
-        {
-            byte hid = WindowsVkToHid(vks[i]);
-            if (hid == 0) continue;
-            bool dup = false;
-            for (int j = 0; j < count; j++) if (result[j] == hid) { dup = true; break; }
-            if (!dup) result[count++] = hid;
-        }
-        return count == 0 ? [] : result[..count].ToArray();
-    }
-
-    private static byte WindowsVkToHid(byte vk) => vk switch
-    {
-        >= 0x41 and <= 0x5A => (byte)(0x04 + (vk - 0x41)), // A-Z
-        >= 0x31 and <= 0x39 => (byte)(0x1E + (vk - 0x31)), // 1-9
-        0x30 => 0x27,                                       // 0
-        >= 0x70 and <= 0x7B => (byte)(0x3A + (vk - 0x70)), // F1-F12
-        0x0D => 0x28, // Enter
-        0x1B => 0x29, // Escape
-        0x08 => 0x2A, // Backspace
-        0x09 => 0x2B, // Tab
-        0x20 => 0x2C, // Space
-        0x2D => 0x49, // Insert
-        0x24 => 0x4A, // Home
-        0x21 => 0x4B, // PageUp
-        0x2E => 0x4C, // Delete
-        0x23 => 0x4D, // End
-        0x22 => 0x4E, // PageDown
-        0x27 => 0x4F, // Right
-        0x25 => 0x50, // Left
-        0x28 => 0x51, // Down
-        0x26 => 0x52, // Up
-        0xBD => 0x2D, // -  (VK_OEM_MINUS)
-        0xDE => 0x2E, // ^  (VK_OEM_7 on JIS)
-        0xDC => 0x89, // ¥  (VK_OEM_5 / Int3 on JIS)
-        0xC0 => 0x2F, // @  (VK_OEM_3 on JIS)
-        0xDB => 0x30, // [  (VK_OEM_4 on JIS)
-        0xDD => 0x31, // ]  (VK_OEM_6 on JIS)
-        0xBB => 0x33, // ;  (VK_OEM_PLUS on JIS)
-        0xBA => 0x34, // :  (VK_OEM_1 on JIS)
-        0xF3 or 0xF4 => 0x35, // 半角/全角 (Hankaku/Zenkaku)
-        0x1C => 0x8A, // 変換 (VK_CONVERT / Int4)
-        0x1D => 0x8B, // 無変換 (VK_NONCONVERT / Int5)
-        0xBC => 0x36, // ,  (VK_OEM_COMMA)
-        0xBE => 0x37, // .  (VK_OEM_PERIOD)
-        0xBF => 0x38, // /  (VK_OEM_2)
-        0xE2 => 0x87, // _ / \ (VK_OEM_102 / Int1 on JIS)
-        _ => 0
-    };
 
     private static async Task<ViiperClient> ConnectAndPingAsync(Process process, int apiPort, Func<bool> attachFailed, CancellationToken token)
     {

@@ -1,5 +1,4 @@
 using System.Security.Cryptography;
-using PocketFit.Hosting;
 
 namespace PocketFit.Tray;
 

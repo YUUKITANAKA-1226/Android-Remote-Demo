@@ -11,8 +11,6 @@ import android.view.Surface;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
-import java.util.Locale;
-import java.util.concurrent.atomic.AtomicLong;
 
 final class StreamMedia implements AutoCloseable {
     static final int CODEC_H264 = 0;
@@ -23,10 +21,17 @@ final class StreamMedia implements AutoCloseable {
         return codec == CODEC_AV1 ? "AV1" : codec == CODEC_HEVC ? "HEVC" : "H.264";
     }
 
+    private static String codecMime(int codec) {
+        return codec == CODEC_AV1 ? MediaFormat.MIMETYPE_VIDEO_AV1
+                : codec == CODEC_HEVC ? MediaFormat.MIMETYPE_VIDEO_HEVC
+                : MediaFormat.MIMETYPE_VIDEO_AVC;
+    }
+
     private final int width, height, fps, codec;
     private final Surface surface;
     private final MediaCodec.BufferInfo output = new MediaCodec.BufferInfo();
     private final StreamAudio audio;
+    private final StreamStats stats;
     private final String explicitDecoderName;
     private final Object videoLock = new Object();
     private MediaCodec decoder;
@@ -35,9 +40,6 @@ final class StreamMedia implements AutoCloseable {
     private volatile boolean needKey = true;
     private volatile boolean closed;
     private long lastTime;
-    private final AtomicLong frames = new AtomicLong();
-    private final AtomicLong dropped = new AtomicLong();
-    private final AtomicLong decodeUs = new AtomicLong();
 
     StreamMedia(int width, int height, int fps, Surface surface, int rate, int audioBufferMs,
                 int codec, String explicitDecoderName, boolean opus) {
@@ -47,6 +49,7 @@ final class StreamMedia implements AutoCloseable {
         this.codec = codec;
         this.surface = surface;
         this.explicitDecoderName = explicitDecoderName;
+        this.stats = new StreamStats(width, height, fps, codec);
         audio = rate == 0 ? null : StreamAudio.open(rate, audioBufferMs, opus);
     }
 
@@ -55,7 +58,6 @@ final class StreamMedia implements AutoCloseable {
     }
 
     static String findAv1Decoder(int width, int height, int fps) {
-        if (Build.VERSION.SDK_INT < 29) return null;
         return findHardwareDecoder(MediaFormat.MIMETYPE_VIDEO_AV1, width, height, fps);
     }
 
@@ -77,8 +79,12 @@ final class StreamMedia implements AutoCloseable {
     }
 
     void markPacketLoss() {
+        stats.recordLossStarted(needKey);
         needKey = true;
-        dropped.incrementAndGet();
+    }
+
+    void noteAbrRateChange() {
+        stats.recordAbrChange();
     }
 
     void video(byte[] packet, int length) throws IOException {
@@ -91,11 +97,12 @@ final class StreamMedia implements AutoCloseable {
     private void videoLocked(byte[] packet, int length) throws IOException {
         if (renderFailure != null) throw new IOException("映像デコーダーが停止しました", renderFailure);
         if (length < 2) throw new IOException("不正な映像フレームです");
+        stats.recordInputFrame(SystemClock.elapsedRealtime());
 
         boolean key;
         if (codec == CODEC_AV1) {
             key = isAv1KeyFrame(packet, length);
-            if (needKey && !key) { dropped.incrementAndGet(); return; }
+            if (needKey && !key) { stats.recordDropped(); return; }
             if (decoder == null) startDecoder(null, null, null);
         } else {
             if (length < 5) throw new IOException("不正な映像フレームです");
@@ -118,17 +125,16 @@ final class StreamMedia implements AutoCloseable {
                 }
                 start = next;
             }
-            if (needKey && !key) { dropped.incrementAndGet(); return; }
+            if (needKey && !key) { stats.recordDropped(); return; }
             if (decoder == null) {
-                if (sps == null || pps == null || (hevc && vps == null)) { dropped.incrementAndGet(); return; }
+                if (sps == null || pps == null || (hevc && vps == null)) { stats.recordDropped(); return; }
                 startDecoder(vps, sps, pps);
             }
         }
 
-        int index = decoder.dequeueInputBuffer(15_000);
+        int index = decoder.dequeueInputBuffer(2_000);
         if (index < 0) {
-            dropped.incrementAndGet();
-            needKey = true;
+            markPacketLoss();
             return;
         }
         ByteBuffer buffer = decoder.getInputBuffer(index);
@@ -169,10 +175,7 @@ final class StreamMedia implements AutoCloseable {
     }
 
     private MediaFormat decoderFormat(byte[] vps, byte[] sps, byte[] pps) {
-        String mime = codec == CODEC_AV1 ? MediaFormat.MIMETYPE_VIDEO_AV1
-                : codec == CODEC_HEVC ? MediaFormat.MIMETYPE_VIDEO_HEVC
-                : MediaFormat.MIMETYPE_VIDEO_AVC;
-        var format = MediaFormat.createVideoFormat(mime, width, height);
+        var format = MediaFormat.createVideoFormat(codecMime(codec), width, height);
         if (codec == CODEC_H264 && sps != null && pps != null) {
             format.setByteBuffer("csd-0", ByteBuffer.wrap(sps));
             format.setByteBuffer("csd-1", ByteBuffer.wrap(pps));
@@ -189,10 +192,7 @@ final class StreamMedia implements AutoCloseable {
 
     private MediaCodec createDecoder() throws IOException {
         if (explicitDecoderName != null) return MediaCodec.createByCodecName(explicitDecoderName);
-        String mime = codec == CODEC_AV1 ? MediaFormat.MIMETYPE_VIDEO_AV1
-                : codec == CODEC_HEVC ? MediaFormat.MIMETYPE_VIDEO_HEVC
-                : MediaFormat.MIMETYPE_VIDEO_AVC;
-        return MediaCodec.createDecoderByType(mime);
+        return MediaCodec.createDecoderByType(codecMime(codec));
     }
 
     private void startDecoder(byte[] vps, byte[] sps, byte[] pps) throws IOException {
@@ -231,13 +231,13 @@ final class StreamMedia implements AutoCloseable {
                 int next;
                 while ((next = decoder.dequeueOutputBuffer(output, 0)) >= 0) {
                     decoder.releaseOutputBuffer(latest, false);
-                    dropped.incrementAndGet();
+                    stats.recordDropped();
                     latest = next;
                     timestamp = output.presentationTimeUs;
                 }
-                decodeUs.addAndGet(Math.max(0, SystemClock.elapsedRealtimeNanos() / 1_000 - timestamp));
+                long decUs = Math.max(0, SystemClock.elapsedRealtimeNanos() / 1_000 - timestamp);
                 decoder.releaseOutputBuffer(latest, true);
-                frames.incrementAndGet();
+                stats.recordRenderedFrame(decUs, SystemClock.elapsedRealtime(), needKey);
             }
         } catch (RuntimeException error) {
             renderFailure = error;
@@ -249,24 +249,13 @@ final class StreamMedia implements AutoCloseable {
     }
 
     String[] stats(long elapsed, long bytes, long rtt, boolean udpActive, long fecRecovered) {
-        long rendered = frames.getAndSet(0);
-        long decodeTime = decodeUs.getAndSet(0);
-        double fpsValue = rendered * 1000.0 / elapsed;
-        String audioCodec = audio == null ? "" : (audio.isOpus() ? "Opus" : "PCM");
-        String audioStat = audio == null ? ""
-                : String.format(Locale.US, "   %s %dms(切%d)", audioCodec, audio.targetBufferMs(), audio.underrunCount() + audio.discardedCount());
-        String codecLabel = codecName(codec);
-        String transportLabel = udpActive ? (fecRecovered > 0 ? "UDP(FEC" + fecRecovered + ")" : "UDP") : "TCP";
-        String full = String.format(Locale.US, "%.0f FPS   %.1f Mbps   RTT %s   デコード %.1f ms   欠落 %d%s   %s/%s",
-                fpsValue, bytes * 0.008 / elapsed, rtt < 0 ? "–" : rtt + " ms",
-                rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), dropped.get(), audioStat, codecLabel, transportLabel);
-        String compactAudio = audio == null ? "" : " · 切" + (audio.underrunCount() + audio.discardedCount());
-        long dropTotal = dropped.get();
-        String compactDrop = dropTotal > 0 ? " · 欠" + dropTotal : "";
-        String compact = String.format(Locale.US, "%.0f FPS · %s · 復%.1fms%s%s · %s/%s",
-                fpsValue, rtt < 0 ? "–" : rtt + "ms",
-                rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), compactDrop, compactAudio, codecLabel, udpActive ? "UDP" : "TCP");
-        return new String[] {full, compact};
+        return stats.formatLiveStats(elapsed, bytes, rtt, udpActive, fecRecovered, audio);
+    }
+
+    String buildSessionSummary(long rttSumMs, long rttSamples, long rttMaxMs, boolean udpActive,
+                               long fecRecovered, int configuredBitrate, boolean adaptive, long receivedVideoFrames) {
+        return stats.buildSessionSummary(rttSumMs, rttSamples, rttMaxMs, udpActive, fecRecovered,
+                configuredBitrate, adaptive, receivedVideoFrames, audio);
     }
 
     private static int startCode(byte[] source, int start, int length) {

@@ -25,7 +25,7 @@ public final class HidService extends Service {
     static final int GAMEPAD = 1, MOUSE = 2, KEYBOARD = 3;
     static final byte[] NEUTRAL = {0, 0, 8, 0, 0, 0, 0, 0, 0};
     private static final byte[] EMPTY_KEYBOARD = new byte[8];
-    private static final byte[] DESCRIPTOR = hex(
+    private static final byte[] DESCRIPTOR = Wire.hexBytes(
             // Gamepad: 16 buttons, null-state eight-way hat, four signed axes, two unsigned triggers.
             "05 01 09 05 A1 01 85 01 05 09 19 01 29 10 15 00 25 01 75 01 95 10 81 02 " +
             "05 01 09 39 15 00 25 07 35 00 46 3B 01 65 14 75 04 95 01 81 42 65 00 45 00 75 04 81 03 " +
@@ -38,17 +38,20 @@ public final class HidService extends Service {
             "05 01 09 06 A1 01 85 03 05 07 19 E0 29 E7 15 00 25 01 75 01 95 08 81 02 " +
             "95 01 75 08 81 03 95 06 75 08 15 00 25 65 05 07 19 00 29 65 81 00 C0");
 
-    static HidService current;
+    static volatile HidService current;
     private final Handler handler = new Handler(Looper.getMainLooper());
     private final Object reportLock = new Object();
     private BluetoothAdapter adapter;
-    private BluetoothHidDevice profile;
-    private BluetoothDevice connected, connecting;
-    private boolean registered, registering, pairing, opened, closing;
+    private volatile BluetoothHidDevice profile;
+    private volatile BluetoothDevice connected;
+    private BluetoothDevice connecting;
+    private volatile boolean registered;
+    private boolean registering, pairing, opened, closing;
     private String target;
-    private String state = "Bluetooth HID を準備中";
+    private volatile String state = "Bluetooth HID を準備中";
     private byte[] gamepad = NEUTRAL.clone();
     private byte mouseButtons;
+    private final byte[] mouseReportScratch = new byte[4];
     private byte[] keyboard = EMPTY_KEYBOARD.clone();
     private final Runnable expirePairing = this::cancelPairing;
 
@@ -69,9 +72,7 @@ public final class HidService extends Service {
                 profile = null;
                 connected = connecting = null;
                 registered = registering = false;
-                gamepad = NEUTRAL.clone();
-                mouseButtons = 0;
-                keyboard = EMPTY_KEYBOARD.clone();
+                resetReports();
                 status("Bluetooth HID が停止しました。Bluetooth を確認してください");
             });
         }
@@ -87,9 +88,7 @@ public final class HidService extends Service {
                 connectIfReady();
             } else {
                 connected = connecting = null;
-                gamepad = NEUTRAL.clone();
-                mouseButtons = 0;
-                keyboard = EMPTY_KEYBOARD.clone();
+                resetReports();
                 status("HID を登録できません。端末の対応状況を確認してください");
             }
         }
@@ -105,7 +104,8 @@ public final class HidService extends Service {
                 connected = device;
                 connecting = null;
                 pairing = false;
-                getSharedPreferences("settings", MODE_PRIVATE).edit().putString("bluetooth_pc", target).apply();
+                getSharedPreferences(RemotePrefs.PREFS_NAME, MODE_PRIVATE)
+                        .edit().putString(RemotePrefs.KEY_BLUETOOTH_PC, target).apply();
                 release();
                 status("Bluetooth 接続済み · " + name(device));
                 Log.i(TAG, "HID connected");
@@ -116,9 +116,7 @@ public final class HidService extends Service {
                     (device.equals(connected) || device.equals(connecting))) {
                 if (device.equals(connected)) connected = null;
                 if (device.equals(connecting)) connecting = null;
-                gamepad = NEUTRAL.clone();
-                mouseButtons = 0;
-                keyboard = EMPTY_KEYBOARD.clone();
+                resetReports();
                 if (target != null && !device.getAddress().equals(target)) connectIfReady();
                 else status("Bluetooth 切断済み · 再接続待ち");
                 Log.i(TAG, "HID disconnected; registration=" + registered);
@@ -243,7 +241,11 @@ public final class HidService extends Service {
                 int stepX = Math.max(-127, Math.min(127, x));
                 int stepY = Math.max(-127, Math.min(127, y));
                 int stepW = Math.max(-127, Math.min(127, wheel));
-                if (!profile.sendReport(connected, MOUSE, new byte[] {buttons, (byte) stepX, (byte) stepY, (byte) stepW})) break;
+                mouseReportScratch[0] = buttons;
+                mouseReportScratch[1] = (byte) stepX;
+                mouseReportScratch[2] = (byte) stepY;
+                mouseReportScratch[3] = (byte) stepW;
+                if (!profile.sendReport(connected, MOUSE, mouseReportScratch)) break;
                 mouseButtons = buttons;
                 x -= stepX;
                 y -= stepY;
@@ -275,6 +277,18 @@ public final class HidService extends Service {
         return false;
     }
 
+    private void resetReports() {
+        synchronized (reportLock) {
+            resetReportsLocked();
+        }
+    }
+
+    private void resetReportsLocked() {
+        gamepad = NEUTRAL.clone();
+        mouseButtons = 0;
+        keyboard = EMPTY_KEYBOARD.clone();
+    }
+
     void release() {
         synchronized (reportLock) {
             if (connected()) {
@@ -282,9 +296,7 @@ public final class HidService extends Service {
                 profile.sendReport(connected, MOUSE, new byte[4]);
                 profile.sendReport(connected, KEYBOARD, EMPTY_KEYBOARD);
             }
-            gamepad = NEUTRAL.clone();
-            mouseButtons = 0;
-            keyboard = EMPTY_KEYBOARD.clone();
+            resetReportsLocked();
         }
     }
 
@@ -334,12 +346,5 @@ public final class HidService extends Service {
     static String name(BluetoothDevice device) {
         String name = device.getName();
         return name == null ? device.getAddress() : name;
-    }
-
-    private static byte[] hex(String source) {
-        String[] bytes = source.split(" ");
-        byte[] result = new byte[bytes.length];
-        for (int i = 0; i < bytes.length; i++) result[i] = (byte) Integer.parseInt(bytes[i], 16);
-        return result;
     }
 }

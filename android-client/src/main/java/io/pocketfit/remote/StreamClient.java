@@ -29,8 +29,6 @@ import javax.net.ssl.TrustManager;
 import javax.net.ssl.X509TrustManager;
 
 final class StreamClient implements AutoCloseable {
-    private static final int MAX_PACKET = 4 * 1024 * 1024;
-
     record Options(String address, String fingerprintId, byte[] fingerprint, String pin, boolean registered,
                    int height, int fps, int bitrate, int monitor, int videoCodec, boolean adaptiveBitrate,
                    boolean preferOpus, boolean preferUdp, boolean enableRumble) {
@@ -47,6 +45,7 @@ final class StreamClient implements AutoCloseable {
         void registrationRequired(String fingerprintId);
         void ready(int width, int height, String fingerprintId, int monitorCount, int activeMonitor, int videoCodec);
         void rumble(int left, int right);
+        default void sessionSummary(String summary) { }
         void closed(String reason);
     }
 
@@ -74,7 +73,7 @@ final class StreamClient implements AutoCloseable {
     void start() { new Thread(this::run, "PocketFit stream").start(); }
     void volume(float newVolume) { volume = newVolume; }
     boolean ready() { return ready && !closed; }
-    boolean isUsb() { return "127.0.0.1".equals(options.address()); }
+    boolean isUsb() { return USB_LOOPBACK_HOST.equals(options.address()); }
 
     void pointer(boolean move, int buttons, int x, int y, int wheel) {
         if (!ready()) return;
@@ -173,14 +172,12 @@ final class StreamClient implements AutoCloseable {
             }
         } catch (Exception failure) {
             if (mediaFailure != null) {
-                String detail = mediaFailure.getMessage();
-                error = "配信切断 · " + (detail == null || detail.isBlank() ? mediaFailure.getClass().getSimpleName() : detail);
+                error = "配信切断 · " + errorDetail(mediaFailure);
             } else if (!closed) {
                 if (isUsb() && failure instanceof java.net.ConnectException) {
                     error = "USB未接続（PCとUSB-Cでつなぎ、Windows側が待ち受け中か確認してください）";
                 } else {
-                    String detail = failure.getMessage();
-                    error = "配信切断 · " + (detail == null || detail.isBlank() ? failure.getClass().getSimpleName() : detail);
+                    error = "配信切断 · " + errorDetail(failure);
                 }
             }
         } finally {
@@ -199,10 +196,10 @@ final class StreamClient implements AutoCloseable {
             socket = raw;
             if (closed) return;
             raw.setTcpNoDelay(true);
-            raw.connect(new InetSocketAddress(options.address(), 47990), 5_000);
+            raw.connect(new InetSocketAddress(options.address(), STREAM_PORT), 5_000);
             raw.setSoTimeout(7_000);
             var ssl = (SSLSocket) tls(options.fingerprint(), peerCertHash).getSocketFactory()
-                    .createSocket(raw, options.address(), 47990, true);
+                    .createSocket(raw, options.address(), STREAM_PORT, true);
             try (ssl) {
                 ssl.setEnabledProtocols(Build.VERSION.SDK_INT >= 29
                         ? new String[] {"TLSv1.3", "TLSv1.2"} : new String[] {"TLSv1.2"});
@@ -242,7 +239,7 @@ final class StreamClient implements AutoCloseable {
                 try (var media = new StreamMedia(settings.width(), settings.height(), settings.fps(), surface,
                         settings.audioRate(), audioBufferMs, settings.videoCodec(), decoderName, settings.opus());
                      var udpReceiver = settings.udpConfig() != null
-                             ? new UdpMediaReceiver(options.address(), settings.udpConfig(), media, () -> volume,
+                             ? new UdpMediaReceiver(options.address(), settings.udpConfig(), settings.fps(), media, () -> volume,
                                      this::requestKeyframe, err -> { mediaFailure = err; close(); })
                              : null) {
                     if (udpReceiver != null) udpReceiver.start();
@@ -252,21 +249,37 @@ final class StreamClient implements AutoCloseable {
             }
         } finally {
             listener.rumble(0, 0);
-            if (sender != null) sender.interrupt();
+            if (sender != null) {
+                sender.interrupt();
+                try { sender.join(200); }
+                catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            }
         }
+    }
+
+    private static String errorDetail(Throwable error) {
+        String detail = error.getMessage();
+        return detail == null || detail.isBlank() ? error.getClass().getSimpleName() : detail;
     }
 
     private record MediaSettings(int width, int height, int audioRate, int fps, int monitorCount,
                                  int activeMonitor, int videoCodec, boolean adaptive, boolean opus,
-                                 boolean rumble, UdpMediaReceiver.Config udpConfig) {
+                                 UdpMediaReceiver.Config udpConfig) {
         private static MediaSettings parse(String response, int requestedCodec, boolean hasHevcDecoder,
                                            boolean requestAdaptive, boolean requestOpus,
                                            boolean requestUdp, boolean requestRumble) throws IOException {
             String[] fields = response.split("\n");
             if (fields.length != 5 && fields.length < 7) throw new IOException("配信設定が無効です");
-            int width = Integer.parseInt(fields[0]), height = Integer.parseInt(fields[1]);
-            int audioRate = Integer.parseInt(fields[2]), channels = Integer.parseInt(fields[3]);
-            int fps = Integer.parseInt(fields[4]);
+            int width, height, audioRate, channels, fps;
+            try {
+                width = Integer.parseInt(fields[0]);
+                height = Integer.parseInt(fields[1]);
+                audioRate = Integer.parseInt(fields[2]);
+                channels = Integer.parseInt(fields[3]);
+                fps = Integer.parseInt(fields[4]);
+            } catch (NumberFormatException error) {
+                throw new IOException("配信設定の数値が無効です", error);
+            }
             int videoCodec = StreamMedia.CODEC_H264;
             if (fields.length >= 8) {
                 switch (fields[7]) {
@@ -312,10 +325,15 @@ final class StreamClient implements AutoCloseable {
                     (rumble && !requestRumble) ||
                     !((audioRate == 0 && channels == 0) || (audioRate == 48000 && channels == 2)))
                 throw new IOException("配信設定が無効です");
-            int monitorCount = fields.length >= 7 ? Math.max(1, Integer.parseInt(fields[5])) : 1;
-            int activeMonitor = fields.length >= 7 ? Math.max(0, Integer.parseInt(fields[6])) : 0;
+            int monitorCount, activeMonitor;
+            try {
+                monitorCount = fields.length >= 7 ? Math.max(1, Integer.parseInt(fields[5])) : 1;
+                activeMonitor = fields.length >= 7 ? Math.max(0, Integer.parseInt(fields[6])) : 0;
+            } catch (NumberFormatException error) {
+                throw new IOException("モニター情報が無効です", error);
+            }
             return new MediaSettings(width, height, audioRate, fps, monitorCount, activeMonitor,
-                    videoCodec, adaptive, opus, rumble, udpConfig);
+                    videoCodec, adaptive, opus, udpConfig);
         }
     }
 
@@ -416,63 +434,91 @@ final class StreamClient implements AutoCloseable {
         long updated = SystemClock.elapsedRealtime();
         long rtt = -1, bytes = 0;
         long lastPong = 0;
+        long rttSum = 0, rttSamples = 0, rttMax = 0;
+        long totalReceivedFrames = 0;
+        boolean everUdpActive = false;
         int receivedFrames = 0, targetRate = options.bitrate();
         byte[] packetBuffer = new byte[128 * 1024];
-        while (!closed) {
-            int kind = in.readUnsignedByte();
-            int size = in.readInt();
-            if (size < 0 || size > MAX_PACKET) throw new IOException("配信データのサイズが無効です");
-            if (size > packetBuffer.length) {
-                packetBuffer = new byte[Math.min(MAX_PACKET, Math.max(size, packetBuffer.length * 2))];
-            }
-            in.readFully(packetBuffer, 0, size);
-            long now = SystemClock.elapsedRealtime();
-            bytes += size + 5;
-            switch (kind) {
-                case VIDEO -> {
-                    if (adaptive) receivedFrames++;
-                    media.video(packetBuffer, size);
+        try {
+            while (!closed) {
+                int kind = in.readUnsignedByte();
+                int size = in.readInt();
+                if (size < 0 || size > MAX_FRAME_BYTES) throw new IOException("配信データのサイズが無効です");
+                if (size > packetBuffer.length) {
+                    packetBuffer = new byte[Math.min(MAX_FRAME_BYTES, Math.max(size, packetBuffer.length * 2))];
                 }
-                case AUDIO -> media.audio(packetBuffer, size, volume);
-                case PONG -> {
-                    if (size != 8) throw new IOException("RTT応答の形式が無効です");
-                    rtt = now - ByteBuffer.wrap(packetBuffer, 0, 8).getLong();
-                    lastPong = now;
-                }
-                case VIDEO_RATE -> {
-                    if (!adaptive || size != 4) throw new IOException("自動ビットレートの通知が無効です");
-                    targetRate = ByteBuffer.wrap(packetBuffer, 0, 4).getInt();
-                    if (targetRate < 6 || targetRate > options.bitrate())
-                        throw new IOException("自動ビットレートの値が範囲外です");
-                    Log.i("PocketFitStream", "Adaptive video target " + targetRate + " Mbps");
-                }
-                case RUMBLE -> {
-                    if (size != 2) throw new IOException("振動データの形式が無効です");
-                    listener.rumble(packetBuffer[0] & 0xFF, packetBuffer[1] & 0xFF);
-                }
-                case ERROR -> throw new IOException(new String(packetBuffer, 0, size, StandardCharsets.UTF_8));
-                default -> throw new IOException("不明な配信データです");
-            }
-            if (now - updated >= 1_000) {
-                long elapsed = now - updated;
-                long totalBytes = bytes + (udpReceiver != null ? udpReceiver.drainBytes() : 0);
-                long totalFrames = receivedFrames + (udpReceiver != null ? udpReceiver.drainFrames() : 0);
-                boolean udpActive = udpReceiver != null && udpReceiver.isActive();
-                long fecCount = udpReceiver != null ? udpReceiver.fecRecoveredCount() : 0;
-                String[] lines = media.stats(elapsed, totalBytes, rtt, udpActive, fecCount);
-                String target = adaptive ? " · 自動 " + targetRate + " Mbps" : "";
-                listener.stats(lines[0] + target, lines[1] + target);
-                if (adaptive && rtt >= 0 && rtt <= 5_000 && now - lastPong <= 2_000) {
-                    int arrivalFps = Math.min(240, (int) Math.round(totalFrames * 1_000.0 / elapsed));
-                    byte[] payload = ByteBuffer.allocate(8).putInt((int) rtt).putInt(arrivalFps).array();
-                    synchronized (controls) {
-                        pendingFeedback = frame(NETWORK_FEEDBACK, payload);
-                        controls.notifyAll();
+                in.readFully(packetBuffer, 0, size);
+                long now = SystemClock.elapsedRealtime();
+                bytes += size + 5;
+                switch (kind) {
+                    case VIDEO -> {
+                        receivedFrames++;
+                        totalReceivedFrames++;
+                        media.video(packetBuffer, size);
                     }
+                    case AUDIO -> media.audio(packetBuffer, size, volume);
+                    case PONG -> {
+                        if (size != 8) throw new IOException("RTT応答の形式が無効です");
+                        rtt = now - ByteBuffer.wrap(packetBuffer, 0, 8).getLong();
+                        lastPong = now;
+                        if (rtt >= 0 && rtt <= 5_000) {
+                            rttSum += rtt;
+                            rttSamples++;
+                            if (rtt > rttMax) rttMax = rtt;
+                        }
+                    }
+                    case VIDEO_RATE -> {
+                        if (!adaptive || size != 4) throw new IOException("自動ビットレートの通知が無効です");
+                        targetRate = ByteBuffer.wrap(packetBuffer, 0, 4).getInt();
+                        if (targetRate < 6 || targetRate > options.bitrate())
+                            throw new IOException("自動ビットレートの値が範囲外です");
+                        media.noteAbrRateChange();
+                        Log.i("PocketFitStream", "Adaptive video target " + targetRate + " Mbps");
+                    }
+                    case RUMBLE -> {
+                        if (size != 2) throw new IOException("振動データの形式が無効です");
+                        listener.rumble(packetBuffer[0] & 0xFF, packetBuffer[1] & 0xFF);
+                    }
+                    case ERROR -> throw new IOException(new String(packetBuffer, 0, size, StandardCharsets.UTF_8));
+                    default -> throw new IOException("不明な配信データです");
                 }
-                receivedFrames = 0;
-                updated = now;
-                bytes = 0;
+                if (now - updated >= 1_000) {
+                    long elapsed = now - updated;
+                    long udpBytes = udpReceiver != null ? udpReceiver.drainBytes() : 0;
+                    long udpFrames = udpReceiver != null ? udpReceiver.drainFrames() : 0;
+                    long totalBytes = bytes + udpBytes;
+                    long totalFrames = receivedFrames + udpFrames;
+                    totalReceivedFrames += udpFrames;
+                    boolean udpActive = udpReceiver != null && udpReceiver.isActive();
+                    if (udpActive) everUdpActive = true;
+                    long fecCount = udpReceiver != null ? udpReceiver.fecRecoveredCount() : 0;
+                    String[] lines = media.stats(elapsed, totalBytes, rtt, udpActive, fecCount);
+                    String target = adaptive ? " · 自動 " + targetRate + " Mbps" : "";
+                    listener.stats(lines[0] + target, lines[1] + target);
+                    if (adaptive && rtt >= 0 && rtt <= 5_000 && now - lastPong <= 2_000) {
+                        int arrivalFps = Math.min(240, (int) Math.round(totalFrames * 1_000.0 / elapsed));
+                        byte[] payload = ByteBuffer.allocate(8).putInt((int) rtt).putInt(arrivalFps).array();
+                        synchronized (controls) {
+                            pendingFeedback = frame(NETWORK_FEEDBACK, payload);
+                            controls.notifyAll();
+                        }
+                    }
+                    receivedFrames = 0;
+                    updated = now;
+                    bytes = 0;
+                }
+            }
+        } finally {
+            if (udpReceiver != null) {
+                totalReceivedFrames += udpReceiver.drainFrames();
+                if (udpReceiver.isActive()) everUdpActive = true;
+            }
+            long fecTotal = udpReceiver != null ? udpReceiver.fecRecoveredCount() : 0;
+            String summary = media.buildSessionSummary(rttSum, rttSamples, rttMax, everUdpActive, fecTotal,
+                    options.bitrate(), adaptive, totalReceivedFrames);
+            if (summary != null) {
+                Log.i("PocketFitStream", "Session summary:\n" + summary);
+                listener.sessionSummary(summary);
             }
         }
     }

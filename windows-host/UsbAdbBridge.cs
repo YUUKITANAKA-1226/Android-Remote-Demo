@@ -35,14 +35,7 @@ public sealed class UsbAdbBridge : IDisposable
         {
             if (Path.IsPathFullyQualified(candidate) && File.Exists(candidate)) return candidate;
         }
-        foreach (string folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
-        {
-            string trimmed = folder.Trim().Trim('"');
-            if (!Path.IsPathFullyQualified(trimmed)) continue;
-            string candidate = Path.Combine(trimmed, "adb.exe");
-            if (File.Exists(candidate)) return candidate;
-        }
-        return null;
+        return HostStorage.FindExecutableInPath("adb.exe");
     }
 
     public async Task RunAsync(CancellationToken stop)

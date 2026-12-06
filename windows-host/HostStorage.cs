@@ -92,6 +92,28 @@ public static class HostStorage
         info.SetAccessControl(security);
     }
 
+    public static void WriteJsonAtomic<T>(string path, T value, JsonSerializerOptions? options = null, bool adminOnlyAcl = false)
+    {
+        string? dir = Path.GetDirectoryName(path);
+        if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
+        string temporary = path + ".tmp";
+        File.WriteAllText(temporary, JsonSerializer.Serialize(value, options));
+        File.Move(temporary, path, overwrite: true);
+        if (adminOnlyAcl) ApplyAdminOnlyFileAcl(path);
+    }
+
+    public static string? FindExecutableInPath(string executableName)
+    {
+        foreach (string folder in (Environment.GetEnvironmentVariable("PATH") ?? "").Split(Path.PathSeparator, StringSplitOptions.RemoveEmptyEntries))
+        {
+            string trimmed = folder.Trim().Trim('"');
+            if (!Path.IsPathFullyQualified(trimmed)) continue;
+            string candidate = Path.Combine(trimmed, executableName);
+            if (File.Exists(candidate)) return candidate;
+        }
+        return null;
+    }
+
     public static void MigrateFromUserData(string? userDataDirectory, Action<string> log)
     {
         EnsureMachineDirectoriesAndAcl();

@@ -57,13 +57,7 @@ public sealed class TrustedDevices(string directory)
         finally { mutex.ReleaseMutex(); }
     }
 
-    private void Save(List<TrustedDevice> devices)
-    {
-        Directory.CreateDirectory(directory);
-        var temporary = PathName + ".tmp";
-        File.WriteAllText(temporary, JsonSerializer.Serialize(devices));
-        File.Move(temporary, PathName, overwrite: true);
-    }
+    private void Save(List<TrustedDevice> devices) => HostStorage.WriteJsonAtomic(PathName, devices);
 
     private static string GetMutexName(string directory)
     {

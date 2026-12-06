@@ -19,6 +19,7 @@ public sealed record HostStatus(VideoListener? Video, string? Pin, HostApproval?
 public sealed class HostRuntime(HostOptions options, Action<string> log, Action<string>? pinIssued = null,
     Action<VideoListener>? videoStarted = null, TrustedDevices? trustedDevices = null)
 {
+    private const string SessionBusyMessage = "別の端末が配信中です。";
     private readonly HostState streaming = new(log);
     private readonly TrustedDevices devices = trustedDevices ?? new(options.DataDirectory ?? HostNetwork.DataDirectory);
     private readonly object trustGate = new();
@@ -33,6 +34,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
 
     public bool Approve(Guid requestId) => streaming.Respond(requestId, true);
     public bool Reject(Guid requestId) => streaming.Respond(requestId, false);
+    public bool RejectPending() => streaming.RejectPending();
 
     public bool ForgetDevice(string keyId)
     {
@@ -94,14 +96,14 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
         stop.ThrowIfCancellationRequested();
         using var certificate = LoadCertificate();
         IPAddress bindAddress = options.ListenAllLocal ? IPAddress.Any : address;
-        using var listener = new TcpListener(bindAddress, 47990);
+        using var listener = new TcpListener(bindAddress, HostNetwork.StreamingPort);
         listener.Start(4);
         TcpListener? loopbackListener = null;
         if (!options.ListenAllLocal && !IPAddress.IsLoopback(bindAddress))
         {
             try
             {
-                loopbackListener = new TcpListener(IPAddress.Loopback, 47990);
+                loopbackListener = new TcpListener(IPAddress.Loopback, HostNetwork.StreamingPort);
                 loopbackListener.Start(4);
             }
             catch (SocketException)
@@ -110,15 +112,15 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                 loopbackListener = null;
             }
         }
-        var info = new VideoListener(address, 47990, certificate.GetCertHashString(HashAlgorithmName.SHA256));
+        var info = new VideoListener(address, HostNetwork.StreamingPort, certificate.GetCertHashString(HashAlgorithmName.SHA256));
         video = info;
-        log($"Pocket Fit Host listening on {(options.ListenAllLocal ? $"all local interfaces ({address}:47990)" : listener.LocalEndpoint)} ({options.Encoder})");
+        log($"Pocket Fit Host listening on {(options.ListenAllLocal ? $"all local interfaces ({address}:{HostNetwork.StreamingPort})" : listener.LocalEndpoint)} ({options.Encoder})");
         videoStarted?.Invoke(info);
         NewPin();
         using var discoveryStop = CancellationTokenSource.CreateLinkedTokenSource(stop);
         using var discovery = HostDiscovery.TryStart(info, options.ListenAllLocal, log);
         var discoveryTask = discovery?.RunAsync(discoveryStop.Token) ?? Task.CompletedTask;
-        using var adbBridge = options.EnableUsbAdb ? new UsbAdbBridge(47990, log) : null;
+        using var adbBridge = options.EnableUsbAdb ? new UsbAdbBridge(HostNetwork.StreamingPort, log) : null;
         usbBridge = adbBridge;
         var usbTask = adbBridge?.RunAsync(discoveryStop.Token) ?? Task.CompletedTask;
         async Task AcceptLoop(TcpListener source)
@@ -126,7 +128,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
             while (!stop.IsCancellationRequested)
             {
                 var socket = await source.AcceptTcpClientAsync(stop);
-                if (socket.Client.RemoteEndPoint is not IPEndPoint peer || !HostNetwork.IsLocal(peer.Address) || !streaming.TryReserve(socket))
+                if (socket.Client.RemoteEndPoint is not IPEndPoint peer || !HostNetwork.IsLocal(peer.Address) || !streaming.TryBeginHandshake(socket, peer.Address))
                 {
                     socket.Dispose();
                     continue;
@@ -163,8 +165,12 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
             using (socket)
             {
                 socket.NoDelay = true;
+                // Bound kernel TCP send buffer so Wi-Fi TCP fallback cannot build multi-second bufferbloat,
+                // while keeping loopback (USB-C) roomy for 50 Mbps bursts.
+                socket.SendBufferSize = IPAddress.IsLoopback(peer.Address) ? 512 * 1024 : 256 * 1024;
                 using var ssl = new SslStream(socket.GetStream());
-                using var handshake = new CancellationTokenSource(TimeSpan.FromSeconds(8));
+                using var handshake = CancellationTokenSource.CreateLinkedTokenSource(stop);
+                handshake.CancelAfter(TimeSpan.FromSeconds(8));
                 await ssl.AuthenticateAsServerAsync(new SslServerAuthenticationOptions
                 {
                     ServerCertificate = certificate,
@@ -180,58 +186,29 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                 }
 
                 string device = $"{hello.Name} ({peer.Address})";
-                if (!await Authorize(ssl, socket, hello, device, handshake.Token)) return;
+                if (!await Authorize(ssl, socket, peer.Address, hello, device, handshake.Token)) return;
 
-                VideoCodec codec = VideoCodec.H264;
-                if (hello.PreferAv1 && options.Encoder == "nvenc" && await av1Available.Value)
-                {
-                    codec = VideoCodec.Av1;
-                }
-                else if ((hello.PreferAv1 || hello.PreferHevc) && options.Encoder == "nvenc" && await hevcAvailable.Value)
-                {
-                    codec = VideoCodec.Hevc;
-                    if (hello.PreferAv1) log("AV1 が使えないため HEVC で配信します。");
-                }
-                else if (hello.PreferAv1 || hello.PreferHevc)
-                {
-                    log($"{(hello.PreferAv1 ? "AV1" : "HEVC")} が使えないため H.264 で配信します。");
-                }
-
-                var allMonitors = DxgiDisplay.EnumerateMonitors();
-                DxgiMonitor? selectedMonitor = hello.MonitorIndex >= 0 && allMonitors.Count > 0
-                    ? allMonitors[hello.MonitorIndex % allMonitors.Count]
-                    : DxgiDisplay.FindMonitor(allMonitors, options.MonitorId);
+                VideoCodec codec = await SelectVideoCodecAsync(hello);
                 stop.ThrowIfCancellationRequested();
-                using var displayMode = options.Auto1080pSingleMonitor && hello.Height == 1080 && allMonitors.Count == 1
-                    && selectedMonitor != null && WindowsInput.IsDefaultDesktop()
-                    ? DxgiDisplay.TryUse1080p(selectedMonitor, log, out selectedMonitor)
-                    : null;
-                int activeMonitorIndex = 0;
-                if (selectedMonitor != null)
+                var (selectedMonitor, monitorBounds, monitorCount, activeMonitorIndex, displayMode) = ResolveMonitorAndMode(hello);
+                using (displayMode)
                 {
-                    for (int i = 0; i < allMonitors.Count; i++)
-                    {
-                        if (allMonitors[i].Id == selectedMonitor.Id) { activeMonitorIndex = i; break; }
-                    }
+                    var size = VideoCapture.Fit(monitorBounds.Width, monitorBounds.Height, hello.Height);
+                    bool isUsb = IPAddress.IsLoopback(peer.Address);
+                    using var udpMedia = !isUsb && hello.PreferUdp ? UdpMediaSession.TryCreate(peer.Address, log) : null;
+                    var sessionConfig = new RemoteSessionConfig(
+                        options.Ffmpeg, options.Encoder, selectedMonitor, monitorBounds, size,
+                        hello.Fps, hello.Bitrate, options.MutePcSpeaker, isUsb,
+                        monitorCount, activeMonitorIndex, options.AllowSecureDesktop, codec,
+                        hello.AdaptiveBitrate, hello.PreferOpus, hello.SupportsRumble);
+                    await using var stream = new RemoteSession(ssl, sessionConfig, sharedGamepad, log, udpMedia);
+                    streaming.SetStreamingClient(isUsb ? $"{hello.Name} (USB-C)" : device);
+                    string codecName = codec.ToDisplayName();
+                    string audioName = hello.PreferOpus ? "Opus" : "PCM";
+                    string transportName = udpMedia != null ? "UDP+TLS" : "TLS/TCP";
+                    log($"Streaming to {(isUsb ? "USB-C" : peer.Address.ToString())}: {size.Width}x{size.Height} at {hello.Fps} fps, {codecName}/{audioName}/{transportName} ({selectedMonitor?.Label ?? "Primary"})");
+                    await stream.Run(stop);
                 }
-                int monitorCount = Math.Max(1, allMonitors.Count);
-                var primary = WindowsInput.DesktopBounds();
-                var monitorBounds = selectedMonitor != null
-                    ? (selectedMonitor.Left, selectedMonitor.Top, selectedMonitor.Width, selectedMonitor.Height)
-                    : (0, 0, primary.Width, primary.Height);
-                var size = VideoCapture.Fit(monitorBounds.Item3, monitorBounds.Item4, hello.Height);
-                bool isUsb = IPAddress.IsLoopback(peer.Address);
-                using var udpMedia = !isUsb && hello.PreferUdp ? UdpMediaSession.TryCreate(peer.Address, log) : null;
-                await using var stream = new RemoteSession(ssl, options.Ffmpeg, options.Encoder, selectedMonitor,
-                    monitorBounds, size, hello.Fps, hello.Bitrate, options.MutePcSpeaker, sharedGamepad, isUsb, log,
-                    monitorCount, activeMonitorIndex, options.AllowSecureDesktop, codec, hello.AdaptiveBitrate,
-                    hello.PreferOpus, udpMedia, hello.SupportsRumble);
-                streaming.SetStreamingClient(isUsb ? $"{hello.Name} (USB-C)" : device);
-                string codecName = codec.ToDisplayName();
-                string audioName = hello.PreferOpus ? "Opus" : "PCM";
-                string transportName = udpMedia != null ? "UDP+TLS" : "TLS/TCP";
-                log($"Streaming to {(isUsb ? "USB-C" : peer.Address.ToString())}: {size.Width}x{size.Height} at {hello.Fps} fps, {codecName}/{audioName}/{transportName} ({selectedMonitor?.Label ?? "Primary"})");
-                await stream.Run(stop);
             }
         }
         catch (Exception ex) when (IsHostFailure(ex) || ex is OperationCanceledException or
@@ -246,18 +223,63 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
         }
     }
 
-    private async Task<bool> Authorize(Stream ssl, TcpClient socket, StreamHello hello, string displayName, CancellationToken handshake)
+    private async Task<VideoCodec> SelectVideoCodecAsync(StreamHello hello)
+    {
+        if (hello.PreferAv1 && options.Encoder == "nvenc" && await av1Available.Value)
+            return VideoCodec.Av1;
+        if ((hello.PreferAv1 || hello.PreferHevc) && options.Encoder == "nvenc" && await hevcAvailable.Value)
+        {
+            if (hello.PreferAv1) log("AV1 が使えないため HEVC で配信します。");
+            return VideoCodec.Hevc;
+        }
+        if (hello.PreferAv1 || hello.PreferHevc)
+            log($"{(hello.PreferAv1 ? "AV1" : "HEVC")} が使えないため H.264 で配信します。");
+        return VideoCodec.H264;
+    }
+
+    private (DxgiMonitor? Monitor, (int Left, int Top, int Width, int Height) Bounds, int MonitorCount, int ActiveIndex, IDisposable? DisplayMode)
+        ResolveMonitorAndMode(StreamHello hello)
+    {
+        var allMonitors = DxgiDisplay.EnumerateMonitors();
+        DxgiMonitor? selectedMonitor = hello.MonitorIndex >= 0 && allMonitors.Count > 0
+            ? allMonitors[hello.MonitorIndex % allMonitors.Count]
+            : DxgiDisplay.FindMonitor(allMonitors, options.MonitorId);
+        IDisposable? displayMode = options.Auto1080pSingleMonitor && hello.Height == 1080 && allMonitors.Count == 1
+            && selectedMonitor != null && WindowsInput.IsDefaultDesktop()
+            ? DxgiDisplay.TryUse1080p(selectedMonitor, log, out selectedMonitor)
+            : null;
+        int activeMonitorIndex = 0;
+        if (selectedMonitor != null)
+        {
+            for (int i = 0; i < allMonitors.Count; i++)
+            {
+                if (allMonitors[i].Id == selectedMonitor.Id) { activeMonitorIndex = i; break; }
+            }
+        }
+        int monitorCount = Math.Max(1, allMonitors.Count);
+        var primary = WindowsInput.DesktopBounds();
+        (int Left, int Top, int Width, int Height) monitorBounds = selectedMonitor != null
+            ? (selectedMonitor.Left, selectedMonitor.Top, selectedMonitor.Width, selectedMonitor.Height)
+            : (0, 0, primary.Width, primary.Height);
+        return (selectedMonitor, monitorBounds, monitorCount, activeMonitorIndex, displayMode);
+    }
+
+    private static Task WriteErrorAsync(Stream ssl, string message, CancellationToken token) =>
+        Wire.Write(ssl, Wire.Error, System.Text.Encoding.UTF8.GetBytes(message), token);
+
+    private async Task<bool> Authorize(Stream ssl, TcpClient socket, IPAddress peerAddress, StreamHello hello, string displayName, CancellationToken handshake)
     {
         bool unlockedDesktop = WindowsInput.IsDefaultDesktop();
         if (!unlockedDesktop && hello.Method != LoginMethod.Registered)
         {
-            await Wire.Write(ssl, Wire.Error, "PCがロック中のため、登録済み端末のみ接続できます。"u8.ToArray(), handshake);
+            await WriteErrorAsync(ssl, "PCがロック中のため、登録済み端末のみ接続できます。", handshake);
             return false;
         }
 
         if (hello.Method is LoginMethod.LegacyPin or LoginMethod.Pair && !streaming.CheckPin(hello.Pin))
         {
-            await Wire.Write(ssl, Wire.Error, "PINが無効です。Windowsで新しいPINを発行してください。"u8.ToArray(), handshake);
+            streaming.RecordAuthFailure(peerAddress);
+            await WriteErrorAsync(ssl, "PINが無効です。Windowsで新しいPINを発行してください。", handshake);
             return false;
         }
 
@@ -267,20 +289,27 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
             byte[]? challenge = key == null ? null : await StreamHello.VerifyAsync(ssl, key, handshake);
             if (challenge == null)
             {
-                await Wire.Write(ssl, Wire.Error, "端末の鍵を確認できませんでした。"u8.ToArray(), handshake);
+                streaming.RecordAuthFailure(peerAddress);
+                await WriteErrorAsync(ssl, "端末の鍵を確認できませんでした。", handshake);
                 return false;
             }
 
             if (hello.Method is LoginMethod.Registered or LoginMethod.ApprovePair)
             {
                 bool trusted;
+                bool activated = false;
                 lock (trustGate)
                 {
                     trusted = devices.Contains(keyId);
-                    if (trusted) streaming.Authenticate(keyId);
+                    if (trusted) activated = streaming.TryActivateSession(socket, keyId);
                 }
                 if (trusted)
                 {
+                    if (!activated)
+                    {
+                        await WriteErrorAsync(ssl, SessionBusyMessage, handshake);
+                        return false;
+                    }
                     if (hello.Method == LoginMethod.ApprovePair) await Wire.Write(ssl, Wire.Paired, [], handshake);
                     return true;
                 }
@@ -294,34 +323,57 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
             string? confirmationCode = hello.Method == LoginMethod.ApprovePair && video != null
                 ? StreamHello.ConfirmationCode(video.Fingerprint, keyId, challenge)
                 : null;
-            if (!await Confirm(ssl, socket, displayName, true, confirmationCode)) return false;
+            if (!await Confirm(ssl, socket, peerAddress, displayName, true, confirmationCode)) return false;
             using var saved = new CancellationTokenSource(TimeSpan.FromSeconds(2));
             try
             {
+                bool activated;
                 lock (trustGate)
                 {
-                    devices.Register(keyId, hello.Name);
-                    streaming.Authenticate(keyId);
+                    activated = streaming.TryActivateSession(socket, keyId);
+                    if (activated) devices.Register(keyId, hello.Name);
+                }
+                if (!activated)
+                {
+                    await WriteErrorAsync(ssl, SessionBusyMessage, saved.Token);
+                    return false;
                 }
             }
             catch (Exception error) when (IsHostFailure(error))
             {
                 log($"端末を登録できませんでした。{error.Message}");
-                await Wire.Write(ssl, Wire.Error, "Windows側で端末の登録情報を保存できませんでした。"u8.ToArray(), saved.Token);
+                await WriteErrorAsync(ssl, "Windows側で端末の登録情報を保存できませんでした。", saved.Token);
                 return false;
             }
             await Wire.Write(ssl, Wire.Paired, [], saved.Token);
             return true;
         }
 
-        return await Confirm(ssl, socket, displayName, false);
+        if (!await Confirm(ssl, socket, peerAddress, displayName, false)) return false;
+        if (!streaming.TryActivateSession(socket, null))
+        {
+            using var busy = new CancellationTokenSource(TimeSpan.FromSeconds(2));
+            await WriteErrorAsync(ssl, SessionBusyMessage, busy.Token);
+            return false;
+        }
+        return true;
     }
 
-    private async Task<bool> Confirm(Stream ssl, TcpClient socket, string device, bool registersDevice, string? confirmationCode = null)
+    private async Task<bool> Confirm(Stream ssl, TcpClient socket, IPAddress peerAddress, string device, bool registersDevice, string? confirmationCode = null)
     {
-        if (await streaming.RequestApproval(socket, device, registersDevice, confirmationCode)) return true;
+        var outcome = await streaming.RequestApproval(socket, peerAddress, device, registersDevice, confirmationCode);
+        if (outcome == ApprovalOutcome.Approved) return true;
+        if (outcome == ApprovalOutcome.Disconnected) return false;
+
+        string message = outcome switch
+        {
+            ApprovalOutcome.CoolingDown => "承認のクールダウン中です。しばらく待ってから再試行してください。",
+            ApprovalOutcome.Busy => "別の端末の承認待ち中です。しばらく待ってから再試行してください。",
+            ApprovalOutcome.SessionActive => SessionBusyMessage,
+            _ => "PC側で接続が承認されませんでした。"
+        };
         using var rejected = new CancellationTokenSource(TimeSpan.FromSeconds(2));
-        await Wire.Write(ssl, Wire.Error, "PC側で接続が承認されませんでした。"u8.ToArray(), rejected.Token);
+        await WriteErrorAsync(ssl, message, rejected.Token);
         return false;
     }
 
@@ -351,6 +403,8 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
 
 public static class HostNetwork
 {
+    public const int StreamingPort = 47990;
+
     public static string DataDirectory => Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.LocalApplicationData), "PocketFitRemote");
 
     public static IReadOnlyList<IPAddress> GetLocalAddresses() => NetworkInterface.GetAllNetworkInterfaces()
