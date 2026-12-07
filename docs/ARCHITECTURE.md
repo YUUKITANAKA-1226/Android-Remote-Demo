@@ -109,7 +109,7 @@ flowchart LR
 
 ### `Wire` パケット種別（`windows-host/Wire.cs` ↔ `android-client/.../Wire.java`）
 - `Hello (1)` / `Ready (2)` / `Video (3)` / `Audio (4)` / `Pointer (5)` / `Error (6)` / `Ping (7)` / `Pong (8)` / `Gamepad (9)` / `Challenge (10)` / `Proof (11)` / `Paired (12)` / `PairingRequired (13)` / `Keyboard (14)` / `NetworkFeedback (15)` / `VideoRate (16)` / **`Rumble (17)`**（2B: `[left, right]`） / **`KeyframeRequest (18)`**（0B）
-- **RFCOMM 入力プロトコル**: `PFR-RFCOMM3`（双方向・`Rumble` フィードバック対応、`PFR-RFCOMM2` / `PFR-RFCOMM1` へ自動フォールバック）。
+- **RFCOMM 入力プロトコル**: `PFR-RFCOMM4` は `Pong` の 1 バイトで仮想 Xbox パッドの準備状態（`0` または `1`）を通知します。旧ホストには `PFR-RFCOMM3`（`Rumble` 対応）、`PFR-RFCOMM2`、`PFR-RFCOMM1` の順で接続します。
 
 ### `PFR2` ハンドシェイク拡張と `READY` 応答
 - **クライアント要求（機能トークン、`+` 区切り）**: `av1` / `hevc` / `h264`、`abr`、`opus`、`udp`、`rumble`（旧ホストが拒否した場合は自動で互換フォールバック再接続）。

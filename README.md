@@ -10,7 +10,7 @@ KONKR Pocket Fit（および一般的な Android 9 以降のスマートフォ�
 | 接続方式 | 映像・音声とタッチ | 物理コントローラーの入力・振動 |
 | --- | --- | --- |
 | USB-C 直接接続 | USB デバッグの `adb reverse`（TCP 47990） | 同じ USB 接続でゲームパッド・マウス・キーボード入力と Xbox 360 振動を双方向送信 |
-| 家庭内 LAN、Windows のモバイルホットスポット、USB テザリング | 制御は TLS/TCP 47990、メディアは暗号化 UDP 47992（AES-256-GCM + XOR FEC、ブロック時は自動で TCP フォールバック）。LAN の自動検出は UDP 47991 | 接続済みの Bluetooth RFCOMM（振動フィードバック対応）または HID を優先。未接続時は配信先 PC に送信 |
+| 家庭内 LAN、Windows のモバイルホットスポット、USB テザリング | 制御は TLS/TCP 47990、メディアは暗号化 UDP 47992（AES-256-GCM + XOR FEC、ブロック時は自動で TCP フォールバック）。LAN の自動検出は UDP 47991 | 接続済みの Bluetooth RFCOMM（振動フィードバック対応）または HID を優先。未接続時は確認後に配信先 PC へ送信 |
 | 映像なしで PC 操作 | Android の入力専用画面を使用 | Bluetooth RFCOMM（振動フィードバック対応）または HID |
 
 初回の配信接続は両端に表示される 4 桁の確認コードを照合して Windows 側で承認します。登録済みの端末は同じホストに承認なしで再接続できます。Windows サービスモード（`PocketFitRemoteService`、`LocalSystem`）を有効にすると、**UAC 確認画面や Windows ロック画面（サインイン画面）も切断せずに Pocket Fit へ映してそのまま操作**できます。Windows ファイアウォールの受信規則はプライベートネットワークの同一サブネットに限定され、ロック画面中の配信接続は登録済み端末に限られます。RFCOMM の接続許可は Windows の Bluetooth ペアリングで管理します。Windows ホスト経由で XInput を使う場合は VIIPER と usbip-win2 を用意します。

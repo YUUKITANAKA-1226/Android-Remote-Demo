@@ -13,6 +13,7 @@ final class InputTransport {
     private RfcommClient rfcommClient;
     private StreamClient streamClient;
     private boolean preferStreamInput;
+    private boolean lanInputAllowed;
     private final byte[] lastSentGamepad = HidService.NEUTRAL.clone();
     private long lastGamepadSendMs;
     private byte lastSentMouseButtons;
@@ -35,7 +36,7 @@ final class InputTransport {
     void setRfcommClient(RfcommClient client) {
         synchronized (lock) {
             rfcommClient = client;
-            resetCachesLocked();
+            if (!lanInputAllowed && !preferStreamInput) resetCachesLocked();
         }
     }
 
@@ -47,8 +48,22 @@ final class InputTransport {
         synchronized (lock) {
             streamClient = client;
             preferStreamInput = prefer;
+            lanInputAllowed = false;
             resetCachesLocked();
         }
+    }
+
+    void allowLanInput(StreamClient client) {
+        synchronized (lock) {
+            if (streamClient == client && client.ready() && !preferStreamInput && !bluetoothReadyLocked()) {
+                lanInputAllowed = true;
+                resetCachesLocked();
+            }
+        }
+    }
+
+    boolean usingLanInput() {
+        synchronized (lock) { return activeStreamLocked() != null && !preferStreamInput; }
     }
 
     void resetCaches() {
@@ -66,81 +81,63 @@ final class InputTransport {
     private StreamClient activeStreamLocked() {
         if (streamClient == null || !streamClient.ready()) return null;
         if (preferStreamInput) return streamClient;
-        boolean btReady = rfcommMode
+        if (lanInputAllowed && bluetoothReadyLocked()) {
+            releaseStream(streamClient);
+            lanInputAllowed = false;
+            resetCachesLocked();
+        }
+        return lanInputAllowed ? streamClient : null;
+    }
+
+    private boolean bluetoothReadyLocked() {
+        var hid = HidService.current;
+        return rfcommMode
                 ? (rfcommClient != null && rfcommClient.ready())
-                : (HidService.current != null && HidService.current.connected());
-        return btReady ? null : streamClient;
+                : (hid != null && hid.connected());
     }
 
     boolean linkReady() {
-        boolean useRfcomm;
-        RfcommClient client;
-        StreamClient stream;
-        synchronized (lock) {
-            useRfcomm = rfcommMode;
-            client = rfcommClient;
-            stream = activeStreamLocked();
-        }
-        if (stream != null) return true;
-        if (useRfcomm) return client != null && client.ready();
-        return HidService.current != null && HidService.current.connected();
+        synchronized (lock) { return activeStreamLocked() != null || bluetoothReadyLocked(); }
     }
 
     void sendGamepad(byte[] snapshot) {
-        boolean useRfcomm;
-        RfcommClient client;
-        StreamClient stream;
         synchronized (lock) {
-            useRfcomm = rfcommMode;
-            client = rfcommClient;
-            stream = activeStreamLocked();
-        }
-        if (stream == null) {
-            if (!useRfcomm) {
-                if (HidService.current != null) HidService.current.gamepad(snapshot);
+            var stream = activeStreamLocked();
+            if (stream == null && !rfcommMode) {
+                var hid = HidService.current;
+                if (hid != null) hid.gamepad(snapshot);
                 return;
             }
-            if (client == null || !client.ready()) return;
-        }
-        long now = SystemClock.elapsedRealtime();
-        synchronized (lock) {
+            if (stream == null && (rfcommClient == null || !rfcommClient.ready())) return;
+            long now = SystemClock.elapsedRealtime();
             if (now - lastGamepadSendMs < GAMEPAD_HEARTBEAT_MS && Arrays.equals(snapshot, lastSentGamepad)) return;
             lastGamepadSendMs = now;
             System.arraycopy(snapshot, 0, lastSentGamepad, 0, snapshot.length);
+            if (stream != null) stream.gamepad(snapshot);
+            else rfcommClient.gamepad(snapshot);
         }
-        if (stream != null) stream.gamepad(snapshot);
-        else client.gamepad(snapshot);
     }
 
     void sendMouse(byte buttons, int x, int y, int wheel) {
-        boolean useRfcomm;
-        RfcommClient client;
-        StreamClient stream;
         synchronized (lock) {
-            useRfcomm = rfcommMode;
-            client = rfcommClient;
-            stream = activeStreamLocked();
-        }
-        if (stream == null) {
-            if (!useRfcomm) {
-                if (HidService.current != null) HidService.current.mouse(buttons, x, y, wheel);
+            var stream = activeStreamLocked();
+            if (stream == null && !rfcommMode) {
+                var hid = HidService.current;
+                if (hid != null) hid.mouse(buttons, x, y, wheel);
                 return;
             }
-            if (client == null || !client.ready()) return;
-        }
-        synchronized (lock) {
+            if (stream == null && (rfcommClient == null || !rfcommClient.ready())) return;
             if (buttons == lastSentMouseButtons && x == 0 && y == 0 && wheel == 0) return;
             lastSentMouseButtons = buttons;
+            if (stream != null) stream.relativePointer(buttons, x, y, wheel);
+            else rfcommClient.relativePointer(buttons, x, y, wheel);
         }
-        if (stream != null) stream.relativePointer(buttons, x, y, wheel);
-        else client.relativePointer(buttons, x, y, wheel);
     }
 
     void sendKeyboard(byte modifiers, byte[] hidKeys, byte[] winKeys) {
-        boolean useRfcomm;
-        RfcommClient client;
-        StreamClient stream;
         synchronized (lock) {
+            var stream = activeStreamLocked();
+            if (stream == null && !bluetoothReadyLocked()) return;
             boolean changed = modifiers != lastSentKeyMods
                     || !Arrays.equals(hidKeys, lastSentHidKeys)
                     || !Arrays.equals(winKeys, lastSentWinKeys);
@@ -148,42 +145,36 @@ final class InputTransport {
             lastSentKeyMods = modifiers;
             System.arraycopy(hidKeys, 0, lastSentHidKeys, 0, 6);
             System.arraycopy(winKeys, 0, lastSentWinKeys, 0, 6);
-            useRfcomm = rfcommMode;
-            client = rfcommClient;
-            stream = activeStreamLocked();
-        }
-        if (stream != null) {
-            stream.keyboard(modifiers, winKeys);
-        } else if (useRfcomm) {
-            if (client != null && client.ready()) client.keyboard(modifiers, winKeys);
-        } else if (HidService.current != null) {
-            HidService.current.keyboard(modifiers, hidKeys);
+            if (stream != null) stream.keyboard(modifiers, winKeys);
+            else if (rfcommMode) rfcommClient.keyboard(modifiers, winKeys);
+            else {
+                var hid = HidService.current;
+                if (hid != null) hid.keyboard(modifiers, hidKeys);
+            }
         }
     }
 
     void releaseAll() {
-        boolean useRfcomm;
-        RfcommClient client;
-        StreamClient stream;
         synchronized (lock) {
-            useRfcomm = rfcommMode;
-            client = rfcommClient;
-            stream = activeStreamLocked();
+            var stream = activeStreamLocked();
             resetCachesLocked();
-        }
-        if (stream != null) {
-            stream.gamepad(HidService.NEUTRAL);
-            stream.relativePointer(0, 0, 0, 0);
-            stream.keyboard((byte) 0, EMPTY_KEYS);
-        }
-        if (useRfcomm) {
-            if (client != null) {
-                client.gamepad(HidService.NEUTRAL);
-                client.relativePointer(0, 0, 0, 0);
-                client.keyboard((byte) 0, EMPTY_KEYS);
+            if (stream != null) releaseStream(stream);
+            if (rfcommMode) {
+                if (rfcommClient != null) {
+                    rfcommClient.gamepad(HidService.NEUTRAL);
+                    rfcommClient.relativePointer(0, 0, 0, 0);
+                    rfcommClient.keyboard((byte) 0, EMPTY_KEYS);
+                }
+            } else {
+                var hid = HidService.current;
+                if (hid != null) hid.release();
             }
-        } else if (HidService.current != null) {
-            HidService.current.release();
         }
+    }
+
+    private static void releaseStream(StreamClient stream) {
+        stream.gamepad(HidService.NEUTRAL);
+        stream.relativePointer(0, 0, 0, 0);
+        stream.keyboard((byte) 0, EMPTY_KEYS);
     }
 }

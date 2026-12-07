@@ -91,6 +91,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     public bool SupportsPointer => mouseDevice != null;
     public bool SupportsKeyboard => keyboardDevice != null;
     public bool IsHealthy => !faulted && !lifetime.IsCancellationRequested && !server.HasExited;
+    public bool IsGamepadReady => gamepadDevice != null && IsHealthy;
     public event Action<byte, byte>? RumbleChanged;
 
     private ViiperGamepad(Process server, int apiPort, Func<bool> attachFailed, Action<string> log)

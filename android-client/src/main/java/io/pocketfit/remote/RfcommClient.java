@@ -24,6 +24,7 @@ final class RfcommClient implements AutoCloseable {
     private final ControlQueue controls = new ControlQueue();
     private volatile BluetoothSocket socket;
     private volatile boolean connected, closed, gamepadSupported, keyboardSupported;
+    private boolean reportsGamepadReadiness;
 
     RfcommClient(BluetoothDevice device, BiConsumer<State, String> status, BiConsumer<Integer, Integer> onRumble) {
         this.device = device;
@@ -34,14 +35,16 @@ final class RfcommClient implements AutoCloseable {
     void start() { new Thread(this::connect, "PocketFit RFCOMM").start(); }
     boolean ready() { return connected && !closed; }
 
+    String gamepadStateText() {
+        if (!gamepadSupported) return " · Xbox パッド未準備";
+        return reportsGamepadReadiness ? " · Xbox パッド使用可能" : " · Xbox パッド準備状態不明";
+    }
+
     private void connect() {
         String message = "RFCOMM 切断済み";
         try {
-            if (!connectSession(3) && !closed) {
-                if (!connectSession(2) && !closed) {
-                    // Fall back for older Windows hosts that only speak PFR-RFCOMM2/1.
-                    connectSession(1);
-                }
+            for (int version = 4; version >= 1 && !closed; version--) {
+                if (connectSession(version)) break;
             }
         } catch (IOException | SecurityException error) {
             if (!closed) {
@@ -62,7 +65,7 @@ final class RfcommClient implements AutoCloseable {
             peer.connect();
             OutputStream output = peer.getOutputStream();
             var input = new DataInputStream(peer.getInputStream());
-            String helloStr = version == 3 ? "PFR-RFCOMM3" : version == 2 ? "PFR-RFCOMM2" : "PFR-RFCOMM1";
+            String helloStr = "PFR-RFCOMM" + version;
             output.write(frame(HELLO, helloStr.getBytes(StandardCharsets.US_ASCII)));
             output.flush();
             byte[] reply;
@@ -79,17 +82,23 @@ final class RfcommClient implements AutoCloseable {
             }
             gamepadSupported = features.startsWith("XINPUT");
             keyboardSupported = features.endsWith("+KB");
+            reportsGamepadReadiness = version >= 4;
             connected = true;
             if (closed) return true;
             Log.i("PocketFitRfcomm", "Connected (v" + version + "): " + features);
-            status.accept(State.CONNECTED, "RFCOMM 接続済み · " + HidService.name(device)
-                    + (gamepadSupported ? "" : " · マウスのみ (ViGEmBusが必要)"));
+            status.accept(State.CONNECTED, "RFCOMM 接続済み · " + HidService.name(device));
             sender = new Thread(() -> send(output), "PocketFit RFCOMM input");
             sender.setPriority(Thread.MAX_PRIORITY - 2);
             sender.start();
             while (!closed) {
                 int kind = input.readUnsignedByte(), size = input.readInt();
-                if (kind == PONG && size == 0) continue;
+                if (kind == PONG) {
+                    if (reportsGamepadReadiness && size == 1) {
+                        gamepadSupported = input.readUnsignedByte() == 1;
+                        continue;
+                    }
+                    if (!reportsGamepadReadiness && size == 0) continue;
+                }
                 if (kind == RUMBLE && size == 2) {
                     int left = input.readUnsignedByte();
                     int right = input.readUnsignedByte();

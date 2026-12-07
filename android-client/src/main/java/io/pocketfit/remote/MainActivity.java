@@ -1,6 +1,7 @@
 package io.pocketfit.remote;
 
 import android.app.Activity;
+import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.graphics.Typeface;
@@ -46,6 +47,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private WifiManager.WifiLock wifiLock;
 
     private StreamClient stream;
+    private AlertDialog lanInputDialog;
+    private boolean lanInputOffered;
     private StreamClient.Options pending;
     private FrameLayout root;
     private ScrollView controls;
@@ -64,10 +67,40 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             String stateText = bluetooth.currentStateText();
             hidState.setText(stateText);
             if (controllerOnlyBt != null) controllerOnlyBt.setText(stateText);
-            playbackUi.setInputStateText(bluetooth.playbackInputText(stream));
+            boolean usingLanInput = pad.usingLanInput();
+            checkLanInputFallback(usingLanInput);
+            playbackUi.setInputStateText(bluetooth.playbackInputText(stream, usingLanInput));
             handler.postDelayed(this, 350);
         }
     };
+
+    private void checkLanInputFallback(boolean usingLanInput) {
+        if (!inPlayback || !streamReady || stream == null || !stream.ready() || stream.isUsb()
+                || bluetooth.inputConnected()) {
+            resetLanInputPrompt();
+            return;
+        }
+        if (usingLanInput || lanInputOffered || bluetooth.inputConnecting() || !hasWindowFocus()) return;
+        lanInputOffered = true;
+        var candidate = stream;
+        lanInputDialog = ui.menuDialog()
+                .setTitle("LAN 経由で操作しますか？")
+                .setMessage("Bluetooth が未接続です。コントローラー入力を配信先の PC に送れます。")
+                .setNegativeButton("送らない", null)
+                .setPositiveButton("LAN で操作", (dialog, which) -> {
+                    if (inPlayback && stream == candidate) pad.allowLanInput(candidate);
+                }).create();
+        lanInputDialog.setOnDismissListener(dialog -> {
+            if (lanInputDialog == dialog) lanInputDialog = null;
+            if (inPlayback && resumed) playbackUi.immersive(true);
+        });
+        lanInputDialog.show();
+    }
+
+    private void resetLanInputPrompt() {
+        lanInputOffered = false;
+        if (lanInputDialog != null) lanInputDialog.dismiss();
+    }
 
     @Override protected void onCreate(Bundle saved) {
         super.onCreate(saved);
@@ -512,6 +545,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         var nextOptions = pending.withMonitor(next);
         pending = nextOptions;
         streamReady = false;
+        resetLanInputPrompt();
         playbackUi.touch().stream(null);
         pad.setStreamClient(null, false);
         if (stream != null) { stream.close(); stream = null; }
@@ -527,6 +561,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void showControls(String status) {
         releaseWifiLowLatencyLock();
         inPlayback = false;
+        resetLanInputPrompt();
         streamReady = false;
         pending = null;
         if (virtualKeyboard != null) virtualKeyboard.hide();
