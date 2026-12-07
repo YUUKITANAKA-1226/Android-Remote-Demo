@@ -16,7 +16,7 @@ internal sealed partial class HostForm
             UpdateStatus();
             return;
         }
-        StartHost();
+        await StartHostWithHotspotAsync();
         UpdateStatus();
     }
 
@@ -42,6 +42,7 @@ internal sealed partial class HostForm
                     serviceSettingsSynced = true;
                 }
                 if (newlyConnected) MaybeCheckForUpdatedBinary(force: true);
+                await UpdateServiceHotspotAsync();
                 return true;
             }
             if (serviceConnected)
@@ -80,7 +81,7 @@ internal sealed partial class HostForm
 
     private async Task ToggleServiceAsync()
     {
-        if (managingService || changingServiceHost || exiting) return;
+        if (managingService || changingServiceHost || startingLocalHost || exiting) return;
         managingService = true;
         UpdateStatus();
         try
@@ -108,7 +109,8 @@ internal sealed partial class HostForm
                 serviceSettingsSynced = false;
                 StopServiceUsbBridge();
                 Log("Windows サービスを解除しました。一般ユーザーモードへ切り替えます。");
-                StartHost();
+                await hotspot.SetRequestedAsync(false);
+                await StartHostWithHotspotAsync();
             }
         }
         catch (Win32Exception ex) when (ex.NativeErrorCode == 1223)
@@ -183,7 +185,7 @@ internal sealed partial class HostForm
 
     private async Task ToggleAsync()
     {
-        if (stopping || exiting || changingServiceHost || managingService) return;
+        if (stopping || exiting || startingLocalHost || changingServiceHost || managingService) return;
         if (serviceConnected)
         {
             changingServiceHost = true;
@@ -205,6 +207,7 @@ internal sealed partial class HostForm
                         settingsChanged ? "設定変更・待ち受け開始" : "待ち受けの開始",
                         timeoutMs: 5000,
                         requireElevation: settingsChanged);
+                    await UpdateServiceHotspotAsync();
                 }
             }
             finally
@@ -215,7 +218,28 @@ internal sealed partial class HostForm
             return;
         }
         if (runTask != null) await StopHostAsync();
-        else StartHost();
+        else await StartHostWithHotspotAsync();
+    }
+
+    private Task UpdateServiceHotspotAsync() => hotspot.SetRequestedAsync(autoHotspot.Checked &&
+        serviceSnapshot is { Running: true, Stopping: false, Settings: { Video: true, Address: null }, VideoAddress: not null });
+
+    private async Task StartHostWithHotspotAsync()
+    {
+        if (serviceConnected || runTask != null || startingLocalHost || exiting) return;
+        startingLocalHost = true;
+        UpdateStatus();
+        try
+        {
+            await hotspot.SetRequestedAsync(autoHotspot.Checked && video.Checked &&
+                (addresses.SelectedItem as AddressChoice)?.Address == null);
+            if (!IsDisposed && !StartHost() && !serviceConnected) await hotspot.SetRequestedAsync(false);
+        }
+        finally
+        {
+            startingLocalHost = false;
+            UpdateStatus();
+        }
     }
 
     private async Task DisconnectAsync()
@@ -263,9 +287,9 @@ internal sealed partial class HostForm
         UpdateStatus();
     }
 
-    private void StartHost()
+    private bool StartHost()
     {
-        if (serviceConnected || runTask != null || exiting) return;
+        if (serviceConnected || runTask != null || exiting) return false;
         var selected = (AddressChoice?)addresses.SelectedItem;
         PopulateAddresses(selected?.Address?.ToString(), null);
         var selectedMonitor = (MonitorChoice?)monitors.SelectedItem;
@@ -284,9 +308,9 @@ internal sealed partial class HostForm
         if (video.Checked && !videoReady)
         {
             Log(address == null ? "映像配信用のIPv4アドレスがありません。ネットワーク接続を確認してください。" : "画面を配信するにはFFmpegを指定してください。");
-            if (!bluetooth.Checked) { ShowWindow(); UpdateStatus(); return; }
+            if (!bluetooth.Checked) { ShowWindow(); UpdateStatus(); return false; }
         }
-        if (!videoReady && !bluetooth.Checked) return;
+        if (!videoReady && !bluetooth.Checked) return false;
 
         string encoder = ((EncoderChoice)encoders.SelectedItem!).Code;
         try
@@ -307,6 +331,7 @@ internal sealed partial class HostForm
             trustedDevices: trustedDevices);
         runTask = RunHostAsync(host, stop);
         UpdateStatus();
+        return videoReady;
     }
 
     private async Task RunHostAsync(HostRuntime runtime, CancellationTokenSource cancellation)
@@ -321,6 +346,7 @@ internal sealed partial class HostForm
         }
         finally
         {
+            await hotspot.SetRequestedAsync(false);
             host = null;
             runTask = null;
             stop = null;
@@ -347,7 +373,10 @@ internal sealed partial class HostForm
         var response = await ServiceIpcClient.TrySendAsync(new ServiceRequest(ServiceActions.Stop), timeoutMs: 8000);
         if (response?.Snapshot is { } snapshot) serviceSnapshot = snapshot;
         if (response is { Ok: true, Snapshot: { Running: false, Stopping: false } } || !ServiceInstaller.IsServiceRunning())
+        {
+            await hotspot.SetRequestedAsync(false);
             return true;
+        }
 
         string message = response?.Error ?? "配信と Bluetooth の待ち受けが停止したことを確認できませんでした。もう一度お試しください。";
         Log(message);

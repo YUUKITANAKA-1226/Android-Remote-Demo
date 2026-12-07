@@ -51,6 +51,8 @@ GitHub Releases や他 PC でビルド済みの `android-client-debug.apk`（約
 
 Windows と Pocket Fit を同じ LAN につなぐか、Pocket Fit を Windows のモバイルホットスポットの SSID につなぎます。USB テザリングを使う場合は Pocket Fit 側で有効にして Windows にネットワークアダプターが出ることを確認します。Pocket Fit の **PC配信** で検出された PC を選ぶか、その接続に対応する PC 側の IPv4 を入力します。初回は Windows で承認します。詳しくは [使い方ガイド](USER_GUIDE.md#pcの画面と音声を配信する) を参照してください。
 
+PC のホットスポットを使う場合は、Windows で SSID とパスワードを一度設定します。Windows 版の **PCのIPv4 → 自動（同じLANのIPv4）** を選び、**配信の待ち受けに合わせてモバイル ホットスポットを起動する** をオンにすると、待ち受け中にトレイアプリがホットスポットを起動します。**待ち受けを停止** または通知領域の **終了** で、アプリが起動したホットスポットを停止します。手動で先に起動していたホットスポットはそのままです。自動起動できない環境では Windows の設定から手動で起動できます。
+
 ### 仮想 Xbox 360・USB マウス・USB キーボード
 
 USB-C 直接接続、LAN 配信経由の入力、RFCOMM で Windows に仮想 Xbox 360 や仮想 USB マウス・キーボードを作る場合に使います。
