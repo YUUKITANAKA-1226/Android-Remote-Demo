@@ -1,5 +1,6 @@
 package io.pocketfit.remote;
 
+import android.net.Network;
 import android.os.Process;
 import android.os.SystemClock;
 import android.util.Base64;
@@ -27,7 +28,10 @@ final class UdpMediaReceiver implements AutoCloseable {
     private static final int HEADER_BYTES = 16; // 8B sessionId + 8B nonceCounter
     private static final int TAG_BYTES = 16;
     private static final int GCM_TAG_BITS = 128;
-    private static final int REPLAY_WINDOW = 256;
+    private static final int REPLAY_WINDOW = 512;
+    private static final long PRIMARY_CLIENT_FLAG = 0x8000_0000_0000_0000L;
+    private static final long SECONDARY_CLIENT_FLAG = 0xC000_0000_0000_0000L;
+    private static final long DUAL_ACTIVE_WINDOW_MS = 4_000;
     private static final int VIDEO_HEADER_BYTES = 15;
     private static final int AUDIO_HEADER_BYTES = 5;
     private static final int RECV_BUFFER_BYTES = 1024 * 1024;
@@ -64,6 +68,7 @@ final class UdpMediaReceiver implements AutoCloseable {
         }
     }
 
+    private final Network primaryNetwork;
     private final InetAddress hostAddress;
     private final Config config;
     private final long reorderGraceMs;
@@ -75,22 +80,34 @@ final class UdpMediaReceiver implements AutoCloseable {
     private final AtomicLong receivedBytes = new AtomicLong();
     private final AtomicLong receivedFrames = new AtomicLong();
     private final AtomicLong fecRecovered = new AtomicLong();
+    private final AtomicLong primaryWins = new AtomicLong();
+    private final AtomicLong secondaryWins = new AtomicLong();
+    private final Object frameLock = new Object();
+    private final boolean traceWifi = Log.isLoggable(StreamStats.WIFI_DIAGNOSTICS, Log.DEBUG);
+    private long lastTracedLateFrame = -1;
+    private long lastReportedFecRecovered;
     private final long[] seenHostCounters = new long[REPLAY_WINDOW];
     private final TreeMap<Long, VideoFrame> activeFrames = new TreeMap<>();
     private final byte[] audioScratch = new byte[4096];
     private volatile DatagramSocket socket;
+    private volatile DatagramSocket secondarySocket;
     private volatile boolean closed;
+    private volatile boolean secondaryClosed;
     private volatile boolean active;
+    private volatile long lastSecondaryPacketMs;
     private Thread thread;
+    private Thread secondaryThread;
     private long clientCounter;
+    private long secondaryClientCounter;
     private long maxHostCounter;
     private long lastAudioSeq = -1;
     private long lastDeliveredFrameId = 0;
     private byte[] assembledFrame = new byte[256 * 1024];
 
-    UdpMediaReceiver(String hostIp, Config config, int fps, StreamMedia media,
+    UdpMediaReceiver(Network primaryNetwork, String hostIp, Config config, int fps, StreamMedia media,
                      Supplier<Float> volumeSupplier, Runnable onPacketLoss,
                      Consumer<IOException> onFatalError) throws IOException {
+        this.primaryNetwork = primaryNetwork;
         this.hostAddress = InetAddress.getByName(hostIp);
         this.config = config;
         this.reorderGraceMs = Math.max(MIN_REORDER_GRACE_MS, Math.min(MAX_REORDER_GRACE_MS, 600L / Math.max(1, fps)));
@@ -108,17 +125,56 @@ final class UdpMediaReceiver implements AutoCloseable {
     }
 
     boolean isActive() { return active; }
+    boolean isDualActive() {
+        long lastAlt = lastSecondaryPacketMs;
+        return lastAlt > 0 && (SystemClock.elapsedRealtime() - lastAlt) <= DUAL_ACTIVE_WINDOW_MS;
+    }
     long drainBytes() { return receivedBytes.getAndSet(0); }
     long drainFrames() { return receivedFrames.getAndSet(0); }
     long fecRecoveredCount() { return fecRecovered.get(); }
+    long primaryWinCount() { return primaryWins.get(); }
+    long secondaryWinCount() { return secondaryWins.get(); }
+
+    void attachSecondary(Network network, InetAddress altHost) {
+        if (closed || network == null || altHost == null) return;
+        detachSecondary();
+        secondaryClosed = false;
+        secondaryThread = new Thread(() -> runPath(network, altHost, true), "PocketFit UDP alt");
+        secondaryThread.setPriority(Thread.MAX_PRIORITY - 1);
+        secondaryThread.start();
+    }
+
+    void detachSecondary() {
+        secondaryClosed = true;
+        DatagramSocket s = secondarySocket;
+        if (s != null) s.close();
+        Thread t = secondaryThread;
+        secondaryThread = null;
+        if (t != null && t != Thread.currentThread()) {
+            t.interrupt();
+            try { t.join(200); }
+            catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+        }
+    }
 
     private void run() {
+        runPath(primaryNetwork, hostAddress, false);
+    }
+
+    private void runPath(Network boundNetwork, InetAddress targetHost, boolean secondary) {
         try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY); }
         catch (SecurityException | IllegalArgumentException ignored) { }
 
         try (var udp = new DatagramSocket()) {
-            socket = udp;
-            if (closed) return;
+            if (secondary) {
+                secondarySocket = udp;
+                if (closed || secondaryClosed) return;
+                boundNetwork.bindSocket(udp);
+            } else {
+                socket = udp;
+                if (closed) return;
+                if (boundNetwork != null) boundNetwork.bindSocket(udp);
+            }
             udp.setReceiveBufferSize(RECV_BUFFER_BYTES);
             udp.setSoTimeout((int) reorderGraceMs);
 
@@ -126,7 +182,7 @@ final class UdpMediaReceiver implements AutoCloseable {
             Cipher decryptCipher = Cipher.getInstance("AES/GCM/NoPadding");
 
             // Send initial hello burst to open NAT/firewall return path and notify host immediately.
-            sendHello(udp, encryptCipher);
+            sendHello(udp, encryptCipher, targetHost, secondary);
             long nextHelloAt = SystemClock.elapsedRealtime() + HELLO_BURST_INTERVAL_MS;
             int burstRemaining = 2;
 
@@ -134,11 +190,12 @@ final class UdpMediaReceiver implements AutoCloseable {
             byte[] plainBuf = new byte[2048];
             byte[] nonce = newNonceBuffer();
             var packet = new DatagramPacket(recvBuf, recvBuf.length);
+            boolean[] loggedSecondaryActive = { false };
 
-            while (!closed) {
+            while (!closed && (!secondary || !secondaryClosed)) {
                 long now = SystemClock.elapsedRealtime();
                 if (now >= nextHelloAt) {
-                    sendHello(udp, encryptCipher);
+                    sendHello(udp, encryptCipher, targetHost, secondary);
                     if (burstRemaining > 0) {
                         burstRemaining--;
                         nextHelloAt = now + HELLO_BURST_INTERVAL_MS;
@@ -151,21 +208,29 @@ final class UdpMediaReceiver implements AutoCloseable {
                 try {
                     udp.receive(packet);
                 } catch (SocketTimeoutException timeout) {
-                    if (!activeFrames.isEmpty()) drainReadyFrames(SystemClock.elapsedRealtime());
+                    if (!secondary) {
+                        synchronized (frameLock) {
+                            if (!activeFrames.isEmpty()) drainReadyFrames(SystemClock.elapsedRealtime());
+                        }
+                    }
                     continue;
                 }
 
-                if (!hostAddress.equals(packet.getAddress())) continue;
+                if (!targetHost.equals(packet.getAddress())) continue;
                 int packetLen = packet.getLength();
                 if (packetLen < HEADER_BYTES + 1 + TAG_BYTES) continue;
                 if (!matchesSessionId(recvBuf)) continue;
 
                 long counter = readBe64(recvBuf, 8);
-                // Host counters must have MSB cleared (> 0) and pass sliding 256-packet replay window.
                 if (counter <= 0) continue;
-                if (maxHostCounter > REPLAY_WINDOW && counter <= maxHostCounter - REPLAY_WINDOW) continue;
-                int slot = (int) (counter & (REPLAY_WINDOW - 1));
-                if (seenHostCounters[slot] == counter) continue;
+
+                // Fast-path dedupe BEFORE AES-GCM decrypt: if the other Wi-Fi path already delivered this shard, drop immediately.
+                synchronized (frameLock) {
+                    if (isCounterOldOrSeenLocked(counter)) {
+                        if (secondary) noteSecondaryActive(SystemClock.elapsedRealtime(), targetHost, loggedSecondaryActive);
+                        continue;
+                    }
+                }
 
                 System.arraycopy(recvBuf, 8, nonce, 4, 8);
                 int plainLen;
@@ -177,39 +242,72 @@ final class UdpMediaReceiver implements AutoCloseable {
                     continue;
                 }
 
-                seenHostCounters[slot] = counter;
-                if (counter > maxHostCounter) maxHostCounter = counter;
-                if (!active) {
-                    active = true;
-                    Log.i(TAG, "UDP media stream active from " + hostAddress.getHostAddress() + ":" + config.port());
-                }
-                receivedBytes.addAndGet(packetLen);
+                long arrivedAt = SystemClock.elapsedRealtime();
+                synchronized (frameLock) {
+                    if (isCounterOldOrSeenLocked(counter)) {
+                        if (secondary) noteSecondaryActive(arrivedAt, targetHost, loggedSecondaryActive);
+                        continue;
+                    }
+                    int slot = (int) (counter & (REPLAY_WINDOW - 1));
+                    seenHostCounters[slot] = counter;
+                    if (counter > maxHostCounter) maxHostCounter = counter;
+                    if (!active) {
+                        active = true;
+                        Log.i(TAG, "UDP media stream active from " + targetHost.getHostAddress() + ":" + config.port());
+                    }
+                    if (secondary) {
+                        secondaryWins.incrementAndGet();
+                        noteSecondaryActive(arrivedAt, targetHost, loggedSecondaryActive);
+                    } else {
+                        primaryWins.incrementAndGet();
+                    }
+                    receivedBytes.addAndGet(packetLen);
 
-                int kind = plainBuf[0] & 0xFF;
-                try {
-                    if (kind == KIND_AUDIO) {
-                        handleAudio(plainBuf, plainLen);
-                    } else if (kind == KIND_VIDEO_DATA || kind == KIND_VIDEO_FEC) {
-                        handleVideo(kind, plainBuf, plainLen, SystemClock.elapsedRealtime());
+                    int kind = plainBuf[0] & 0xFF;
+                    try {
+                        if (kind == KIND_AUDIO) {
+                            handleAudio(plainBuf, plainLen);
+                        } else if (kind == KIND_VIDEO_DATA || kind == KIND_VIDEO_FEC) {
+                            handleVideo(kind, plainBuf, plainLen, arrivedAt);
+                        }
+                    } catch (IOException mediaError) {
+                        if (!closed) {
+                            Log.w(TAG, "UDP media pipeline failed", mediaError);
+                            if (onFatalError != null) onFatalError.accept(mediaError);
+                        }
+                        break;
                     }
-                } catch (IOException mediaError) {
-                    if (!closed) {
-                        Log.w(TAG, "UDP media pipeline failed", mediaError);
-                        if (onFatalError != null) onFatalError.accept(mediaError);
-                    }
-                    break;
                 }
             }
         } catch (Exception error) {
-            if (!closed) Log.w(TAG, "UDP media receiver stopped", error);
+            if (!closed && (!secondary || !secondaryClosed)) {
+                Log.w(TAG, secondary ? "UDP secondary receiver stopped" : "UDP media receiver stopped", error);
+            }
         } finally {
-            socket = null;
+            if (secondary) secondarySocket = null;
+            else socket = null;
         }
     }
 
-    private void sendHello(DatagramSocket udp, Cipher encryptCipher) {
+    private void noteSecondaryActive(long nowMs, InetAddress targetHost, boolean[] logged) {
+        lastSecondaryPacketMs = nowMs;
+        if (!logged[0]) {
+            logged[0] = true;
+            Log.i(TAG, "UDP dual-path hotspot active from " + targetHost.getHostAddress() + ":" + config.port());
+        }
+    }
+
+    private boolean isCounterOldOrSeenLocked(long counter) {
+        if (maxHostCounter > REPLAY_WINDOW && counter <= maxHostCounter - REPLAY_WINDOW) return true;
+        int slot = (int) (counter & (REPLAY_WINDOW - 1));
+        return seenHostCounters[slot] == counter;
+    }
+
+    private void sendHello(DatagramSocket udp, Cipher encryptCipher, InetAddress targetHost, boolean secondary) {
         try {
-            long counter = 0x8000_0000_0000_0000L | (++clientCounter);
+            long counter = secondary
+                    ? (SECONDARY_CLIENT_FLAG | (++secondaryClientCounter))
+                    : (PRIMARY_CLIENT_FLAG | (++clientCounter));
             byte[] out = new byte[HEADER_BYTES + 1 + TAG_BYTES];
             System.arraycopy(config.sessionId(), 0, out, 0, 8);
             writeBe64(out, 8, counter);
@@ -222,9 +320,9 @@ final class UdpMediaReceiver implements AutoCloseable {
             byte[] plain = { (byte) KIND_HELLO };
             encryptCipher.doFinal(plain, 0, 1, out, HEADER_BYTES);
 
-            udp.send(new DatagramPacket(out, out.length, hostAddress, config.port()));
+            udp.send(new DatagramPacket(out, out.length, targetHost, config.port()));
         } catch (Exception error) {
-            if (!closed) Log.w(TAG, "UDP hello send failed", error);
+            if (!closed && (!secondary || !secondaryClosed)) Log.w(TAG, "UDP hello send failed", error);
         }
     }
 
@@ -257,7 +355,13 @@ final class UdpMediaReceiver implements AutoCloseable {
         if (totalShards <= 0 || fecGroupSize <= 0 || frameTotalLen <= 0 || frameTotalLen > Wire.MAX_FRAME_BYTES) return;
         int expectedShards = (frameTotalLen + SHARD_PAYLOAD_BYTES - 1) / SHARD_PAYLOAD_BYTES;
         if (totalShards != expectedShards) return;
-        if (frameId <= lastDeliveredFrameId && (lastDeliveredFrameId - frameId) < 0x8000_0000L) return;
+        if (frameId <= lastDeliveredFrameId && (lastDeliveredFrameId - frameId) < 0x8000_0000L) {
+            if (traceWifi && kind == KIND_VIDEO_DATA && frameId < lastDeliveredFrameId && frameId != lastTracedLateFrame) {
+                Log.d(StreamStats.WIFI_DIAGNOSTICS, now + ",late_data," + frameId + "," + lastDeliveredFrameId);
+                lastTracedLateFrame = frameId;
+            }
+            return;
+        }
 
         VideoFrame frame = activeFrames.get(frameId);
         if (frame == null) {
@@ -324,9 +428,18 @@ final class UdpMediaReceiver implements AutoCloseable {
                     if ((now - first.createdAtMs) < reorderGraceMs && activeFrames.size() <= 2) {
                         break;
                     }
+                    if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
+                            now + ",whole_frame_gap," + (lastDeliveredFrameId + 1) + "," + (first.frameId - 1));
                     notifyPacketLoss();
                 }
                 activeFrames.pollFirstEntry();
+                if (traceWifi) {
+                    long recovered = fecRecovered.get();
+                    if (recovered != lastReportedFecRecovered) {
+                        Log.d(StreamStats.WIFI_DIAGNOSTICS, now + ",fec_total," + recovered);
+                        lastReportedFecRecovered = recovered;
+                    }
+                }
                 deliverFrame(first);
                 continue;
             }
@@ -334,6 +447,8 @@ final class UdpMediaReceiver implements AutoCloseable {
             boolean hasNewer = activeFrames.size() > 1;
             boolean expired = hasNewer && ((now - first.createdAtMs) >= reorderGraceMs || activeFrames.size() > 3);
             if (!expired) break;
+            if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
+                    now + ",incomplete_frame," + first.frameId + "," + (first.totalShards - first.receivedShards));
             activeFrames.pollFirstEntry();
             lastDeliveredFrameId = first.frameId;
             notifyPacketLoss();
@@ -435,6 +550,7 @@ final class UdpMediaReceiver implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        detachSecondary();
         DatagramSocket s = socket;
         if (s != null) s.close();
         Thread t = thread;

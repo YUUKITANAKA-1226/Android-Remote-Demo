@@ -1,6 +1,7 @@
 package io.pocketfit.remote;
 
 import android.os.SystemClock;
+import android.util.Log;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -8,6 +9,8 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 final class StreamStats {
+    static final String WIFI_DIAGNOSTICS = "PocketFitWifiTrace";
+    private final boolean traceWifi = Log.isLoggable(WIFI_DIAGNOSTICS, Log.DEBUG);
     private final int width, height, fps, codec;
     private final long sessionStartedMs = SystemClock.elapsedRealtime();
     private final AtomicLong frames = new AtomicLong();
@@ -44,7 +47,10 @@ final class StreamStats {
         if (lastInputMs > 0) {
             long inGap = nowMs - lastInputMs;
             updateMax(inputMaxGapMs, inGap);
-            if (inGap >= 50) inputGapOver50Count.incrementAndGet();
+            if (inGap >= 50) {
+                inputGapOver50Count.incrementAndGet();
+                if (traceWifi) Log.d(WIFI_DIAGNOSTICS, nowMs + ",input_gap," + inGap);
+            }
         }
         lastInputMs = nowMs;
     }
@@ -75,7 +81,10 @@ final class StreamStats {
         if (lastRenderMs > 0) {
             long gap = nowMs - lastRenderMs;
             updateMax(maxGapMs, gap);
-            if (gap >= 50) gapOver50Count.incrementAndGet();
+            if (gap >= 50) {
+                gapOver50Count.incrementAndGet();
+                if (traceWifi) Log.d(WIFI_DIAGNOSTICS, nowMs + ",render_gap," + gap);
+            }
             if (gap >= 100) gapOver100Count.incrementAndGet();
             long abrAt = abrNoticeAtMs;
             if (abrAt > 0 && nowMs - abrAt <= 3_000 && gap >= 60) {
@@ -99,7 +108,8 @@ final class StreamStats {
         }
     }
 
-    String[] formatLiveStats(long elapsed, long bytes, long rtt, boolean udpActive, long fecRecovered, StreamAudio audio) {
+    String[] formatLiveStats(long elapsed, long bytes, long rtt, boolean udpActive, boolean dualUdpActive,
+                             long fecRecovered, StreamAudio audio) {
         long rendered = frames.getAndSet(0);
         long decodeTime = decodeUs.getAndSet(0);
         double fpsValue = rendered * 1000.0 / elapsed;
@@ -107,7 +117,8 @@ final class StreamStats {
         String audioStat = audio == null ? ""
                 : String.format(Locale.US, "   %s %dms(切%d)", audioCodec, audio.targetBufferMs(), audio.underrunCount() + audio.discardedCount());
         String codecLabel = StreamMedia.codecName(codec);
-        String transportLabel = udpActive ? (fecRecovered > 0 ? "UDP(FEC" + fecRecovered + ")" : "UDP") : "TCP";
+        String udpBase = dualUdpActive ? "UDP×2" : "UDP";
+        String transportLabel = udpActive ? (fecRecovered > 0 ? udpBase + "(FEC" + fecRecovered + ")" : udpBase) : "TCP";
         String full = String.format(Locale.US, "%.0f FPS   %.1f Mbps   RTT %s   デコード %.1f ms   欠落 %d%s   %s/%s",
                 fpsValue, bytes * 0.008 / elapsed, rtt < 0 ? "–" : rtt + " ms",
                 rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), dropped.get(), audioStat, codecLabel, transportLabel);
@@ -116,12 +127,13 @@ final class StreamStats {
         String compactDrop = dropTotal > 0 ? " · 欠" + dropTotal : "";
         String compact = String.format(Locale.US, "%.0f FPS · %s · 復%.1fms%s%s · %s/%s",
                 fpsValue, rtt < 0 ? "–" : rtt + "ms",
-                rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), compactDrop, compactAudio, codecLabel, udpActive ? "UDP" : "TCP");
+                rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), compactDrop, compactAudio, codecLabel, udpActive ? udpBase : "TCP");
         return new String[] {full, compact};
     }
 
     String buildSessionSummary(long rttSumMs, long rttSamples, long rttMaxMs, boolean udpActive,
-                               long fecRecovered, int configuredBitrate, boolean adaptive,
+                               long primaryWins, long secondaryWins, long fecRecovered,
+                               int configuredBitrate, boolean adaptive,
                                long receivedVideoFrames, StreamAudio audio) {
         long elapsedMs = SystemClock.elapsedRealtime() - sessionStartedMs;
         if (elapsedMs < 3_000) return null;
@@ -153,16 +165,24 @@ final class StreamStats {
 
         int audioGlitches = audio == null ? 0 : (audio.underrunCount() + audio.discardedCount());
         String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
-        String mode = StreamMedia.codecName(codec) + "/" + (udpActive ? "UDP" : "TCP")
+        boolean usedDual = secondaryWins > 0;
+        String transport = !udpActive ? "TCP" : (usedDual ? "UDP×2" : "UDP");
+        String dualRatio = "";
+        if (usedDual && primaryWins + secondaryWins > 0) {
+            long totalWins = primaryWins + secondaryWins;
+            int pPct = (int) Math.round(primaryWins * 100.0 / totalWins);
+            dualRatio = String.format(Locale.US, " / 2回線先着 主%d%% 副%d%%", pPct, 100 - pPct);
+        }
+        String mode = StreamMedia.codecName(codec) + "/" + transport
                 + " " + configuredBitrate + "M" + (adaptive ? "(ABR)" : "(固定)");
         return String.format(Locale.US,
                 "%s (%s) %dx%d@%d %s\n"
                         + "  FPS %.1f(受信%.1f) / RTT %s / 復 %.1fms(max %.1fms)\n"
-                        + "  欠落 %d(復帰%d回 avg %dms max %dms) / FEC %d / %s\n"
+                        + "  欠落 %d(復帰%d回 avg %dms max %dms) / FEC %d%s / %s\n"
                         + "  停止50ms+ %d回(100ms+ %d回, max %dms / 受信50ms+ %d回 max %dms) / 音切 %d",
                 stamp, dur, width, height, fps, mode,
                 avgFps, recvFps, rttText, avgDecodeMs, maxDecodeMs,
-                dropped.get(), recovered, recAvg, recMax, fecRecovered, abrText,
+                dropped.get(), recovered, recAvg, recMax, fecRecovered, dualRatio, abrText,
                 gapOver50Count.get(), gapOver100Count.get(), maxGapMs.get(),
                 inputGapOver50Count.get(), inputMaxGapMs.get(), audioGlitches);
     }

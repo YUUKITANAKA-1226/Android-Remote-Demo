@@ -4,7 +4,7 @@ using System.Text;
 
 namespace PocketFit.Hosting;
 
-internal enum LoginMethod { LegacyPin, Pair, ApprovePair, Registered }
+internal enum LoginMethod { LegacyPin, Pair, ApprovePair, Registered, HotspotSync }
 internal enum VideoCodec { H264, Hevc, Av1 }
 
 internal static class VideoCodecExtensions
@@ -26,7 +26,7 @@ internal static class VideoCodecExtensions
 
 internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, string PublicKey, int Height, int Fps, int Bitrate,
     int MonitorIndex = -1, VideoCodec RequestedCodec = VideoCodec.H264, bool AdaptiveBitrate = false,
-    bool PreferOpus = false, bool PreferUdp = false, bool SupportsRumble = false)
+    bool PreferOpus = false, bool PreferUdp = false, bool SupportsRumble = false, bool PreferDualUdp = false)
 {
     public bool PreferHevc => RequestedCodec == VideoCodec.Hevc;
     public bool PreferAv1 => RequestedCodec == VideoCodec.Av1;
@@ -35,11 +35,18 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
     {
         if (kind != Wire.Hello) return null;
         string[] fields = Encoding.UTF8.GetString(payload).Split('\n');
+        if (fields is ["PFR2", _, "HSYNC", "-", _])
+        {
+            if (fields[1].Length is < 1 or > 60 || fields[1].Any(char.IsControl)) return null;
+            return new StreamHello(fields[1], LoginMethod.HotspotSync, "", fields[4], 1080, 60, 20);
+        }
+
         var codec = VideoCodec.H264;
         bool adaptiveBitrate = false;
         bool preferOpus = false;
         bool preferUdp = false;
         bool supportsRumble = false;
+        bool preferDualUdp = false;
         bool hasFeatureField = false;
 
         if (fields is ["PFR2", _, _, _, _, _, _, _, _, _])
@@ -56,6 +63,7 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
                     case "abr": adaptiveBitrate = true; break;
                     case "opus": preferOpus = true; break;
                     case "udp": preferUdp = true; break;
+                    case "dualudp": preferDualUdp = true; break;
                     case "rumble": supportsRumble = true; break;
                     default: return null;
                 }
@@ -85,7 +93,7 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
             !int.TryParse(fields[qOffset + 2], out int bitrate) || bitrate is < 10 or > 50) return null;
         return new StreamHello(fields[1], method.Value, fields[method == LoginMethod.LegacyPin ? 2 : 3],
             method == LoginMethod.LegacyPin ? "" : fields[4], height, fps, bitrate, monitorIndex,
-            codec, adaptiveBitrate, preferOpus, preferUdp, supportsRumble);
+            codec, adaptiveBitrate, preferOpus, preferUdp, supportsRumble, preferDualUdp);
     }
 
     public ECDsa? ReadKey(out string keyId)

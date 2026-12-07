@@ -5,7 +5,7 @@ internal static class Wire
 {
     public const byte Hello = 1, Ready = 2, Error = 3, Video = 4, Audio = 5, Pointer = 6, Ping = 7, Pong = 8, Gamepad = 9;
     public const byte Challenge = 10, Proof = 11, PairingRequired = 12, Paired = 13, Keyboard = 14;
-    public const byte NetworkFeedback = 15, VideoRate = 16, Rumble = 17, KeyframeRequest = 18;
+    public const byte NetworkFeedback = 15, VideoRate = 16, Rumble = 17, KeyframeRequest = 18, HotspotConfig = 19;
     public const int MaxFrame = 4 * 1024 * 1024;
 
     public static async Task<(byte Kind, byte[] Payload)> Read(Stream stream, int limit, CancellationToken token)

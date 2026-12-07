@@ -17,10 +17,16 @@ internal sealed class UdpMediaSession : IDisposable
     private const byte KindVideoData = 3;
     private const byte KindVideoFec = 4;
 
+    private const ulong PrimaryClientFlag = 0x8000_0000_0000_0000UL;
+    private const ulong SecondaryClientFlag = 0xC000_0000_0000_0000UL;
+    private const ulong ClientFlagMask = 0xC000_0000_0000_0000UL;
+    private const long SecondaryTimeoutMs = 6_000;
+
     private readonly UdpClient udp;
     private readonly AesGcm aes;
     private readonly byte[] sessionId;
     private readonly IPAddress expectedPeerAddress;
+    private readonly HotspotNetwork? altHotspot;
     private readonly Action<string> log;
     private readonly object sendGate = new();
     private readonly byte[] encryptPlain = new byte[15 + ShardPayloadBytes];
@@ -28,17 +34,22 @@ internal sealed class UdpMediaSession : IDisposable
     private byte[] fecScratch = new byte[ShardPayloadBytes * 8];
     private readonly byte[] nonceBuffer = new byte[12];
     private volatile IPEndPoint? clientEndpoint;
+    private volatile IPEndPoint? secondaryEndpoint;
+    private long lastSecondarySeenMs;
     private ulong sendCounter;
-    private ulong maxClientCounter;
+    private ulong maxPrimaryClientCounter;
+    private ulong maxSecondaryClientCounter;
     private uint videoFrameId;
     private int disposed;
 
     public int LocalPort { get; }
     public string SessionIdHex { get; }
     public string KeyBase64 { get; }
-    public bool IsClientReady => clientEndpoint != null;
+    public string? AltHostIp => altHotspot?.LocalIp;
+    public bool IsClientReady => clientEndpoint != null || secondaryEndpoint != null;
 
-    private UdpMediaSession(UdpClient udp, int localPort, byte[] sessionId, byte[] key, IPAddress expectedPeerAddress, Action<string> log)
+    private UdpMediaSession(UdpClient udp, int localPort, byte[] sessionId, byte[] key,
+        IPAddress expectedPeerAddress, HotspotNetwork? altHotspot, Action<string> log)
     {
         this.udp = udp;
         LocalPort = localPort;
@@ -47,22 +58,26 @@ internal sealed class UdpMediaSession : IDisposable
         // Use URL-safe Base64 (no '+' or '/') so '+' feature delimiter in READY line can never split the key.
         KeyBase64 = Convert.ToBase64String(key).Replace('+', '-').Replace('/', '_').TrimEnd('=');
         this.expectedPeerAddress = expectedPeerAddress;
+        this.altHotspot = altHotspot;
         this.log = log;
         aes = new AesGcm(key, TagBytes);
         udp.Client.SendBufferSize = 1024 * 1024;
         udp.Client.ReceiveBufferSize = 256 * 1024;
     }
 
-    public static UdpMediaSession? TryCreate(IPAddress expectedPeerAddress, Action<string> log)
+    public static UdpMediaSession? TryCreate(IPAddress expectedPeerAddress, Action<string> log, HotspotNetwork? altHotspot = null)
     {
         if (IPAddress.IsLoopback(expectedPeerAddress) || !HostNetwork.IsLocal(expectedPeerAddress)) return null;
+        if (altHotspot != null && IsInSubnet(expectedPeerAddress, altHotspot.SubnetCidr))
+            altHotspot = null;
+
         UdpClient? udp = null;
         try
         {
             udp = new UdpClient(new IPEndPoint(IPAddress.Any, Port));
             byte[] sid = RandomNumberGenerator.GetBytes(8);
             byte[] key = RandomNumberGenerator.GetBytes(32);
-            return new UdpMediaSession(udp, Port, sid, key, expectedPeerAddress, log);
+            return new UdpMediaSession(udp, Port, sid, key, expectedPeerAddress, altHotspot, log);
         }
         catch (SocketException ex)
         {
@@ -70,6 +85,23 @@ internal sealed class UdpMediaSession : IDisposable
             log($"UDP media port {Port} unavailable ({ex.Message}); using TCP fallback.");
             return null;
         }
+    }
+
+    internal static bool IsInSubnet(IPAddress address, string subnetCidr)
+    {
+        if (address.AddressFamily != AddressFamily.InterNetwork) return false;
+        int slash = subnetCidr.IndexOf('/');
+        if (slash <= 0 || !IPAddress.TryParse(subnetCidr[..slash], out var network) ||
+            network.AddressFamily != AddressFamily.InterNetwork ||
+            !int.TryParse(subnetCidr[(slash + 1)..], out int prefix) || prefix < 1 || prefix > 32)
+            return false;
+
+        byte[] a = address.GetAddressBytes();
+        byte[] n = network.GetAddressBytes();
+        uint addrVal = ((uint)a[0] << 24) | ((uint)a[1] << 16) | ((uint)a[2] << 8) | a[3];
+        uint netVal = ((uint)n[0] << 24) | ((uint)n[1] << 16) | ((uint)n[2] << 8) | n[3];
+        uint mask = prefix == 32 ? uint.MaxValue : ~(uint.MaxValue >> prefix);
+        return (addrVal & mask) == (netVal & mask);
     }
 
     public string FormatReadyToken() => $"udp={LocalPort}:{SessionIdHex}:{KeyBase64}";
@@ -84,14 +116,26 @@ internal sealed class UdpMediaSession : IDisposable
             {
                 var result = await udp.ReceiveAsync(stop);
                 var remote = result.RemoteEndPoint;
-                if (!HostNetwork.IsLocal(remote.Address) || !remote.Address.Equals(expectedPeerAddress)) continue;
+                if (!HostNetwork.IsLocal(remote.Address)) continue;
+                bool isPrimary = remote.Address.Equals(expectedPeerAddress);
+                bool isSecondary = !isPrimary && altHotspot != null && IsInSubnet(remote.Address, altHotspot.SubnetCidr);
+                if (!isPrimary && !isSecondary) continue;
+
                 var buf = result.Buffer;
                 if (buf.Length < HeaderBytes + 1 + TagBytes || buf.Length > HeaderBytes + decryptBuf.Length + TagBytes) continue;
                 if (!buf.AsSpan(0, 8).SequenceEqual(sessionId)) continue;
 
                 ulong counter = BinaryPrimitives.ReadUInt64BigEndian(buf.AsSpan(8, 8));
-                // Client counters must have MSB set to avoid nonce collision with host counters.
-                if ((counter & 0x8000_0000_0000_0000UL) == 0 || counter <= maxClientCounter) continue;
+                ulong flags = counter & ClientFlagMask;
+                // Primary client counters use 0x8000...; secondary hotspot client counters use 0xC000...
+                if (isPrimary)
+                {
+                    if (flags != PrimaryClientFlag || counter <= maxPrimaryClientCounter) continue;
+                }
+                else
+                {
+                    if (flags != SecondaryClientFlag || counter <= maxSecondaryClientCounter) continue;
+                }
 
                 sessionId.AsSpan(0, 4).CopyTo(recvNonce);
                 BinaryPrimitives.WriteUInt64BigEndian(recvNonce.AsSpan(4, 8), counter);
@@ -108,10 +152,21 @@ internal sealed class UdpMediaSession : IDisposable
 
                 if (cipherLen >= 1 && decryptBuf[0] == KindHello)
                 {
-                    maxClientCounter = counter;
-                    bool first = clientEndpoint == null;
-                    clientEndpoint = remote;
-                    if (first) log($"UDP media active to {remote} (AES-256-GCM + XOR FEC)");
+                    if (isPrimary)
+                    {
+                        maxPrimaryClientCounter = counter;
+                        bool first = clientEndpoint == null;
+                        clientEndpoint = remote;
+                        if (first) log($"UDP media active to {remote} (AES-256-GCM + XOR FEC)");
+                    }
+                    else
+                    {
+                        maxSecondaryClientCounter = counter;
+                        bool first = secondaryEndpoint == null;
+                        secondaryEndpoint = remote;
+                        Volatile.Write(ref lastSecondarySeenMs, Environment.TickCount64);
+                        if (first) log($"UDP media dual-path active: primary {clientEndpoint} + hotspot {remote}");
+                    }
                 }
             }
         }
@@ -122,8 +177,9 @@ internal sealed class UdpMediaSession : IDisposable
 
     public bool TrySendVideoFrame(ReadOnlySpan<byte> frame)
     {
-        var target = clientEndpoint;
-        if (target == null || Volatile.Read(ref disposed) != 0 || frame.Length == 0) return false;
+        var primary = clientEndpoint;
+        var secondary = GetFreshSecondaryEndpoint();
+        if ((primary == null && secondary == null) || Volatile.Read(ref disposed) != 0 || frame.Length == 0) return false;
         int totalShards = (frame.Length + ShardPayloadBytes - 1) / ShardPayloadBytes;
         if (totalShards > ushort.MaxValue) return false;
 
@@ -154,7 +210,7 @@ internal sealed class UdpMediaSession : IDisposable
                 BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(9, 2), (ushort)FecGroupSize);
                 BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(11, 4), (uint)frame.Length);
                 slice.CopyTo(encryptPlain.AsSpan(15));
-                if (!SendEncryptedLocked(target, 15 + len)) return false;
+                if (!SendEncryptedLocked(primary, secondary, 15 + len)) return false;
 
                 int groupOffset = (shard % numGroups) * ShardPayloadBytes;
                 for (int i = 0; i < len; i++) fecScratch[groupOffset + i] ^= slice[i];
@@ -175,7 +231,7 @@ internal sealed class UdpMediaSession : IDisposable
                 BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(9, 2), (ushort)FecGroupSize);
                 BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(11, 4), (uint)frame.Length);
                 fecScratch.AsSpan(groupIdx * ShardPayloadBytes, ShardPayloadBytes).CopyTo(encryptPlain.AsSpan(15));
-                if (!SendEncryptedLocked(target, 15 + ShardPayloadBytes)) return false;
+                if (!SendEncryptedLocked(primary, secondary, 15 + ShardPayloadBytes)) return false;
 
                 if (pace && ++sentInBurst >= 8)
                 {
@@ -187,13 +243,26 @@ internal sealed class UdpMediaSession : IDisposable
         }
     }
 
+    private IPEndPoint? GetFreshSecondaryEndpoint()
+    {
+        var secondary = secondaryEndpoint;
+        if (secondary == null) return null;
+        if (Environment.TickCount64 - Volatile.Read(ref lastSecondarySeenMs) > SecondaryTimeoutMs)
+        {
+            secondaryEndpoint = null;
+            log("UDP media secondary hotspot path timed out; continuing on primary.");
+            return null;
+        }
+        return secondary;
+    }
+
     private static void MicroPace(int microseconds)
     {
         long target = Stopwatch.GetTimestamp() + Stopwatch.Frequency * microseconds / 1_000_000L;
         while (Stopwatch.GetTimestamp() < target) Thread.SpinWait(16);
     }
 
-    private bool SendEncryptedLocked(IPEndPoint target, int plainLen)
+    private bool SendEncryptedLocked(IPEndPoint? primary, IPEndPoint? secondary, int plainLen)
     {
         ulong counter = ++sendCounter & 0x7FFF_FFFF_FFFF_FFFFUL;
         sessionId.CopyTo(encryptPacket.AsSpan(0, 8));
@@ -208,15 +277,19 @@ internal sealed class UdpMediaSession : IDisposable
         var tag = encryptPacket.AsSpan(HeaderBytes + plainLen, TagBytes);
         aes.Encrypt(nonceBuffer, plain, cipher, tag, aad);
 
-        try
+        int packetLen = HeaderBytes + plainLen + TagBytes;
+        bool anySent = false;
+        if (primary != null)
         {
-            udp.Send(encryptPacket, HeaderBytes + plainLen + TagBytes, target);
-            return true;
+            try { udp.Send(encryptPacket, packetLen, primary); anySent = true; }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         }
-        catch (Exception ex) when (ex is SocketException or ObjectDisposedException)
+        if (secondary != null)
         {
-            return false;
+            try { udp.Send(encryptPacket, packetLen, secondary); anySent = true; }
+            catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         }
+        return anySent;
     }
 
     public void Dispose()

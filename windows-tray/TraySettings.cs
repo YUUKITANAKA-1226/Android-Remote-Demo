@@ -9,6 +9,7 @@ internal sealed record TraySettings(bool Bluetooth, bool Video, string? Address,
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunName = "PocketFitRemote";
+    private const string HotspotKey = @"Software\PocketFitRemote";
     private static string SettingsPath => Path.Combine(HostNetwork.DataDirectory, "tray.json");
 
     public static TraySettings Load(Action<string> log)
@@ -30,6 +31,18 @@ internal sealed record TraySettings(bool Bluetooth, bool Video, string? Address,
     }
 
     public void Save() => HostStorage.WriteJsonAtomic(SettingsPath, this);
+
+    public static bool AutoHotspotEnabled()
+    {
+        using var key = Registry.CurrentUser.OpenSubKey(HotspotKey);
+        return key?.GetValue("AutoHotspot") is 1;
+    }
+
+    public static void SetAutoHotspot(bool enabled)
+    {
+        using var key = Registry.CurrentUser.CreateSubKey(HotspotKey);
+        key.SetValue("AutoHotspot", enabled ? 1 : 0, RegistryValueKind.DWord);
+    }
 
     public static bool StartsWithWindows()
     {

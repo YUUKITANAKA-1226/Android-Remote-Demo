@@ -1,5 +1,6 @@
 package io.pocketfit.remote;
 
+import android.app.Activity;
 import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.graphics.Typeface;
@@ -106,6 +107,27 @@ final class SettingsDialogs {
                             .putBoolean(RemotePrefs.KEY_MINI_STATS, miniEnabled)
                             .apply();
                     onSaved.accept(miniEnabled, vol);
+                }).show();
+    }
+
+    void showHotspotConfig(String discoveredSsid, Runnable onSaved) {
+        var panel = ui.dialogPanel();
+        String initialSsid = (discoveredSsid != null && !discoveredSsid.isEmpty())
+                ? discoveredSsid : prefs.hotspotSsid();
+        panel.addView(ui.label("登録済みPCなら SSID・パスワードは自動同期されます。手動で設定・上書きしたい場合のみ入力してください。", 12, UiKit.MUTED));
+        var ssidField = ui.field(panel, "PC ホットスポットの SSID", initialSsid,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        var passField = ui.field(panel, "PC ホットスポットのパスワード", prefs.hotspotPass(),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_PASSWORD);
+        var wpa3Toggle = ui.toggle(panel, "WPA3 (SAE) を使用（Windows 11 向け）", prefs.hotspotWpa3());
+        ui.menuDialog().setTitle("PC ホットスポット接続設定").setView(ui.scroll(panel))
+                .setNegativeButton("キャンセル", null)
+                .setPositiveButton("保存", (d, w) -> {
+                    prefs.saveHotspotConfig(ssidField.getText().toString(), passField.getText().toString(), wpa3Toggle.isChecked());
+                    if (ui.context() instanceof Activity activity) {
+                        SecondaryWifiLink.requestPermissionIfNeeded(activity);
+                    }
+                    onSaved.run();
                 }).show();
     }
 

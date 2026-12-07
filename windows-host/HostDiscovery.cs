@@ -12,23 +12,25 @@ internal sealed class HostDiscovery : IDisposable
     private readonly VideoListener video;
     private readonly bool matchSubnet;
     private readonly Action<string> log;
+    private readonly Func<string?>? hotspotSsidProvider;
 
-    private HostDiscovery(UdpClient udp, VideoListener video, bool matchSubnet, Action<string> log)
+    private HostDiscovery(UdpClient udp, VideoListener video, bool matchSubnet, Action<string> log, Func<string?>? hotspotSsidProvider)
     {
         this.udp = udp;
         this.video = video;
         this.matchSubnet = matchSubnet;
         this.log = log;
+        this.hotspotSsidProvider = hotspotSsidProvider;
     }
 
-    public static HostDiscovery? TryStart(VideoListener video, bool matchSubnet, Action<string> log)
+    public static HostDiscovery? TryStart(VideoListener video, bool matchSubnet, Action<string> log, Func<string?>? hotspotSsidProvider = null)
     {
         UdpClient? client = null;
         try
         {
             client = new UdpClient(new IPEndPoint(IPAddress.Any, Port)) { EnableBroadcast = true };
             log($"LAN discovery listening on UDP {Port}");
-            return new HostDiscovery(client, video, matchSubnet, log);
+            return new HostDiscovery(client, video, matchSubnet, log, hotspotSsidProvider);
         }
         catch (SocketException error)
         {
@@ -50,9 +52,15 @@ internal sealed class HostDiscovery : IDisposable
             {
                 var received = await udp.ReceiveAsync(stop);
                 if (!HostNetwork.IsLocal(received.RemoteEndPoint.Address)) continue;
-                if (!received.Buffer.AsSpan().SequenceEqual("PFR-DISCOVER1"u8)) continue;
+                bool v2 = received.Buffer.AsSpan().SequenceEqual("PFR-DISCOVER2"u8);
+                bool v1 = !v2 && received.Buffer.AsSpan().SequenceEqual("PFR-DISCOVER1"u8);
+                if (!v1 && !v2) continue;
+
                 IPAddress replyAddress = matchSubnet ? FindMatchingLocalAddress(received.RemoteEndPoint.Address) ?? video.Address : video.Address;
-                byte[] response = Encoding.UTF8.GetBytes($"PFR-HOST1\n{machine}\n{replyAddress}\n{video.Port}\n{video.Fingerprint}");
+                string payload = v2
+                    ? $"PFR-HOST2\n{machine}\n{replyAddress}\n{video.Port}\n{video.Fingerprint}\n{FormatHotspotStatus(received.RemoteEndPoint.Address)}"
+                    : $"PFR-HOST1\n{machine}\n{replyAddress}\n{video.Port}\n{video.Fingerprint}";
+                byte[] response = Encoding.UTF8.GetBytes(payload);
                 try { await udp.SendAsync(response, received.RemoteEndPoint, stop); }
                 catch (SocketException) { }
             }
@@ -60,6 +68,23 @@ internal sealed class HostDiscovery : IDisposable
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         catch (ObjectDisposedException) { }
         catch (SocketException error) { log($"LAN discovery stopped: {error.Message}"); }
+    }
+
+    private string FormatHotspotStatus(IPAddress remoteAddress)
+    {
+        var hotspot = FirewallSetup.FindActiveMobileHotspot();
+        if (hotspot == null) return "off";
+        // If host is explicitly bound to a non-hotspot IP, do not advertise hotspot streaming.
+        if (!matchSubnet && !string.Equals(video.Address.ToString(), hotspot.LocalIp, StringComparison.Ordinal))
+            return "off";
+
+        string rawSsid = hotspotSsidProvider?.Invoke() ?? "";
+        string ssid = new string(rawSsid.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        if (ssid.Length > 64) ssid = ssid[..64];
+
+        if (UdpMediaSession.IsInSubnet(remoteAddress, hotspot.SubnetCidr))
+            return $"self:{ssid}";
+        return $"on:{hotspot.LocalIp}:{ssid}";
     }
 
     private static IPAddress? FindMatchingLocalAddress(IPAddress remote)

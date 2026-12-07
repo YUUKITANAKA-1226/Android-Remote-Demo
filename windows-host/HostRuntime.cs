@@ -10,7 +10,8 @@ namespace PocketFit.Hosting;
 public sealed record HostOptions(IPAddress? Address, string Ffmpeg, string Encoder, bool Bluetooth,
     string? MonitorId = null, bool MutePcSpeaker = false, bool ListenAllLocal = false,
     string? DataDirectory = null, bool UseMachineKeySet = false, bool EnableUsbAdb = true,
-    bool AllowSecureDesktop = false, bool Auto1080pSingleMonitor = false);
+    bool AllowSecureDesktop = false, bool Auto1080pSingleMonitor = false,
+    Func<(string Ssid, string Passphrase)?>? HotspotCredentialsProvider = null);
 public sealed record VideoListener(IPAddress Address, int Port, string Fingerprint);
 public sealed record HostApproval(Guid Id, string Device, bool RegistersDevice, string? ConfirmationCode = null);
 public sealed record HostStatus(VideoListener? Video, string? Pin, HostApproval? Approval, string? StreamingClient,
@@ -118,7 +119,8 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
         videoStarted?.Invoke(info);
         NewPin();
         using var discoveryStop = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        using var discovery = HostDiscovery.TryStart(info, options.ListenAllLocal, log);
+        using var discovery = HostDiscovery.TryStart(info, options.ListenAllLocal, log,
+            options.HotspotCredentialsProvider != null ? () => options.HotspotCredentialsProvider()?.Ssid : null);
         var discoveryTask = discovery?.RunAsync(discoveryStop.Token) ?? Task.CompletedTask;
         using var adbBridge = options.EnableUsbAdb ? new UsbAdbBridge(HostNetwork.StreamingPort, log) : null;
         usbBridge = adbBridge;
@@ -185,6 +187,12 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                     return;
                 }
 
+                if (hello.Method == LoginMethod.HotspotSync)
+                {
+                    await HandleHotspotSyncAsync(ssl, peer.Address, hello, handshake.Token);
+                    return;
+                }
+
                 string device = $"{hello.Name} ({peer.Address})";
                 if (!await Authorize(ssl, socket, peer.Address, hello, device, handshake.Token)) return;
 
@@ -195,7 +203,12 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                 {
                     var size = VideoCapture.Fit(monitorBounds.Width, monitorBounds.Height, hello.Height);
                     bool isUsb = IPAddress.IsLoopback(peer.Address);
-                    using var udpMedia = !isUsb && hello.PreferUdp ? UdpMediaSession.TryCreate(peer.Address, log) : null;
+                    var altHotspot = !isUsb && hello.PreferUdp && hello.PreferDualUdp
+                        ? FirewallSetup.FindActiveMobileHotspot()
+                        : null;
+                    using var udpMedia = !isUsb && hello.PreferUdp
+                        ? UdpMediaSession.TryCreate(peer.Address, log, altHotspot)
+                        : null;
                     var sessionConfig = new RemoteSessionConfig(
                         options.Ffmpeg, options.Encoder, selectedMonitor, monitorBounds, size,
                         hello.Fps, hello.Bitrate, options.MutePcSpeaker, isUsb,
@@ -262,6 +275,36 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
             ? (selectedMonitor.Left, selectedMonitor.Top, selectedMonitor.Width, selectedMonitor.Height)
             : (0, 0, primary.Width, primary.Height);
         return (selectedMonitor, monitorBounds, monitorCount, activeMonitorIndex, displayMode);
+    }
+
+    private async Task HandleHotspotSyncAsync(Stream ssl, IPAddress peerAddress, StreamHello hello, CancellationToken token)
+    {
+        using var key = hello.ReadKey(out string keyId);
+        byte[]? challenge = key == null ? null : await StreamHello.VerifyAsync(ssl, key, token);
+        if (challenge == null)
+        {
+            streaming.RecordAuthFailure(peerAddress);
+            await WriteErrorAsync(ssl, "端末の鍵を確認できませんでした。", token);
+            return;
+        }
+        bool trusted;
+        lock (trustGate) trusted = devices.Contains(keyId);
+        if (!trusted)
+        {
+            await Wire.Write(ssl, Wire.PairingRequired, [], token);
+            return;
+        }
+        if (options.HotspotCredentialsProvider?.Invoke() is not { } creds ||
+            string.IsNullOrWhiteSpace(creds.Ssid) || string.IsNullOrEmpty(creds.Passphrase))
+        {
+            await WriteErrorAsync(ssl, "ホットスポットの接続情報を取得できませんでした。", token);
+            return;
+        }
+        string cleanSsid = new string(creds.Ssid.Where(c => !char.IsControl(c)).ToArray()).Trim();
+        string cleanPass = new string(creds.Passphrase.Where(c => !char.IsControl(c)).ToArray());
+        byte[] body = System.Text.Encoding.UTF8.GetBytes($"{cleanSsid}\n{cleanPass}");
+        await Wire.Write(ssl, Wire.HotspotConfig, body, token);
+        log($"Synced mobile hotspot credentials over TLS to registered device {hello.Name} ({peerAddress}).");
     }
 
     private static Task WriteErrorAsync(Stream ssl, string message, CancellationToken token) =>

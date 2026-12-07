@@ -16,7 +16,11 @@ internal sealed partial class HostForm
         UpdateAudioCheckboxLabel(AudioRouting.FindVirtualSinkName(), settings.MutePcSpeaker);
         ffmpeg.Text = settings.Ffmpeg;
         PopulateEncoders(settings.Encoder, null);
-        try { startup.Checked = TraySettings.StartsWithWindows(); }
+        try
+        {
+            startup.Checked = TraySettings.StartsWithWindows();
+            autoHotspot.Checked = TraySettings.AutoHotspotEnabled();
+        }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException) { Log(error.Message); }
     }
 
@@ -111,6 +115,15 @@ internal sealed partial class HostForm
             startup.Checked = !startup.Checked;
             updatingStartup = false;
             MessageBox.Show(this, error.Message, "自動起動を設定できませんでした", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+    }
+
+    private void ChangeHotspotSetting()
+    {
+        try { TraySettings.SetAutoHotspot(autoHotspot.Checked); }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException or System.Security.SecurityException)
+        {
+            Log($"ホットスポットの設定を保存できませんでした。{error.Message}");
         }
     }
 

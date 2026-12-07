@@ -96,6 +96,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         if (adaptiveRate != null) readyFeatures.Add("abr");
         if (opusAudio && opusEncoder != null) readyFeatures.Add("opus");
         if (supportsRumble) readyFeatures.Add("rumble");
+        if (udpMedia?.AltHostIp != null) readyFeatures.Add($"altudp={udpMedia.AltHostIp}");
         if (udpMedia != null) readyFeatures.Add(udpMedia.FormatReadyToken());
         if (videoCodec != VideoCodec.H264 || readyFeatures.Count > 0)
         {

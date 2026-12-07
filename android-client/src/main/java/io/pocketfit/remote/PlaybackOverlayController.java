@@ -115,16 +115,22 @@ final class PlaybackOverlayController {
         streamState.setGravity(Gravity.CENTER_HORIZONTAL);
         playbackOverlay.addView(streamState);
 
+        var statusRow = ui.actions(playbackOverlay);
+        var statusMargin = new LinearLayout.LayoutParams(-2, -2);
+        statusMargin.topMargin = ui.dp(2);
+        statusMargin.gravity = Gravity.CENTER_HORIZONTAL;
+        statusRow.setLayoutParams(statusMargin);
+        playbackMode = ui.label("マウス(十字)", 12, UiKit.ACCENT);
+        playbackMode.setPadding(0, 0, ui.dp(10), 0);
+        statusRow.addView(playbackMode);
+        playbackHid = ui.label("BT 停止中", 11, UiKit.MUTED);
+        statusRow.addView(playbackHid);
+
         var toolbar = ui.actions(playbackOverlay);
         var barMargin = new LinearLayout.LayoutParams(-2, -2);
         barMargin.topMargin = ui.dp(4);
+        barMargin.gravity = Gravity.CENTER_HORIZONTAL;
         toolbar.setLayoutParams(barMargin);
-        playbackMode = ui.label("マウス(十字)", 12, UiKit.ACCENT);
-        playbackMode.setPadding(0, 0, ui.dp(10), 0);
-        toolbar.addView(playbackMode);
-        playbackHid = ui.label("BT 停止中", 11, UiKit.MUTED);
-        playbackHid.setPadding(0, 0, ui.dp(10), 0);
-        toolbar.addView(playbackHid);
         ui.toolbarButton(toolbar, "モード", () -> { callbacks.onToggleMode(); resetHudAutoHide(); });
         ui.toolbarButton(toolbar, "⌨", () -> { setHudVisible(false); callbacks.onToggleKeyboard(); });
         switchMonitorButton = ui.toolbarButton(toolbar, "画面切替", callbacks::onSwitchMonitor);

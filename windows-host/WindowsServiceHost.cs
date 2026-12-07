@@ -79,6 +79,7 @@ public static class WindowsServiceHost
         }
         finally
         {
+            try { FirewallSetup.RemoveHotspotRules(_ => { }); } catch { }
             status.CurrentState = ServiceStopped;
             status.ControlsAccepted = 0;
             status.CheckPoint = 0;

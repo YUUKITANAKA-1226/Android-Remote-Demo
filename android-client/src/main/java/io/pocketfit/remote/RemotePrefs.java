@@ -24,6 +24,14 @@ final class RemotePrefs {
     static final String KEY_ADAPTIVE_BITRATE = "adaptive_bitrate";
     static final String KEY_PREFER_OPUS = "prefer_opus";
     static final String KEY_PREFER_UDP = "prefer_udp";
+    static final String KEY_WIFI_MODE = "wifi_mode";
+    static final String KEY_DUAL_WIFI_LEGACY = "dual_wifi";
+    static final String KEY_HOTSPOT_SSID = "hotspot_ssid";
+    static final String KEY_HOTSPOT_PASS = "hotspot_pass";
+    static final String KEY_HOTSPOT_WPA3 = "hotspot_wpa3";
+    static final int WIFI_MODE_NORMAL = 0;
+    static final int WIFI_MODE_HOTSPOT_ONLY = 1;
+    static final int WIFI_MODE_DUAL = 2;
     static final String KEY_AUDIO_BUFFER_MS = "audio_buffer_ms";
     static final String KEY_PREFER_AUDIO_LEGACY = "prefer_audio";
     static final String KEY_RUMBLE = "rumble";
@@ -95,6 +103,27 @@ final class RemotePrefs {
     boolean adaptiveBitrate() { return prefs.getBoolean(KEY_ADAPTIVE_BITRATE, false); }
     boolean preferOpus() { return prefs.getBoolean(KEY_PREFER_OPUS, true); }
     boolean preferUdp() { return prefs.getBoolean(KEY_PREFER_UDP, true); }
+    int wifiMode() {
+        if (prefs.contains(KEY_WIFI_MODE)) {
+            int saved = prefs.getInt(KEY_WIFI_MODE, WIFI_MODE_NORMAL);
+            if (saved == WIFI_MODE_NORMAL || saved == WIFI_MODE_HOTSPOT_ONLY || saved == WIFI_MODE_DUAL) return saved;
+        }
+        return prefs.getBoolean(KEY_DUAL_WIFI_LEGACY, false) ? WIFI_MODE_DUAL : WIFI_MODE_NORMAL;
+    }
+    void setWifiMode(int mode) {
+        prefs.edit().putInt(KEY_WIFI_MODE, mode).apply();
+    }
+    String hotspotSsid() { return prefs.getString(KEY_HOTSPOT_SSID, ""); }
+    void setHotspotSsid(String ssid) { prefs.edit().putString(KEY_HOTSPOT_SSID, ssid == null ? "" : ssid.trim()).apply(); }
+    String hotspotPass() { return prefs.getString(KEY_HOTSPOT_PASS, ""); }
+    boolean hotspotWpa3() { return prefs.getBoolean(KEY_HOTSPOT_WPA3, true); }
+    void saveHotspotConfig(String ssid, String pass, boolean wpa3) {
+        prefs.edit()
+                .putString(KEY_HOTSPOT_SSID, ssid == null ? "" : ssid.trim())
+                .putString(KEY_HOTSPOT_PASS, pass == null ? "" : pass)
+                .putBoolean(KEY_HOTSPOT_WPA3, wpa3)
+                .apply();
+    }
 
     int videoCodec() {
         if (prefs.contains(KEY_VIDEO_CODEC)) {
@@ -126,12 +155,17 @@ final class RemotePrefs {
                 + codec + " · " + audioTag + udpTag + " " + audioBufferMs() + "ms" + monLabel;
     }
 
-    StreamClient.Options buildStreamOptions(String ip, String sha, String code) {
+    StreamClient.Options buildStreamOptions(String ip, String sha, String code,
+                                            int wifiMode, boolean onHotspotSelf, String hotspotIp, String effectiveSsid) {
         byte[] hash = sha.isEmpty() ? null : Wire.hexBytes(sha);
         boolean registered = !sha.isEmpty() && isRegistered(sha);
+        String ssid = (effectiveSsid != null && !effectiveSsid.trim().isEmpty())
+                ? effectiveSsid.trim() : hotspotSsid().trim();
         return new StreamClient.Options(
                 ip, sha, hash, code, registered,
                 height(), fps(), bitrate(), monitor(), videoCodec(),
-                adaptiveBitrate(), preferOpus(), preferUdp(), rumble());
+                adaptiveBitrate(), preferOpus(), preferUdp(), rumble(),
+                wifiMode, onHotspotSelf, hotspotIp == null ? "" : hotspotIp.trim(),
+                ssid, hotspotPass(), hotspotWpa3());
     }
 }

@@ -1,4 +1,5 @@
 using System.Net;
+using System.Net.NetworkInformation;
 using System.Text.Json;
 using PocketFit.Hosting;
 
@@ -19,6 +20,10 @@ internal sealed class ServiceWorker
     private string? installingLabel;
     private readonly object environmentGate = new();
     private EnvironmentStatus? environmentStatus;
+    private readonly SemaphoreSlim hotspotFirewallGate = new(1, 1);
+    private HotspotNetwork? appliedHotspotFirewall;
+    private bool activeVideoListening;
+    private IPAddress? activeVideoConfiguredAddress;
 
     private sealed record EnvironmentStatus(long RefreshAfter, string? FfmpegPath, bool ViiperReady,
         bool UsbIpInstalled, string ViiperStatus, string? AudioSink, IReadOnlyList<string> Addresses,
@@ -77,6 +82,16 @@ internal sealed class ServiceWorker
         }
 
         Log($"Pocket Fit Remote service worker started (SYSTEM={secureDesktopCapable}, desktop={HostStorage.GetInputDesktopName() ?? "unknown"}).");
+        NetworkAddressChangedEventHandler? networkChangedHandler = null;
+        if (secureDesktopCapable)
+        {
+            networkChangedHandler = (_, _) =>
+            {
+                lock (environmentGate) environmentStatus = null;
+                QueueHotspotFirewallSync(debounceMs: 250);
+            };
+            NetworkChange.NetworkAddressChanged += networkChangedHandler;
+        }
         var ipc = new ServiceIpcServer(HandleRequestAsync, Log);
         var ipcTask = ipc.RunAsync(shutdown.Token);
 
@@ -91,9 +106,12 @@ internal sealed class ServiceWorker
         }
         finally
         {
+            if (networkChangedHandler != null)
+                NetworkChange.NetworkAddressChanged -= networkChangedHandler;
             waitRegistration?.Unregister(null);
             stopEvent?.Dispose();
             await StopHostInternalAsync();
+            await SyncHotspotFirewallAsync(forceDisable: true);
         }
     }
 
@@ -276,13 +294,17 @@ internal sealed class ServiceWorker
                 UseMachineKeySet: true,
                 EnableUsbAdb: false,
                 AllowSecureDesktop: true,
-                Auto1080pSingleMonitor: settings.Auto1080pSingleMonitor);
+                Auto1080pSingleMonitor: settings.Auto1080pSingleMonitor,
+                HotspotCredentialsProvider: MobileHotspot.TryGetCredentials);
 
             var runtime = new HostRuntime(options, Log, trustedDevices: trustedDevices);
             host = runtime;
             hostCts = cts;
+            activeVideoListening = videoReady;
+            activeVideoConfiguredAddress = configured;
             runTask = RunHostLoopAsync(runtime, cts);
         }
+        QueueHotspotFirewallSync(debounceMs: 0);
     }
 
     private async Task RunHostLoopAsync(HostRuntime runtime, CancellationTokenSource cts)
@@ -306,9 +328,73 @@ internal sealed class ServiceWorker
                     host = null;
                     runTask = null;
                     hostCts = null;
+                    activeVideoListening = false;
+                    activeVideoConfiguredAddress = null;
                 }
             }
             cts.Dispose();
+            await SyncHotspotFirewallAsync(forceDisable: false);
+        }
+    }
+
+    private void QueueHotspotFirewallSync(int debounceMs)
+    {
+        if (!secureDesktopCapable) return;
+        _ = Task.Run(async () =>
+        {
+            if (debounceMs > 0) await Task.Delay(debounceMs);
+            await SyncHotspotFirewallAsync(forceDisable: false);
+        });
+    }
+
+    private async Task SyncHotspotFirewallAsync(bool forceDisable)
+    {
+        if (!secureDesktopCapable) return;
+        string? exePath = Environment.ProcessPath;
+        if (string.IsNullOrWhiteSpace(exePath)) return;
+
+        await hotspotFirewallGate.WaitAsync();
+        try
+        {
+            HotspotNetwork? target = null;
+            if (!forceDisable)
+            {
+                bool videoOn;
+                IPAddress? configuredAddr;
+                lock (gate)
+                {
+                    videoOn = activeVideoListening && runTask != null && !stoppingHost;
+                    configuredAddr = activeVideoConfiguredAddress;
+                }
+                if (videoOn)
+                {
+                    var active = FirewallSetup.FindActiveMobileHotspot();
+                    if (active != null && (configuredAddr == null || string.Equals(configuredAddr.ToString(), active.LocalIp, StringComparison.Ordinal)))
+                        target = active;
+                }
+            }
+
+            if (target == appliedHotspotFirewall) return;
+
+            if (target == null)
+            {
+                FirewallSetup.RemoveHotspotRules(Log);
+                appliedHotspotFirewall = null;
+                Log("Windows Firewall hotspot rules removed.");
+            }
+            else
+            {
+                FirewallSetup.EnsureHotspotRules(exePath, target, Log);
+                appliedHotspotFirewall = target;
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
+        {
+            Log($"Hotspot firewall sync failed: {ex.Message}");
+        }
+        finally
+        {
+            hotspotFirewallGate.Release();
         }
     }
 

@@ -71,7 +71,8 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
         using var handshake = CancellationTokenSource.CreateLinkedTokenSource(token);
         handshake.CancelAfter(TimeSpan.FromSeconds(16));
         var (hello, identity) = await Wire.Read(stream, 32, handshake.Token);
-        bool v3 = identity.AsSpan().SequenceEqual("PFR-RFCOMM3"u8);
+        bool v4 = identity.AsSpan().SequenceEqual("PFR-RFCOMM4"u8);
+        bool v3 = v4 || identity.AsSpan().SequenceEqual("PFR-RFCOMM3"u8);
         bool v2 = !v3 && identity.AsSpan().SequenceEqual("PFR-RFCOMM2"u8);
         bool v1 = !v3 && !v2 && identity.AsSpan().SequenceEqual("PFR-RFCOMM1"u8);
         if (hello != Wire.Hello || (!v1 && !v2 && !v3))
@@ -81,16 +82,17 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
         var gamepad = gamepadLease?.Gamepad;
         using var input = new WindowsInput(secureDesktopEnabled);
         using var writeGate = new SemaphoreSlim(1, 1);
-        byte[] caps = (gamepad == null, v2 || v3) switch
+        bool hasGamepad = v4 ? gamepad?.IsGamepadReady == true : gamepad != null;
+        byte[] caps = (hasGamepad, v2 || v3) switch
         {
-            (true, true) => "MOUSE+KB"u8.ToArray(),
-            (false, true) => "XINPUT+KB"u8.ToArray(),
-            (true, false) => "MOUSE"u8.ToArray(),
-            (false, false) => "XINPUT"u8.ToArray()
+            (true, true) => "XINPUT+KB"u8.ToArray(),
+            (false, true) => "MOUSE+KB"u8.ToArray(),
+            (true, false) => "XINPUT"u8.ToArray(),
+            (false, false) => "MOUSE"u8.ToArray()
         };
         await Wire.Write(stream, Wire.Ready, caps, handshake.Token);
-        clientMode = gamepad == null ? "マウス・キー" : $"ゲームパッド ({gamepad.BackendName})・マウス・キー";
-        log($"RFCOMM client connected ({(gamepad == null ? "mouse/keyboard" : $"XInput via {gamepad.BackendName} and mouse/keyboard")})");
+        clientMode = hasGamepad ? $"ゲームパッド ({gamepad!.BackendName})・マウス・キー" : "マウス・キー";
+        log($"RFCOMM client connected ({(hasGamepad ? $"XInput via {gamepad!.BackendName} and mouse/keyboard" : "mouse/keyboard")})");
 
         using var sessionStop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var rumbleThrottle = new RumbleThrottle();
@@ -136,7 +138,17 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
                 {
                     if (gamepad != null) await gamepad.ReleaseIfStaleAsync(deadline.Token);
                     await writeGate.WaitAsync(deadline.Token);
-                    try { await Wire.Write(stream, Wire.Pong, [], deadline.Token); }
+                    try
+                    {
+                        if (v4)
+                        {
+                            // Report readiness in the heartbeat so attach and recovery do not require reconnecting.
+                            bool ready = gamepad?.IsGamepadReady == true;
+                            await Wire.Write(stream, Wire.Pong, [ready ? (byte)1 : (byte)0], deadline.Token);
+                            clientMode = ready ? $"ゲームパッド ({gamepad!.BackendName})・マウス・キー" : "マウス・キー · Xbox パッド未準備";
+                        }
+                        else await Wire.Write(stream, Wire.Pong, [], deadline.Token);
+                    }
                     finally { writeGate.Release(); }
                     continue;
                 }

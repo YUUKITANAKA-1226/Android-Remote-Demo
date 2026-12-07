@@ -17,9 +17,11 @@ internal sealed partial class HostForm : Form
     private readonly ToolStripMenuItem trayExit = new("終了");
     private readonly System.Windows.Forms.Timer refresh = new() { Interval = RefreshIntervalVisibleMs };
     private readonly BinaryUpdateWatcher binaryWatcher;
+    private readonly MobileHotspot hotspot;
     private readonly LogRingBuffer messages = new();
     private readonly CheckBox bluetooth = new() { Text = "Bluetooth入力（RFCOMM）", AutoSize = true };
     private readonly CheckBox video = new() { Text = "画面と音声の配信", AutoSize = true };
+    private readonly CheckBox autoHotspot = new() { Text = "配信の待ち受けに合わせてモバイル ホットスポットを起動する", AutoSize = true };
     private readonly CheckBox mutePcSpeaker = new() { Text = "配信中はPCスピーカーから音を出さない", AutoSize = true };
     private readonly CheckBox auto1080pSingleMonitor = new() { Text = "画面が1枚のときは配信中だけ1080pに切り替える", AutoSize = true };
     private readonly CheckBox startup = new() { Text = "Windowsにサインインしたとき自動起動", AutoSize = true };
@@ -74,6 +76,7 @@ internal sealed partial class HostForm : Form
     private bool pollingService;
     private bool managingService;
     private bool changingServiceHost;
+    private bool startingLocalHost;
     private string? visibleApprovalKey;
     private Guid? visibleRequestId;
     private bool exiting, restarting, updatingStartup, stopping, showManual;
@@ -84,6 +87,7 @@ internal sealed partial class HostForm : Form
 
     public HostForm(bool minimized)
     {
+        hotspot = new MobileHotspot(Log);
         binaryWatcher = new BinaryUpdateWatcher(Environment.ProcessPath ?? Application.ExecutablePath);
         Text = $"Pocket Fit Remote v{appVersion}";
         Font = SystemFonts.MessageBoxFont;
@@ -138,6 +142,8 @@ internal sealed partial class HostForm : Form
         approve.Click += async (_, _) => await RespondAsync(true);
         reject.Click += async (_, _) => await RespondAsync(false);
         video.CheckedChanged += (_, _) => UpdateStatus();
+        addresses.SelectionChangeCommitted += (_, _) => UpdateStatus();
+        autoHotspot.CheckedChanged += (_, _) => ChangeHotspotSetting();
         bluetooth.CheckedChanged += (_, _) => UpdateStatus();
         encoders.SelectedIndexChanged += (_, _) => UpdateEncoderHint();
         startup.CheckedChanged += (_, _) => ChangeStartup();
@@ -172,6 +178,7 @@ internal sealed partial class HostForm : Form
         UiBuilder.AddField(settings, "PCのIPv4", addresses);
         UiBuilder.AddField(settings, "配信モニター", monitors);
         UiBuilder.AddWide(settings, auto1080pSingleMonitor);
+        UiBuilder.AddWide(settings, autoHotspot);
         UiBuilder.AddField(settings, "FFmpeg", ffmpeg, UiBuilder.Row(browse, setupFfmpeg));
         UiBuilder.AddField(settings, "エンコーダー", encoders);
         UiBuilder.AddWide(settings, encoderHint);
@@ -247,7 +254,7 @@ internal sealed partial class HostForm : Form
         catch (InvalidOperationException) { }
     }
 
-    private void CloseForReplace()
+    private async void CloseForReplace()
     {
         if (IsDisposed || exiting) return;
         exiting = true;
@@ -255,6 +262,7 @@ internal sealed partial class HostForm : Form
         download?.Cancel();
         StopServiceUsbBridge();
         stop?.Cancel();
+        await hotspot.SetRequestedAsync(false);
         Close();
     }
 
@@ -310,7 +318,7 @@ internal sealed partial class HostForm : Form
 
     private async Task ExitAsync()
     {
-        if (exiting || stopping || changingServiceHost || managingService) return;
+        if (exiting || stopping || startingLocalHost || changingServiceHost || managingService) return;
         exiting = true;
         UpdateStatus();
         if ((serviceConnected || ServiceInstaller.IsServiceRunning()) && !await StopServiceHostAsync())
@@ -323,6 +331,7 @@ internal sealed partial class HostForm : Form
         download?.Cancel();
         StopServiceUsbBridge();
         await StopHostAsync();
+        await hotspot.SetRequestedAsync(false);
         Close();
     }
 

@@ -21,9 +21,12 @@ import java.util.function.Consumer;
 
 final class HostDiscovery {
     private static final int PORT = 47991;
-    private static final byte[] PROBE = "PFR-DISCOVER1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PROBE_V1 = "PFR-DISCOVER1".getBytes(StandardCharsets.US_ASCII);
+    private static final byte[] PROBE_V2 = "PFR-DISCOVER2".getBytes(StandardCharsets.US_ASCII);
 
-    record FoundHost(String name, String address, int port, String fingerprintId) { }
+    record FoundHost(String name, String address, int port, String fingerprintId,
+                     boolean hotspotActive, boolean onHotspotSelf, String hotspotIp, String hotspotSsid,
+                     boolean supportsV2) { }
 
     static void scanAsync(Consumer<List<FoundHost>> callback) {
         new Thread(() -> callback.accept(scan()), "PocketFit discover").start();
@@ -36,7 +39,9 @@ final class HostDiscovery {
             socket.setSoTimeout(250);
             var targets = broadcastTargets();
             for (InetAddress target : targets) {
-                try { socket.send(new DatagramPacket(PROBE, PROBE.length, target, PORT)); }
+                try { socket.send(new DatagramPacket(PROBE_V2, PROBE_V2.length, target, PORT)); }
+                catch (IOException ignored) { }
+                try { socket.send(new DatagramPacket(PROBE_V1, PROBE_V1.length, target, PORT)); }
                 catch (IOException ignored) { }
             }
             long deadline = SystemClock.elapsedRealtime() + 850;
@@ -49,7 +54,13 @@ final class HostDiscovery {
                     continue;
                 }
                 FoundHost host = parse(new String(packet.getData(), packet.getOffset(), packet.getLength(), StandardCharsets.UTF_8));
-                if (host != null) found.putIfAbsent(host.address() + "|" + host.fingerprintId(), host);
+                if (host != null) {
+                    String key = host.address() + "|" + host.fingerprintId();
+                    FoundHost existing = found.get(key);
+                    if (existing == null || (!existing.supportsV2() && host.supportsV2())) {
+                        found.put(key, host);
+                    }
+                }
             }
         } catch (IOException ignored) {
         }
@@ -78,8 +89,10 @@ final class HostDiscovery {
     }
 
     private static FoundHost parse(String payload) {
-        String[] fields = payload.split("\n");
-        if (fields.length != 5 || !fields[0].equals("PFR-HOST1")) return null;
+        String[] fields = payload.split("\n", -1);
+        boolean v2 = fields.length >= 6 && fields[0].equals("PFR-HOST2");
+        boolean v1 = !v2 && fields.length == 5 && fields[0].equals("PFR-HOST1");
+        if (!v1 && !v2) return null;
         String name = fields[1].replaceAll("[\\p{Cntrl}]", "").trim();
         String address = fields[2].trim();
         String sha = Wire.normalizeFingerprint(fields[4]);
@@ -87,6 +100,30 @@ final class HostDiscovery {
         try { port = Integer.parseInt(fields[3].trim()); }
         catch (NumberFormatException ignored) { return null; }
         if (name.isEmpty() || !Wire.validIp(address) || port != Wire.STREAM_PORT || !sha.matches("[0-9a-f]{64}")) return null;
-        return new FoundHost(name, address, port, sha);
+
+        boolean hotspotActive = false;
+        boolean onHotspotSelf = false;
+        String hotspotIp = "";
+        String hotspotSsid = "";
+        if (v2) {
+            String hs = fields[5].trim();
+            if (hs.startsWith("self:")) {
+                hotspotActive = true;
+                onHotspotSelf = true;
+                hotspotIp = address;
+                hotspotSsid = hs.substring("self:".length()).replaceAll("[\\p{Cntrl}]", "").trim();
+            } else if (hs.startsWith("on:")) {
+                String rest = hs.substring("on:".length());
+                int colon = rest.indexOf(':');
+                String candidateIp = colon >= 0 ? rest.substring(0, colon).trim() : rest.trim();
+                String candidateSsid = colon >= 0 ? rest.substring(colon + 1).replaceAll("[\\p{Cntrl}]", "").trim() : "";
+                if (Wire.validIp(candidateIp)) {
+                    hotspotActive = true;
+                    hotspotIp = candidateIp;
+                    hotspotSsid = candidateSsid;
+                }
+            }
+        }
+        return new FoundHost(name, address, port, sha, hotspotActive, onHotspotSelf, hotspotIp, hotspotSsid, v2);
     }
 }

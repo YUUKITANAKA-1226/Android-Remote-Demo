@@ -8,6 +8,7 @@ internal interface IVirtualGamepad : IAsyncDisposable
     bool SupportsPointer { get; }
     bool SupportsKeyboard { get; }
     bool IsHealthy { get; }
+    bool IsGamepadReady { get; }
     event Action<byte, byte>? RumbleChanged;
     ValueTask UpdateAsync(byte[] report, CancellationToken token);
     ValueTask UpdatePointerAsync(byte buttons, short dx, short dy, short wheel, CancellationToken token);
@@ -264,6 +265,7 @@ internal sealed class ViGEmGamepad : IVirtualGamepad
     public bool SupportsPointer => false;
     public bool SupportsKeyboard => false;
     public bool IsHealthy => true;
+    public bool IsGamepadReady => true;
     public event Action<byte, byte>? RumbleChanged;
 
     public ValueTask UpdatePointerAsync(byte buttons, short dx, short dy, short wheel, CancellationToken token) => ValueTask.CompletedTask;

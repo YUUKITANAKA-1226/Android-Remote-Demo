@@ -110,18 +110,23 @@ final class BluetoothController {
 
     String currentStateText() {
         var hid = HidService.current;
-        return rfcommInput ? rfcommState : (hid == null ? "停止中" : hid.state());
+        return rfcommInput ? rfcommState + (inputConnected() ? rfcomm.gamepadStateText() : "")
+                : (hid == null ? "停止中" : hid.state());
     }
 
-    String playbackInputText(StreamClient stream) {
-        if (stream != null && stream.ready() && stream.isUsb()) return "USB-C 入力";
-        if (rfcommInput) {
-            boolean btOk = rfcomm != null && rfcomm.ready();
-            return btOk ? "RFCOMM 接続済み" : (stream != null && stream.ready() ? "Wi-Fi 入力" : "RFCOMM 未接続");
-        }
+    boolean inputConnected() {
+        if (rfcommInput) return rfcomm != null && rfcomm.ready();
         var hid = HidService.current;
-        boolean btOk = hid != null && hid.connected();
-        return btOk ? "BT 接続済み" : (stream != null && stream.ready() ? "Wi-Fi 入力" : (hid == null ? "BT 停止中" : "BT 未接続"));
+        return hid != null && hid.connected();
+    }
+
+    boolean inputConnecting() { return rfcommInput && rfcommConnecting; }
+
+    String playbackInputText(StreamClient stream, boolean usingLanInput) {
+        if (stream != null && stream.ready() && stream.isUsb()) return "USB-C 入力";
+        if (usingLanInput) return "LAN 入力";
+        if (rfcommInput) return inputConnected() ? "RFCOMM 接続済み" + rfcomm.gamepadStateText() : "RFCOMM 未接続";
+        return inputConnected() ? "BT 接続済み" : "BT 未接続";
     }
 
     void onRequestPermissionsResult(int request) {
@@ -214,7 +219,10 @@ final class BluetoothController {
         if (lastAddr.isEmpty()) return;
         var manager = activity.getSystemService(BluetoothManager.class);
         var adapter = manager == null ? null : manager.getAdapter();
-        if (adapter == null || !adapter.isEnabled()) return;
+        if (adapter == null || !adapter.isEnabled()) {
+            if (!resetRetries) scheduleRfcommReconnect();
+            return;
+        }
         for (BluetoothDevice bonded : adapter.getBondedDevices()) {
             if (lastAddr.equals(bonded.getAddress())) {
                 if (resetRetries) rfcommAutoRetries = 0;

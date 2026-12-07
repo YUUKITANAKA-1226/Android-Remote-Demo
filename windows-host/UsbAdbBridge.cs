@@ -58,10 +58,25 @@ public sealed class UsbAdbBridge : IDisposable
         }
     }
 
+    internal static bool HasReverseTunnel(string output, string spec)
+    {
+        foreach (string rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
+        {
+            string[] parts = rawLine.Trim().Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
+            if (parts.Length >= 3 && parts[1] == spec && parts[2] == spec) return true;
+        }
+        return false;
+    }
+
     private async Task PollOnceAsync(CancellationToken stop)
     {
         var output = await RunAdbAsync(["devices"], TimeSpan.FromSeconds(3), stop);
-        if (output == null) return;
+        if (output == null)
+        {
+            reversedSerials.Clear();
+            connectedCount = 0;
+            return;
+        }
 
         var online = new HashSet<string>(StringComparer.Ordinal);
         foreach (string rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
@@ -75,18 +90,33 @@ public sealed class UsbAdbBridge : IDisposable
         // Remove disconnected serials so replugging automatically re-applies adb reverse.
         reversedSerials.RemoveWhere(serial => !online.Contains(serial));
 
+        string spec = $"tcp:{port}";
+        var active = new HashSet<string>(StringComparer.Ordinal);
+
         foreach (string serial in online)
         {
-            if (reversedSerials.Contains(serial)) continue;
-            string spec = $"tcp:{port}";
+            if (reversedSerials.Contains(serial))
+            {
+                var listOutput = await RunAdbAsync(["-s", serial, "reverse", "--list"], TimeSpan.FromSeconds(3), stop);
+                if (listOutput != null && HasReverseTunnel(listOutput, spec))
+                {
+                    active.Add(serial);
+                    continue;
+                }
+                reversedSerials.Remove(serial);
+            }
+
             var res = await RunAdbAsync(["-s", serial, "reverse", spec, spec], TimeSpan.FromSeconds(3), stop);
             if (res != null)
             {
                 reversedSerials.Add(serial);
-                log($"USB ADB tunnel active: {serial} (tcp:{port})");
+                active.Add(serial);
+                log($"USB ADB tunnel active: {serial} ({spec})");
             }
         }
-        connectedCount = reversedSerials.Count;
+
+        reversedSerials.IntersectWith(active);
+        connectedCount = active.Count;
     }
 
     private async Task<string?> RunAdbAsync(string[] args, TimeSpan timeout, CancellationToken stop)

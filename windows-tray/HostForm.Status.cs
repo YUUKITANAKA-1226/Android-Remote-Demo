@@ -8,7 +8,7 @@ internal sealed partial class HostForm
     {
         if (IsDisposed) return;
         bool uiVisible = IsWindowActiveForRefresh();
-        trayExit.Enabled = !exiting && !stopping && !changingServiceHost && !managingService;
+        trayExit.Enabled = !exiting && !stopping && !startingLocalHost && !changingServiceHost && !managingService;
 
         if (serviceConnected && serviceSnapshot is { } snap)
         {
@@ -30,8 +30,8 @@ internal sealed partial class HostForm
         {
             var localStatus = host?.Status;
             bool localRunning = runTask != null;
-            trayRun.Text = stopping ? "停止中…" : localRunning ? "待ち受けを停止" : "待ち受けを開始";
-            trayRun.Enabled = !stopping && !exiting && !managingService && download == null && (localRunning || bluetooth.Checked || video.Checked);
+            trayRun.Text = startingLocalHost ? "開始中…" : stopping ? "停止中…" : localRunning ? "待ち受けを停止" : "待ち受けを開始";
+            trayRun.Enabled = !startingLocalHost && !stopping && !exiting && !managingService && download == null && (localRunning || bluetooth.Checked || video.Checked);
             trayDisconnect.Enabled = localRunning;
             UpdateApprovalUi(localStatus?.Approval);
             return;
@@ -44,16 +44,17 @@ internal sealed partial class HostForm
             : "一般ユーザーモード（UAC画面の操作にはサービス有効化が必要）");
         serviceStatus.ForeColor = Color.FromArgb(72, 92, 114);
         toggleService.Text = managingService ? "処理中…" : "サービスを有効化";
-        toggleService.Enabled = !managingService && !exiting && download == null;
+        toggleService.Enabled = !managingService && !startingLocalHost && !exiting && download == null;
 
         var status = host?.Status;
         bool running = runTask != null;
-        run.Text = trayRun.Text = stopping ? "停止中…" : running ? "待ち受けを停止" : "待ち受けを開始";
-        run.Enabled = trayRun.Enabled = !stopping && !exiting && !managingService && download == null && (running || bluetooth.Checked || video.Checked);
-        bool idle = !running && !stopping && download == null;
+        run.Text = trayRun.Text = startingLocalHost ? "開始中…" : stopping ? "停止中…" : running ? "待ち受けを停止" : "待ち受けを開始";
+        run.Enabled = trayRun.Enabled = !startingLocalHost && !stopping && !exiting && !managingService && download == null && (running || bluetooth.Checked || video.Checked);
+        bool idle = !running && !startingLocalHost && !stopping && download == null;
         bluetooth.Enabled = video.Enabled = idle;
         addresses.Enabled = monitors.Enabled = encoders.Enabled = ffmpeg.Enabled = browse.Enabled = mutePcSpeaker.Enabled = idle && video.Checked;
         auto1080pSingleMonitor.Enabled = idle && video.Checked;
+        autoHotspot.Enabled = idle && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null;
         ffmpeg.ReadOnly = false;
         setupFfmpeg.Enabled = idle;
         setupFfmpeg.Text = download == null ? "セットアップ" : "取得中…";
@@ -91,6 +92,7 @@ internal sealed partial class HostForm
         bluetooth.Enabled = video.Enabled = idle;
         addresses.Enabled = monitors.Enabled = encoders.Enabled = mutePcSpeaker.Enabled = idle && video.Checked;
         auto1080pSingleMonitor.Enabled = idle && video.Checked;
+        autoHotspot.Enabled = idle && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null;
         ffmpeg.ReadOnly = true;
         ffmpeg.Enabled = false;
         browse.Enabled = false;

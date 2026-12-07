@@ -5,6 +5,8 @@ namespace PocketFit.Hosting;
 
 public static class AudioRouting
 {
+    private static readonly Role[] Roles = [Role.Console, Role.Multimedia, Role.Communications];
+
     private static readonly string[] VirtualSinkKeywords =
     [
         "Steam Streaming Speakers",
@@ -40,18 +42,23 @@ public static class AudioRouting
                 return null;
             }
 
-            string? previousId = null;
-            try
+            var previousByRole = new Dictionary<Role, string>();
+            foreach (var role in Roles)
             {
-                using var current = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, Role.Multimedia);
-                if (!string.Equals(current.ID, sink.ID, StringComparison.OrdinalIgnoreCase))
-                    previousId = current.ID;
+                try
+                {
+                    using var current = enumerator.GetDefaultAudioEndpoint(DataFlow.Render, role);
+                    if (!string.Equals(current.ID, sink.ID, StringComparison.OrdinalIgnoreCase))
+                        previousByRole[role] = current.ID;
+                }
+                catch (COMException) { }
             }
-            catch (COMException) { }
 
-            if (previousId != null)
+            Dictionary<Role, string> switchedRoles;
+            if (previousByRole.Count > 0)
             {
-                if (!SetDefaultAudioDevice(sink.ID))
+                switchedRoles = SwitchDefaultAudioDevices(sink.ID, previousByRole);
+                if (switchedRoles.Count == 0)
                 {
                     sink.Dispose();
                     log("既定の再生デバイスを切り替えられなかったため、通常の音声配信を行います。");
@@ -62,10 +69,11 @@ public static class AudioRouting
             }
             else
             {
+                switchedRoles = [];
                 log($"仮想出力「{sink.FriendlyName}」から音声をキャプチャします。");
             }
 
-            return new AudioRedirectSession(sink, previousId, log);
+            return new AudioRedirectSession(sink, switchedRoles, log);
         }
         catch (Exception ex) when (ex is COMException or InvalidOperationException or UnauthorizedAccessException)
         {
@@ -92,17 +100,41 @@ public static class AudioRouting
         return null;
     }
 
-    internal static bool SetDefaultAudioDevice(string deviceId)
+    internal static Dictionary<Role, string> SwitchDefaultAudioDevices(string targetDeviceId, IReadOnlyDictionary<Role, string> previousByRole)
     {
+        var switched = new Dictionary<Role, string>();
         try
         {
             var policy = (IPolicyConfig)new PolicyConfigClient();
             try
             {
-                int hr0 = policy.SetDefaultEndpoint(deviceId, 0); // eConsole
-                int hr1 = policy.SetDefaultEndpoint(deviceId, 1); // eMultimedia
-                int hr2 = policy.SetDefaultEndpoint(deviceId, 2); // eCommunications
-                return hr0 == 0 || hr1 == 0 || hr2 == 0;
+                foreach (var (role, previousId) in previousByRole)
+                {
+                    if (policy.SetDefaultEndpoint(targetDeviceId, (int)role) == 0)
+                        switched[role] = previousId;
+                }
+            }
+            finally { Marshal.ReleaseComObject(policy); }
+        }
+        catch (COMException) { }
+        return switched;
+    }
+
+    internal static bool RestoreDefaultAudioDevices(IReadOnlyDictionary<Role, string> previousByRole)
+    {
+        if (previousByRole.Count == 0) return true;
+        try
+        {
+            var policy = (IPolicyConfig)new PolicyConfigClient();
+            try
+            {
+                bool allRestored = true;
+                foreach (var (role, deviceId) in previousByRole)
+                {
+                    if (policy.SetDefaultEndpoint(deviceId, (int)role) != 0)
+                        allRestored = false;
+                }
+                return allRestored;
             }
             finally { Marshal.ReleaseComObject(policy); }
         }
@@ -130,7 +162,7 @@ public static class AudioRouting
     }
 }
 
-internal sealed class AudioRedirectSession(MMDevice sink, string? previousDeviceId, Action<string> log) : IDisposable
+internal sealed class AudioRedirectSession(MMDevice sink, IReadOnlyDictionary<Role, string> previousDevicesByRole, Action<string> log) : IDisposable
 {
     private bool disposed;
     public MMDevice SinkDevice => sink;
@@ -139,9 +171,9 @@ internal sealed class AudioRedirectSession(MMDevice sink, string? previousDevice
     {
         if (disposed) return;
         disposed = true;
-        if (previousDeviceId != null)
+        if (previousDevicesByRole.Count > 0)
         {
-            if (AudioRouting.SetDefaultAudioDevice(previousDeviceId))
+            if (AudioRouting.RestoreDefaultAudioDevices(previousDevicesByRole))
                 log("PCの既定オーディオ出力を元に戻しました。");
             else
                 log("PCの既定オーディオ出力の復元に失敗しました。サウンド設定を確認してください。");

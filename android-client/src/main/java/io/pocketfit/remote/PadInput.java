@@ -185,6 +185,10 @@ final class PadInput {
         transport.setStreamClient(client, prefer);
     }
 
+    void allowLanInput(StreamClient client) { transport.allowLanInput(client); }
+
+    boolean usingLanInput() { return transport.usingLanInput(); }
+
     private void useDevice(int id) {
         if (deviceId != id) { release(); deviceId = id; }
     }

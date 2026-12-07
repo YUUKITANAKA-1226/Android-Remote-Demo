@@ -2,7 +2,7 @@
 
 対象は Windows 11 x64 と KONKR Pocket Fit（または一般的な Android 9 以降のスマートフォン／タブレット＋Bluetooth／USB-C コントローラー）です。GitHub Releases などで用意した `PocketFitRemote-x64.msi`（または `PocketFitRemote.exe`）と `android-client-debug.apk` をそのまま持ち込んでインストールできます。配布ファイルが手元にない場合は [ソースからビルド](#ソースからビルド) を参照してください。
 
-本手順で確認した組み合わせは **Windows 1.3.11** と **Android 0.26** です。更新する場合も、Windows は MSI、Pocket Fit は APK を上書きインストールできます。
+本手順で確認した組み合わせは **Windows 1.3.15** と **Android 0.29** です。更新する場合も、Windows は MSI、Pocket Fit は APK を上書きインストールできます。
 
 ## 1. Windows アプリを入れる
 
@@ -51,6 +51,8 @@ GitHub Releases や他 PC でビルド済みの `android-client-debug.apk`（約
 
 Windows と Pocket Fit を同じ LAN につなぐか、Pocket Fit を Windows のモバイルホットスポットの SSID につなぎます。USB テザリングを使う場合は Pocket Fit 側で有効にして Windows にネットワークアダプターが出ることを確認します。Pocket Fit の **PC配信** で検出された PC を選ぶか、その接続に対応する PC 側の IPv4 を入力します。初回は Windows で承認します。詳しくは [使い方ガイド](USER_GUIDE.md#pcの画面と音声を配信する) を参照してください。
 
+PC のホットスポットを使う場合は、Windows で SSID とパスワードを一度設定します。Windows 版の **PCのIPv4 → 自動（同じLANのIPv4）** を選び、**配信の待ち受けに合わせてモバイル ホットスポットを起動する** をオンにすると、待ち受け中にトレイアプリがホットスポットを起動します。**待ち受けを停止** または通知領域の **終了** で、アプリが起動したホットスポットを停止します。手動で先に起動していたホットスポットはそのままです。自動起動できない環境では Windows の設定から手動で起動できます。Windows サービス（`PocketFitRemoteService`）稼働中は、起動したホットスポットの実アダプターとサブネットに限定したファイアウォール受信規則（TCP 47990・UDP 47991・UDP 47992）も自動で追加・削除されます。
+
 ### 仮想 Xbox 360・USB マウス・USB キーボード
 
 USB-C 直接接続、LAN 配信経由の入力、RFCOMM で Windows に仮想 Xbox 360 や仮想 USB マウス・キーボードを作る場合に使います。
@@ -87,4 +89,10 @@ JDK 17 と Android SDK Platform 35 を用意し、`JAVA_HOME` を JDK に、`AND
 .\gradlew.bat :android-client:assembleDebug
 ```
 
-`android-client\build\outputs\apk\debug\android-client-debug.apk` が生成されます。インストール時は [APK の手順](#2-pocket-fit-に-apk-を入れる) のパスをこのファイルに置き換えます。
+macOS または Linux では、リポジトリのルートで次を実行します。
+
+```sh
+./gradlew :android-client:assembleDebug
+```
+
+`android-client/build/outputs/apk/debug/android-client-debug.apk` が生成されます。インストール時は [APK の手順](#2-pocket-fit-に-apk-を入れる) のパスをこのファイルに置き換えます。
