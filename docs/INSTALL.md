@@ -87,4 +87,10 @@ JDK 17 と Android SDK Platform 35 を用意し、`JAVA_HOME` を JDK に、`AND
 .\gradlew.bat :android-client:assembleDebug
 ```
 
-`android-client\build\outputs\apk\debug\android-client-debug.apk` が生成されます。インストール時は [APK の手順](#2-pocket-fit-に-apk-を入れる) のパスをこのファイルに置き換えます。
+macOS または Linux では、リポジトリのルートで次を実行します。
+
+```sh
+./gradlew :android-client:assembleDebug
+```
+
+`android-client/build/outputs/apk/debug/android-client-debug.apk` が生成されます。インストール時は [APK の手順](#2-pocket-fit-に-apk-を入れる) のパスをこのファイルに置き換えます。
