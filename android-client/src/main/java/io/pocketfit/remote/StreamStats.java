@@ -1,6 +1,7 @@
 package io.pocketfit.remote;
 
 import android.os.SystemClock;
+import android.util.Log;
 
 import java.text.SimpleDateFormat;
 import java.util.Date;
@@ -8,6 +9,8 @@ import java.util.Locale;
 import java.util.concurrent.atomic.AtomicLong;
 
 final class StreamStats {
+    static final String WIFI_DIAGNOSTICS = "PocketFitWifiTrace";
+    private final boolean traceWifi = Log.isLoggable(WIFI_DIAGNOSTICS, Log.DEBUG);
     private final int width, height, fps, codec;
     private final long sessionStartedMs = SystemClock.elapsedRealtime();
     private final AtomicLong frames = new AtomicLong();
@@ -44,7 +47,10 @@ final class StreamStats {
         if (lastInputMs > 0) {
             long inGap = nowMs - lastInputMs;
             updateMax(inputMaxGapMs, inGap);
-            if (inGap >= 50) inputGapOver50Count.incrementAndGet();
+            if (inGap >= 50) {
+                inputGapOver50Count.incrementAndGet();
+                if (traceWifi) Log.d(WIFI_DIAGNOSTICS, nowMs + ",input_gap," + inGap);
+            }
         }
         lastInputMs = nowMs;
     }
@@ -75,7 +81,10 @@ final class StreamStats {
         if (lastRenderMs > 0) {
             long gap = nowMs - lastRenderMs;
             updateMax(maxGapMs, gap);
-            if (gap >= 50) gapOver50Count.incrementAndGet();
+            if (gap >= 50) {
+                gapOver50Count.incrementAndGet();
+                if (traceWifi) Log.d(WIFI_DIAGNOSTICS, nowMs + ",render_gap," + gap);
+            }
             if (gap >= 100) gapOver100Count.incrementAndGet();
             long abrAt = abrNoticeAtMs;
             if (abrAt > 0 && nowMs - abrAt <= 3_000 && gap >= 60) {

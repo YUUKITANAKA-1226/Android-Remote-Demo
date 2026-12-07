@@ -75,6 +75,9 @@ final class UdpMediaReceiver implements AutoCloseable {
     private final AtomicLong receivedBytes = new AtomicLong();
     private final AtomicLong receivedFrames = new AtomicLong();
     private final AtomicLong fecRecovered = new AtomicLong();
+    private final boolean traceWifi = Log.isLoggable(StreamStats.WIFI_DIAGNOSTICS, Log.DEBUG);
+    private long lastTracedLateFrame = -1;
+    private long lastReportedFecRecovered;
     private final long[] seenHostCounters = new long[REPLAY_WINDOW];
     private final TreeMap<Long, VideoFrame> activeFrames = new TreeMap<>();
     private final byte[] audioScratch = new byte[4096];
@@ -257,7 +260,13 @@ final class UdpMediaReceiver implements AutoCloseable {
         if (totalShards <= 0 || fecGroupSize <= 0 || frameTotalLen <= 0 || frameTotalLen > Wire.MAX_FRAME_BYTES) return;
         int expectedShards = (frameTotalLen + SHARD_PAYLOAD_BYTES - 1) / SHARD_PAYLOAD_BYTES;
         if (totalShards != expectedShards) return;
-        if (frameId <= lastDeliveredFrameId && (lastDeliveredFrameId - frameId) < 0x8000_0000L) return;
+        if (frameId <= lastDeliveredFrameId && (lastDeliveredFrameId - frameId) < 0x8000_0000L) {
+            if (traceWifi && kind == KIND_VIDEO_DATA && frameId < lastDeliveredFrameId && frameId != lastTracedLateFrame) {
+                Log.d(StreamStats.WIFI_DIAGNOSTICS, now + ",late_data," + frameId + "," + lastDeliveredFrameId);
+                lastTracedLateFrame = frameId;
+            }
+            return;
+        }
 
         VideoFrame frame = activeFrames.get(frameId);
         if (frame == null) {
@@ -324,9 +333,18 @@ final class UdpMediaReceiver implements AutoCloseable {
                     if ((now - first.createdAtMs) < reorderGraceMs && activeFrames.size() <= 2) {
                         break;
                     }
+                    if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
+                            now + ",whole_frame_gap," + (lastDeliveredFrameId + 1) + "," + (first.frameId - 1));
                     notifyPacketLoss();
                 }
                 activeFrames.pollFirstEntry();
+                if (traceWifi) {
+                    long recovered = fecRecovered.get();
+                    if (recovered != lastReportedFecRecovered) {
+                        Log.d(StreamStats.WIFI_DIAGNOSTICS, now + ",fec_total," + recovered);
+                        lastReportedFecRecovered = recovered;
+                    }
+                }
                 deliverFrame(first);
                 continue;
             }
@@ -334,6 +352,8 @@ final class UdpMediaReceiver implements AutoCloseable {
             boolean hasNewer = activeFrames.size() > 1;
             boolean expired = hasNewer && ((now - first.createdAtMs) >= reorderGraceMs || activeFrames.size() > 3);
             if (!expired) break;
+            if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
+                    now + ",incomplete_frame," + first.frameId + "," + (first.totalShards - first.receivedShards));
             activeFrames.pollFirstEntry();
             lastDeliveredFrameId = first.frameId;
             notifyPacketLoss();
