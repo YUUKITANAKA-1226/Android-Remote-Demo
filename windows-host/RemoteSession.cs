@@ -22,7 +22,8 @@ internal sealed record RemoteSessionConfig(
     VideoCodec VideoCodec = VideoCodec.H264,
     bool AdaptiveBitrate = false,
     bool OpusAudio = false,
-    bool SupportsRumble = false);
+    bool SupportsRumble = false,
+    bool PreferSubframes = false);
 
 internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     SharedVirtualGamepad sharedGamepad, Action<string> log, UdpMediaSession? udpMedia = null) : IAsyncDisposable
@@ -36,6 +37,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     });
     private readonly Channel<bool> mediaReady = Channel.CreateBounded<bool>(1);
     private readonly AdaptiveVideoRate? adaptiveRate = config.AdaptiveBitrate ? new(config.Bitrate) : null;
+    private readonly string? subframeExecutable = config.PreferSubframes &&
+        config.Encoder == "nvenc" && config.Monitor?.IsNvidia == true ? NvencSubframe.FindExecutable() : null;
     private readonly object captureGate = new();
     private readonly RumbleThrottle rumbleThrottle = new();
     private readonly long sessionStartedTick = Stopwatch.GetTimestamp();
@@ -45,6 +48,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private volatile bool videoPaused;
     private bool dropUntilKeyframe;
     private bool gpuScaleDisabled;
+    private bool subframeFailed;
+    private uint subframePicture;
     private AudioRedirectSession? audioRedirect;
     private WasapiRecorder? capture;
     private OpusAudioEncoder? opusEncoder;
@@ -96,6 +101,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         if (adaptiveRate != null) readyFeatures.Add("abr");
         if (opusAudio && opusEncoder != null) readyFeatures.Add("opus");
         if (supportsRumble) readyFeatures.Add("rumble");
+        // This token permits fragments. Whole H.264 pictures can still follow if capture falls back to FFmpeg.
+        if (subframeExecutable != null) readyFeatures.Add("subframe");
         if (udpMedia?.AltHostIp != null) readyFeatures.Add($"altudp={udpMedia.AltHostIp}");
         if (udpMedia != null) readyFeatures.Add(udpMedia.FormatReadyToken());
         if (videoCodec != VideoCodec.H264 || readyFeatures.Count > 0)
@@ -228,6 +235,15 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         bool isDefaultDesktop = string.Equals(targetDesktop, "Default", StringComparison.OrdinalIgnoreCase);
         string? explicitDesktop = secureDesktopEnabled ? targetDesktop : null;
 
+        if (isDefaultDesktop && !subframeFailed && subframeExecutable is { } executable &&
+            monitor is { } subframeTarget && !token.IsCancellationRequested)
+        {
+            await CaptureSubframes(executable, subframeTarget, explicitDesktop, targetRate, token);
+            if (token.IsCancellationRequested) return false;
+            subframeFailed = true;
+            log("NVENC subframe capture stopped; continuing with FFmpeg.");
+        }
+
         if (supportsDda && monitor is { } target && !token.IsCancellationRequested)
         {
             string captureTarget = $"{target.Label}, adapter {target.AdapterIndex}, output {target.OutputIndex}, desktop {targetDesktop}";
@@ -271,6 +287,54 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             token, firstFrameTimeoutMs: 0);
     }
 
+    private async Task CaptureSubframes(string executable, DxgiMonitor target, string? desktopName, int targetRate,
+        CancellationToken token)
+    {
+        string codecToken = videoCodec.ToWireToken();
+        string[] arguments = [$"{target.AdapterIndex}", $"{target.OutputIndex}", $"{size.Width}", $"{size.Height}",
+            $"{fps}", $"{targetRate}", codecToken];
+        try
+        {
+            using var process = DesktopProcess.Start(executable, arguments,
+                desktopName == null ? null : $"winsta0\\{desktopName}", aboveNormalPriority: true, log);
+            using var frameCts = CancellationTokenSource.CreateLinkedTokenSource(token);
+            frameCts.CancelAfter(TimeSpan.FromSeconds(3));
+            using var killRegistration = frameCts.Token.Register(process.Kill);
+            dropUntilKeyframe = false;
+            bool receivedPicture = false;
+            activeCaptureMode = $"DXGI NVENC {codecToken.ToUpperInvariant()} subframe";
+            await NvencSubframe.ReadPackets(process.StandardOutput, () => ++subframePicture, async (data, flags) =>
+            {
+                if (!receivedPicture && (flags & NvencSubframe.Last) != 0)
+                {
+                    receivedPicture = true;
+                    log($"Video capture: {activeCaptureMode} ({target.Label})");
+                    RecordCaptureResumed();
+                }
+                await SendVideo(data, (flags & NvencSubframe.Keyframe) != 0, frameCts.Token,
+                    (flags & NvencSubframe.First) != 0);
+                frameCts.CancelAfter(TimeSpan.FromSeconds(3));
+            }, frameCts.Token);
+        }
+        catch (Exception ex) when (ex is IOException or OperationCanceledException or System.ComponentModel.Win32Exception)
+        {
+            if (!token.IsCancellationRequested) log($"NVENC subframe capture: {ex.Message}");
+        }
+    }
+
+    private void RecordCaptureResumed()
+    {
+        long abrStart = Interlocked.Exchange(ref abrRestartRequestedAt, 0);
+        if (abrStart == 0) return;
+        long pauseMs = (long)Stopwatch.GetElapsedTime(abrStart).TotalMilliseconds;
+        Interlocked.Increment(ref abrRestartSamples);
+        Interlocked.Add(ref abrRestartTotalMs, pauseMs);
+        long prevMax = Volatile.Read(ref abrRestartMaxMs);
+        while (pauseMs > prevMax && Interlocked.CompareExchange(ref abrRestartMaxMs, pauseMs, prevMax) != prevMax)
+            prevMax = Volatile.Read(ref abrRestartMaxMs);
+        log($"ABR capture restart resumed in {pauseMs} ms.");
+    }
+
     private async Task<bool> StreamProcess(DesktopProcess startedProcess, CancellationToken token, int firstFrameTimeoutMs)
     {
         using var process = startedProcess;
@@ -288,17 +352,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 {
                     gotFrame = true;
                     if (firstFrameTimeoutMs > 0) frameCts.CancelAfter(Timeout.Infinite);
-                    long abrStart = Interlocked.Exchange(ref abrRestartRequestedAt, 0);
-                    if (abrStart != 0)
-                    {
-                        long pauseMs = (long)Stopwatch.GetElapsedTime(abrStart).TotalMilliseconds;
-                        Interlocked.Increment(ref abrRestartSamples);
-                        Interlocked.Add(ref abrRestartTotalMs, pauseMs);
-                        long prevMax = Volatile.Read(ref abrRestartMaxMs);
-                        while (pauseMs > prevMax && Interlocked.CompareExchange(ref abrRestartMaxMs, pauseMs, prevMax) != prevMax)
-                            prevMax = Volatile.Read(ref abrRestartMaxMs);
-                        log($"ABR capture restart resumed in {pauseMs} ms.");
-                    }
+                    RecordCaptureResumed();
                 }
                 await SendVideo(data, isKeyframe, token);
             };
@@ -343,8 +397,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 if (buffer.IsEmpty) return;
                 if (opusEncoder is { } enc)
                 {
-                    // Opus 128 kbps (~160 B / 10 ms) stays on TLS/TCP for zero packet-loss audio underruns,
-                    // while high-bandwidth video uses UDP so it never head-of-line blocks audio.
+                    // Opus 128 kbps (~160 B / 10 ms) rides UDP (and UDP×2 dual-path) when active
+                    // so primary Wi-Fi TCP stalls cannot cause audio underruns, falling back to TLS/TCP otherwise.
                     enc.EncodePcm(buffer, packet => SendAudioOrControl(Wire.Audio, packet));
                 }
                 else
@@ -372,15 +426,19 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         }
     }
 
-    private async ValueTask SendVideo(byte[] frame, bool isKeyframe, CancellationToken token)
+    private async ValueTask SendVideo(byte[] frame, bool isKeyframe, CancellationToken token, bool first = true)
     {
         token.ThrowIfCancellationRequested();
-        Interlocked.Increment(ref ffmpegFrames);
+        if (first) Interlocked.Increment(ref ffmpegFrames);
 
-        if (adaptiveRate == null && dropUntilKeyframe && !isKeyframe)
+        // A gap makes the rest of the current picture unusable, even if it belongs to a keyframe.
+        if (adaptiveRate == null && dropUntilKeyframe && !(first && isKeyframe))
         {
-            Interlocked.Increment(ref droppedVideoFrames);
-            Interlocked.Increment(ref totalDroppedFrames);
+            if (first)
+            {
+                Interlocked.Increment(ref droppedVideoFrames);
+                Interlocked.Increment(ref totalDroppedFrames);
+            }
             return;
         }
 
@@ -461,6 +519,11 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 for (int i = 0; i < 4 && outgoingAudioAndControl.Reader.TryRead(out var packet); i++)
                 {
                     hasAudioOrControl = true;
+                    if (packet.Kind == Wire.Audio && opusAudio && udpMedia?.IsClientReady == true
+                        && udpMedia.TrySendAudioPacket(packet.Data))
+                    {
+                        continue;
+                    }
                     await WritePacket(packet.Kind, packet.Data, token);
                 }
                 if (outgoingVideo.Reader.TryRead(out var frame))
@@ -476,8 +539,12 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                     }
                     Interlocked.Add(ref videoWriteTicks, Stopwatch.GetTimestamp() - started);
                     Interlocked.Add(ref sentVideoBytes, frame.Length);
-                    Interlocked.Increment(ref sentFrames);
-                    Interlocked.Increment(ref totalSentFrames);
+                    // A fragment adds bytes to throughput but only the last fragment completes a picture.
+                    if (subframeExecutable == null || frame[0] != NvencSubframe.Marker || (frame[1] & NvencSubframe.Last) != 0)
+                    {
+                        Interlocked.Increment(ref sentFrames);
+                        Interlocked.Increment(ref totalSentFrames);
+                    }
                 }
                 else if (!hasAudioOrControl) break;
             }

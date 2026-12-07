@@ -6,9 +6,11 @@ namespace PocketFit.Tray;
 
 internal sealed class MobileHotspot(Action<string> log)
 {
+    private const long RecheckIntervalMs = 15_000;
     private readonly SemaphoreSlim gate = new(1, 1);
     private NetworkOperatorTetheringManager? owned;
     private bool requested;
+    private long nextRecheckAtMs;
 
     public static (string Ssid, string Passphrase)? TryGetCredentials()
     {
@@ -33,16 +35,43 @@ internal sealed class MobileHotspot(Action<string> log)
         await gate.WaitAsync();
         try
         {
-            if (requested == enabled) return;
+            if (requested == enabled)
+            {
+                if (!enabled) return;
+                long now = Environment.TickCount64;
+                if (now < nextRecheckAtMs) return;
+                nextRecheckAtMs = now + RecheckIntervalMs;
+                await EnsureRunningAsync();
+                return;
+            }
             requested = enabled;
-            if (enabled) await StartAsync();
-            else await StopAsync();
+            if (enabled)
+            {
+                nextRecheckAtMs = Environment.TickCount64 + RecheckIntervalMs;
+                await StartAsync();
+            }
+            else
+            {
+                nextRecheckAtMs = 0;
+                await StopAsync();
+            }
         }
         catch (Exception error) when (error is COMException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
         {
             log($"モバイル ホットスポットを{(enabled ? "開始" : "停止")}できませんでした。{error.Message}");
         }
         finally { gate.Release(); }
+    }
+
+    private async Task EnsureRunningAsync()
+    {
+        var profile = NetworkInformation.GetInternetConnectionProfile();
+        if (profile == null) return;
+        var manager = NetworkOperatorTetheringManager.CreateFromConnectionProfile(profile);
+        if (manager.TetheringOperationalState == TetheringOperationalState.Off)
+        {
+            await StartAsync();
+        }
     }
 
     private async Task StartAsync()

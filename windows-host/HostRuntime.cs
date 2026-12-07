@@ -213,7 +213,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                         options.Ffmpeg, options.Encoder, selectedMonitor, monitorBounds, size,
                         hello.Fps, hello.Bitrate, options.MutePcSpeaker, isUsb,
                         monitorCount, activeMonitorIndex, options.AllowSecureDesktop, codec,
-                        hello.AdaptiveBitrate, hello.PreferOpus, hello.SupportsRumble);
+                        hello.AdaptiveBitrate, hello.PreferOpus, hello.SupportsRumble, hello.PreferSubframes);
                     await using var stream = new RemoteSession(ssl, sessionConfig, sharedGamepad, log, udpMedia);
                     streaming.SetStreamingClient(isUsb ? $"{hello.Name} (USB-C)" : device);
                     string codecName = codec.ToDisplayName();

@@ -81,7 +81,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
 
     private void checkLanInputFallback(boolean usingLanInput) {
         if (!inPlayback || !streamReady || stream == null || !stream.ready() || stream.isUsb()
-                || bluetooth.inputConnected()) {
+                || prefs.preferLanInput() || bluetooth.inputConnected()) {
             resetLanInputPrompt();
             return;
         }
@@ -279,11 +279,12 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         }), false);
         ui.action(secondaryRow, "HS設定", this::openHotspotConfigDialog, false);
 
-        quality = ui.label("", 14, UiKit.MUTED);
+        quality = ui.label("", 13, UiKit.MUTED);
         var qParams = new LinearLayout.LayoutParams(-1, -2);
         qParams.topMargin = ui.dp(6);
         connection.addView(quality, qParams);
-        ui.action(connection, "画質・音量・表示", () -> dialogs.showQuality(playbackUi.isMiniStatsEnabled(), (miniEnabled, vol) -> {
+        ui.action(connection, "画質・音量・表示", () -> dialogs.showQuality(
+                playbackUi.isMiniStatsEnabled(), effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL, (miniEnabled, vol) -> {
             playbackUi.setMiniStatsEnabled(miniEnabled);
             if (stream != null) stream.volume(vol / 100f);
             showQuality();
@@ -294,26 +295,38 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void buildBluetoothPanel(LinearLayout form) {
-        var btPanel = ui.panel(form, "Bluetooth入力");
+        var btPanel = ui.panel(form, "入力方式（Bluetooth / LAN）");
         hidState = ui.label(bluetooth.currentStateText(), 14, UiKit.MUTED);
         btPanel.addView(hidState);
-        var bluetoothActions = ui.actions(btPanel);
-        ui.action(bluetoothActions, "OSペアリング", bluetooth::pairThroughSettings, false);
-        ui.action(bluetoothActions, "PCを選択・再接続", () -> bluetooth.chooseDevice(false), true);
-        var disconnectActions = ui.actions(btPanel);
-        Button registerPc = ui.action(disconnectActions, "ペアリング済みPCを登録", () -> bluetooth.chooseDevice(true), false);
-        registerPc.setVisibility(bluetooth.isRfcommInput() ? View.VISIBLE : View.GONE);
-        ui.action(disconnectActions, "Bluetooth切断", bluetooth::disconnect, false);
         var routes = new RadioGroup(this);
         routes.setOrientation(RadioGroup.HORIZONTAL);
         var rfcommOption = ui.addRoute(routes, "RFCOMM");
-        var hidOption = ui.addRoute(routes, "Bluetooth HID");
-        routes.check(bluetooth.isRfcommInput() ? rfcommOption.getId() : hidOption.getId());
+        var hidOption = ui.addRoute(routes, "BT HID");
+        var lanOption = ui.addRoute(routes, "LAN (Wi-Fi)");
+        routes.check(prefs.preferLanInput() ? lanOption.getId()
+                : bluetooth.isRfcommInput() ? rfcommOption.getId() : hidOption.getId());
         btPanel.addView(routes);
+        var bluetoothActions = ui.actions(btPanel);
+        ui.action(bluetoothActions, "OSペアリング", bluetooth::pairThroughSettings, false);
+        ui.action(bluetoothActions, "PCを選択・再接続", () -> {
+            if (prefs.preferLanInput()) routes.check(rfcommOption.getId());
+            bluetooth.chooseDevice(false);
+        }, true);
+        var disconnectActions = ui.actions(btPanel);
+        Button registerPc = ui.action(disconnectActions, "ペアリング済みPCを登録", () -> bluetooth.chooseDevice(true), false);
+        registerPc.setVisibility(!prefs.preferLanInput() && bluetooth.isRfcommInput() ? View.VISIBLE : View.GONE);
+        ui.action(disconnectActions, "Bluetooth切断", bluetooth::disconnect, false);
         routes.setOnCheckedChangeListener((view, selected) -> {
-            boolean useRfcomm = selected == rfcommOption.getId();
-            bluetooth.setRfcommInput(useRfcomm);
-            registerPc.setVisibility(useRfcomm ? View.VISIBLE : View.GONE);
+            boolean useLan = selected == lanOption.getId();
+            if (useLan) {
+                bluetooth.setLanPreferred(true);
+                registerPc.setVisibility(View.GONE);
+            } else {
+                boolean useRfcomm = selected == rfcommOption.getId();
+                bluetooth.setRfcommInput(useRfcomm);
+                bluetooth.setLanPreferred(false);
+                registerPc.setVisibility(useRfcomm ? View.VISIBLE : View.GONE);
+            }
         });
     }
 
@@ -364,7 +377,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
 
         var guide = ui.label(
                 "コントローラー入力をPCへ送信中です。\n"
-                        + "・START ＋ SELECT 同時長押しでマウス ⇄ ゲームパッド切替\n"
+                        + "・START ＋ SELECT 同時押しでマウス ⇄ ゲームパッド切替\n"
                         + "・RT ＋ START（初期設定）または 戻る：ホームへ戻る",
                 13, UiKit.MUTED);
         var guideParams = new LinearLayout.LayoutParams(-1, -2);
@@ -396,7 +409,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         pad.setForwardingEnabled(true);
         controls.setVisibility(View.GONE);
         controllerOnly.setVisibility(View.VISIBLE);
-        bluetooth.reconnectIfNeededForSession();
+        bluetooth.reconnectIfNeededForSession(true);
     }
 
     private void exitControllerOnly() {
@@ -406,6 +419,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         if (haptics != null) haptics.stop();
         pad.setPlaybackActive(false);
         pad.setForwardingEnabled(false);
+        if (prefs.preferLanInput()) bluetooth.disconnect();
         controllerOnly.setVisibility(View.GONE);
         controls.setVisibility(View.VISIBLE);
         focusDefaultConnectButton();
@@ -492,7 +506,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         boolean staConcurrency = SecondaryWifiLink.isSupported(this);
         boolean normalEnabled = host == null || !host.onHotspotSelf();
         boolean hotspotEnabled = host != null && host.hotspotActive() && (host.onHotspotSelf() || staConcurrency);
-        boolean dualEnabled = host != null && host.hotspotActive() && !host.onHotspotSelf() && prefs.preferUdp() && staConcurrency;
+        boolean dualEnabled = host != null && host.hotspotActive() && !host.onHotspotSelf() && staConcurrency;
 
         int preferred = prefs.wifiMode();
         if (preferred == RemotePrefs.WIFI_MODE_DUAL && dualEnabled) {
@@ -605,7 +619,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         controls.setVisibility(View.GONE);
         String initialStatus = Wire.USB_LOOPBACK_HOST.equals(ip) ? "USB-C で接続中…" : "接続中 · " + ip;
         playbackUi.enterPlayback(pending.fps(), initialStatus);
-        if (!Wire.USB_LOOPBACK_HOST.equals(ip)) bluetooth.reconnectIfNeededForSession();
+        if (!Wire.USB_LOOPBACK_HOST.equals(ip)) bluetooth.reconnectIfNeededForSession(false);
         if (playbackUi.surfaceHolder().getSurface().isValid()) startStream(playbackUi.surfaceHolder());
     }
 
@@ -613,7 +627,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         if (!inPlayback || pending == null || stream != null) return;
         var options = pending;
         stream = new StreamClient(getApplicationContext(), options, holder.getSurface(), prefs.volume() / 100f,
-                prefs.audioBufferMs(), new StreamClient.Listener() {
+                prefs.audioBufferMs(options.wifiMode()), new StreamClient.Listener() {
             @Override public void status(String value) {
                 handler.post(() -> { if (pending == options) playbackUi.setStreamStatus(value); });
             }
@@ -670,7 +684,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             }
         });
         playbackUi.touch().stream(stream);
-        pad.setStreamClient(stream, stream.isUsb());
+        pad.setStreamClient(stream, stream.isUsb() || prefs.preferLanInput());
         if (!options.needsSecondaryWifi()) acquireWifiLowLatencyLock();
         stream.start();
     }

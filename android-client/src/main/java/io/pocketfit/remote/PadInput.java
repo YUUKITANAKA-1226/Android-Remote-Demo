@@ -28,7 +28,6 @@ final class PadInput {
     private static final int START_HELD = 1;
     private static final int SELECT_HELD = 2;
     private static final int MODE_BUTTONS_HELD = START_HELD | SELECT_HELD;
-    private static final long MODE_HOLD_MS = 550;
     private static final long DEFERRED_TAP_RELEASE_MS = 55;
     private static final long LT_TAP_MAX_NS = 250_000_000L;
     private static final long LT_TAP_PULSE_NS = 55_000_000L;
@@ -50,7 +49,9 @@ final class PadInput {
     private float rawLeftX, rawLeftY, rawRightX, rawRightY, leftFlat, rightFlat;
     private float deadZone, speed, acceleration;
     private float remainingX, remainingY, remainingWheel;
-    private boolean mouse = true, touch, modeChordConsumed, modeChordEngaged, invertY, swap, digitalLeft, digitalRight;
+    private boolean mouse = true, touch, modeChordConsumed, invertY, swap, digitalLeft, digitalRight;
+    private boolean binaryRt, hasRightTriggerAxis;
+    private float rtThreshold;
     private long modeChordConsumedAt;
     private volatile int modeChordGraceMs = RemotePrefs.DEFAULT_MODE_CHORD_GRACE_MS;
     private int deferredModeKey;
@@ -89,6 +90,9 @@ final class PadInput {
                     settings.getInt(RemotePrefs.KEY_MODE_CHORD_GRACE_MS, RemotePrefs.DEFAULT_MODE_CHORD_GRACE_MS)));
             invertY = settings.getBoolean(RemotePrefs.KEY_INVERT, false);
             swap = settings.getBoolean(RemotePrefs.KEY_SWAP, false);
+            binaryRt = settings.getBoolean(RemotePrefs.KEY_RT_BINARY, false);
+            int thresholdPercent = settings.getInt(RemotePrefs.KEY_RT_THRESHOLD_PERCENT, RemotePrefs.DEFAULT_RT_THRESHOLD_PERCENT);
+            rtThreshold = Math.max(0, Math.min(RemotePrefs.MAX_RT_THRESHOLD_PERCENT, thresholdPercent)) / 100f;
             mapping.reload(settings);
         }
     }
@@ -189,8 +193,14 @@ final class PadInput {
 
     boolean usingLanInput() { return transport.usingLanInput(); }
 
-    private void useDevice(int id) {
-        if (deviceId != id) { release(); deviceId = id; }
+    private void useDevice(InputDevice device) {
+        if (deviceId == device.getId()) return;
+        release();
+        deviceId = device.getId();
+        synchronized (stateLock) {
+            hasRightTriggerAxis = device.getMotionRange(MotionEvent.AXIS_RTRIGGER) != null
+                    || device.getMotionRange(MotionEvent.AXIS_GAS) != null;
+        }
     }
 
     boolean key(KeyEvent event) {
@@ -201,7 +211,7 @@ final class PadInput {
                 (event.getDevice().getSources() & InputDevice.SOURCE_JOYSTICK) == InputDevice.SOURCE_JOYSTICK;
         if (!gameSource && !KeyEvent.isGamepadButton(key)) return false;
         if (event.getAction() != KeyEvent.ACTION_DOWN && event.getAction() != KeyEvent.ACTION_UP) return false;
-        useDevice(event.getDeviceId());
+        useDevice(event.getDevice());
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         if (event.getRepeatCount() > 0) return true;
         if (isMouseMode() && handleUiActionKey(key, down)) return true;
@@ -328,18 +338,14 @@ final class PadInput {
         }
         int previous = modeButtonsHeld;
         modeButtonsHeld = down ? previous | button : previous & ~button;
-        if (modeButtonsHeld != previous) {
-            handler.removeCallbacks(modeLongPress);
-            if (modeButtonsHeld == MODE_BUTTONS_HELD) {
-                modeChordEngaged = true;
-                cancelDeferredModeKey();
-                handler.postDelayed(modeLongPress, MODE_HOLD_MS);
-                return true;
-            }
-        }
-        if (modeChordEngaged) {
-            if (modeButtonsHeld == 0) modeChordEngaged = false;
-            return false;
+        if (modeButtonsHeld == MODE_BUTTONS_HELD && previous != MODE_BUTTONS_HELD) {
+            cancelDeferredModeKey();
+            toggle();
+            // Keep the chord consumed until both physical buttons are released (or a fresh press arrives).
+            modeButtonsHeld = MODE_BUTTONS_HELD;
+            modeChordConsumed = true;
+            modeChordConsumedAt = SystemClock.elapsedRealtime();
+            return true;
         }
         int graceMs = modeChordGraceMs;
         if (graceMs > 0) {
@@ -451,7 +457,7 @@ final class PadInput {
     boolean motion(MotionEvent event) {
         if (!resumed || !forwardingEnabled || keyboardOverlayActive || !event.isFromSource(InputDevice.SOURCE_JOYSTICK) || event.getDevice() == null ||
                 event.getActionMasked() != MotionEvent.ACTION_MOVE) return false;
-        useDevice(event.getDeviceId());
+        useDevice(event.getDevice());
         synchronized (stateLock) {
             float ySign = invertY ? -1f : 1f;
             float leftFlatX = axisFlat(event, MotionEvent.AXIS_X);
@@ -546,8 +552,8 @@ final class PadInput {
             report[6] = (byte) Math.round(rightY * 127);
             // Several controllers emit both an analog axis and a digital event for each trigger.
             report[7] = (byte) Math.round(255 * (leftTrigger > 0 ? leftTrigger : digitalLeft ? 1 : 0));
-            report[8] = (byte) Math.round(255 * (rightTrigger > 0 ? rightTrigger : digitalRight ? 1 : 0));
             isMouse = mouse;
+            report[8] = gamepadRtValue(rightTrigger, digitalRight, hasRightTriggerAxis, binaryRt && !isMouse, rtThreshold);
             isTouch = touch;
             if (!isMouse) {
                 gamepadSnapshot = report.clone();
@@ -567,6 +573,15 @@ final class PadInput {
         }
     }
 
+    private static byte gamepadRtValue(float analog, boolean pressed, boolean hasAxis, boolean binary, float threshold) {
+        if (binary) {
+            boolean active = hasAxis ? analog > threshold : pressed;
+            return active ? (byte) 255 : 0;
+        }
+        float level = analog > 0f ? analog : (pressed ? 1f : 0f);
+        return (byte) Math.round(level * 255);
+    }
+
     void toggle() {
         release();
         synchronized (stateLock) {
@@ -579,15 +594,6 @@ final class PadInput {
         synchronized (stateLock) { return mouse; }
     }
 
-    private final Runnable modeLongPress = () -> {
-        if (modeButtonsHeld != MODE_BUTTONS_HELD) return;
-        toggle();
-        // Keep the chord consumed until both physical buttons are released (or a fresh press arrives).
-        modeButtonsHeld = MODE_BUTTONS_HELD;
-        modeChordConsumed = true;
-        modeChordConsumedAt = SystemClock.elapsedRealtime();
-    };
-
     void touchActive(boolean active) {
         boolean shouldRelease;
         synchronized (stateLock) {
@@ -599,7 +605,6 @@ final class PadInput {
     }
 
     void release() {
-        handler.removeCallbacks(modeLongPress);
         cancelDeferredModeKey();
         cancelDeferredTap();
         if (pendingVirtualKeyRelease != null) {
@@ -608,7 +613,6 @@ final class PadInput {
         }
         modeButtonsHeld = 0;
         modeChordConsumed = false;
-        modeChordEngaged = false;
         modeChordConsumedAt = 0;
         boolean layerWasActive;
         synchronized (stateLock) {

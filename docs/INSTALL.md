@@ -2,7 +2,7 @@
 
 対象は Windows 11 x64 と KONKR Pocket Fit（または一般的な Android 9 以降のスマートフォン／タブレット＋Bluetooth／USB-C コントローラー）です。GitHub Releases などで用意した `PocketFitRemote-x64.msi`（または `PocketFitRemote.exe`）と `android-client-debug.apk` をそのまま持ち込んでインストールできます。配布ファイルが手元にない場合は [ソースからビルド](#ソースからビルド) を参照してください。
 
-本手順で確認した組み合わせは **Windows 1.3.15** と **Android 0.29** です。更新する場合も、Windows は MSI、Pocket Fit は APK を上書きインストールできます。
+このブランチのソースは **Windows 1.3.19** と **Android 0.31** です。更新する場合も、Windows は MSI、Pocket Fit は APK を上書きインストールできます（APK は同じ署名が必要です）。
 
 ## 1. Windows アプリを入れる
 
@@ -43,15 +43,17 @@ GitHub Releases や他 PC でビルド済みの `android-client-debug.apk`（約
 
 1. Windows に Android SDK Platform-Tools を用意します。単体の ZIP を使う場合は、`adb.exe` と付属 DLL が `%LOCALAPPDATA%\PocketFitRemote\platform-tools\` に入るよう、`platform-tools` フォルダーごと展開します。標準の Android SDK（`%LOCALAPPDATA%\Android\Sdk\platform-tools`）、`ANDROID_HOME`／`ANDROID_SDK_ROOT` 配下、または `PATH` 上の ADB も使えます。 [Android SDK Platform-Tools のダウンロード](https://developer.android.com/tools/releases/platform-tools)
 2. Pocket Fit の **開発者向けオプション → USBデバッグ** をオンにします。データ通信対応の USB-C ケーブルで PC につなぎ、Pocket Fit のロックを解除して USB デバッグを許可します。上の `devices -l` コマンドで対象端末が `device` と表示されることを確認します。端末が出ない場合は、ケーブルと Windows の ADB 用 USB ドライバーを確認します。 [Android 実機接続の公式手順](https://developer.android.com/studio/run/device)
-3. Windows の配信待ち受けを開始します。ADB を後から導入した場合は待ち受けを停止して再開します。**USB-C 準備完了（1台）** と表示されたら、Pocket Fit の **PC配信 → USB接続** を押します。初回は両画面の 4 桁の確認コードを照合して Windows 側で **承認して登録** を押します。
+3. Windows の配信待ち受けを開始します。ADB を後から導入した場合は待ち受けを停止して再開します。ホストが `adb reverse` で TCP 47990 のトンネルを確立し、**USB-C 準備完了（1台）** と表示されたら、Pocket Fit の **PC配信 → USB接続** を押します。初回は両画面の 4 桁の確認コードを照合して Windows 側で **承認して登録** を押します。
 
 直接接続では USB テザリングの設定を省略できます。配信中に **USB-C 入力** が表示されると物理入力も USB 経由になります。現在の Windows 設定画面から配信待ち受けを始めるには、PC にプライベート IPv4 が付いたネットワークインターフェースが 1 つ必要です。PC を LAN から切り離して試す開発者は、[コンソールホスト](../README.md#開発用の起動) の IPv4 に `127.0.0.1` を指定できます。
 
 ### LAN、モバイルホットスポット、USB テザリング
 
-Windows と Pocket Fit を同じ LAN につなぐか、Pocket Fit を Windows のモバイルホットスポットの SSID につなぎます。USB テザリングを使う場合は Pocket Fit 側で有効にして Windows にネットワークアダプターが出ることを確認します。Pocket Fit の **PC配信** で検出された PC を選ぶか、その接続に対応する PC 側の IPv4 を入力します。初回は Windows で承認します。詳しくは [使い方ガイド](USER_GUIDE.md#pcの画面と音声を配信する) を参照してください。
+家庭内 LAN を使う場合は Windows と Pocket Fit を同じ LAN につなぎます。USB テザリングを使う場合は Pocket Fit 側で有効にし、Windows にネットワークアダプターが出ることを確認します。Pocket Fit の **PC配信** で検出された PC を選ぶか、その接続に対応する PC 側の IPv4 を入力し、**通常Wi-Fi** を押します。初回は Windows で承認します。
 
-PC のホットスポットを使う場合は、Windows で SSID とパスワードを一度設定します。Windows 版の **PCのIPv4 → 自動（同じLANのIPv4）** を選び、**配信の待ち受けに合わせてモバイル ホットスポットを起動する** をオンにすると、待ち受け中にトレイアプリがホットスポットを起動します。**待ち受けを停止** または通知領域の **終了** で、アプリが起動したホットスポットを停止します。手動で先に起動していたホットスポットはそのままです。自動起動できない環境では Windows の設定から手動で起動できます。Windows サービス（`PocketFitRemoteService`）稼働中は、起動したホットスポットの実アダプターとサブネットに限定したファイアウォール受信規則（TCP 47990・UDP 47991・UDP 47992）も自動で追加・削除されます。
+PC のホットスポットを使う場合は、Windows の **設定 → ネットワークとインターネット → モバイル ホットスポット** で SSID とパスワードを設定します。トレイアプリで **画面と音声の配信** をオンにし、**PCのIPv4 → 自動（同じLANのIPv4）** を選びます。**配信の待ち受けに合わせてモバイル ホットスポットを起動する** をオンにすると、待ち受けに合わせてトレイアプリがホットスポットを起動します。待ち受け中にもこの設定を切り替えられます。有効な間は約 15 秒間隔で状態を確認し、省電力で停止していたら起動を試みます。設定をオフにするか、**待ち受けを停止** または通知領域の **終了** を選ぶと、アプリが起動したホットスポットを停止します。手動で起動・停止する場合は Windows のモバイルホットスポット設定を使います。
+
+Windows サービス（`PocketFitRemoteService`）による配信待ち受け中は、稼働中のホットスポット側のローカルアドレスとサブネットを使って、受信規則（TCP 47990・UDP 47991・UDP 47992）を自動で追加・削除します。Pocket Fit では **ホットスポット** または **2回線 UDP×2** を選びます。Wi-Fi の同時接続に対応していない端末は、Android の Wi-Fi 設定から PC の SSID に接続し、**PCを探す → 対象 PC → ホットスポット** の順に進みます。 [Wi-Fi 接続手順](USER_GUIDE.md#wi-fi-とその他のネットワーク接続)
 
 ### 仮想 Xbox 360・USB マウス・USB キーボード
 
@@ -80,6 +82,16 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows-tray\Build-Rel
 ```
 
 `.local\PocketFitRemote-Release\` に `PocketFitRemote.exe` と `PocketFitRemote-x64.msi` が生成されます。
+
+#### サブフレーム転送を含める
+
+Zig と NVIDIA Video Codec SDK 13.x の `nvEncodeAPI.h` を用意し、ヘッダーのあるディレクトリを渡してビルドします。次はヘッダーを `C:\sdk\Video_Codec_SDK\Interface` に置いた場合の例です。
+
+```powershell
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File .\windows-tray\Build-Release.ps1 -NvencIncludeDir 'C:\sdk\Video_Codec_SDK\Interface'
+```
+
+`zig` が PATH にない場合は `-Zig <zig.exe のパス>` を指定します。`.local\PocketFitRemote-Subframe-Release\` に、ヘルパー（H.264 / HEVC / AV1 サブフレーム＋DXGI カーソル合成対応）を含む MSI とポータブル版が生成されます。ポータブル版では `PocketFitRemote.exe` と `PocketFitNvenc.exe` を同じディレクトリに置きます。 [サブフレーム転送の設定](USER_GUIDE.md#サブフレーム転送を試す)
 
 ### Android の APK
 

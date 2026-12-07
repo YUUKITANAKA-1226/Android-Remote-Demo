@@ -54,7 +54,7 @@ internal sealed partial class HostForm
         bluetooth.Enabled = video.Enabled = idle;
         addresses.Enabled = monitors.Enabled = encoders.Enabled = ffmpeg.Enabled = browse.Enabled = mutePcSpeaker.Enabled = idle && video.Checked;
         auto1080pSingleMonitor.Enabled = idle && video.Checked;
-        autoHotspot.Enabled = idle && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null;
+        autoHotspot.Enabled = !startingLocalHost && !stopping && download == null && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null;
         ffmpeg.ReadOnly = false;
         setupFfmpeg.Enabled = idle;
         setupFfmpeg.Text = download == null ? "セットアップ" : "取得中…";
@@ -92,7 +92,7 @@ internal sealed partial class HostForm
         bluetooth.Enabled = video.Enabled = idle;
         addresses.Enabled = monitors.Enabled = encoders.Enabled = mutePcSpeaker.Enabled = idle && video.Checked;
         auto1080pSingleMonitor.Enabled = idle && video.Checked;
-        autoHotspot.Enabled = idle && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null;
+        autoHotspot.Enabled = !busy && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null;
         ffmpeg.ReadOnly = true;
         ffmpeg.Enabled = false;
         browse.Enabled = false;

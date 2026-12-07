@@ -125,6 +125,8 @@ internal sealed partial class HostForm
         {
             Log($"ホットスポットの設定を保存できませんでした。{error.Message}");
         }
+        if (serviceConnected) _ = UpdateServiceHotspotAsync();
+        else if (runTask != null) _ = hotspot.SetRequestedAsync(autoHotspot.Checked && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null);
     }
 
     private void BrowseFfmpeg()

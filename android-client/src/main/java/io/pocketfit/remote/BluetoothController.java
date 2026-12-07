@@ -62,12 +62,26 @@ final class BluetoothController {
     void setResumed(boolean resumed) {
         this.resumed = resumed;
         if (!resumed) handler.removeCallbacks(rfcommReconnectTask);
-        else if (!rfcommUserDisconnected) ensureRfcommConnected(true);
+        else if (!rfcommUserDisconnected && !prefs.preferLanInput()) ensureRfcommConnected(true);
     }
 
-    void reconnectIfNeededForSession() {
+    void reconnectIfNeededForSession(boolean force) {
+        if (!force && (rfcommUserDisconnected || prefs.preferLanInput())) return;
         rfcommUserDisconnected = false;
         ensureRfcommConnected(true);
+    }
+
+    void setLanPreferred(boolean enabled) {
+        prefs.setPreferLanInput(enabled);
+        if (enabled) {
+            rfcommUserDisconnected = true;
+            handler.removeCallbacks(rfcommReconnectTask);
+            disconnectRfcomm();
+            activity.stopService(new Intent(activity, HidService.class));
+        } else {
+            rfcommUserDisconnected = false;
+            if (rfcommInput && resumed) ensureRfcommConnected(true);
+        }
     }
 
     void setRfcommInput(boolean enabled) {
@@ -109,6 +123,7 @@ final class BluetoothController {
     }
 
     String currentStateText() {
+        if (prefs.preferLanInput()) return "LAN (Wi-Fi) 優先 · Bluetooth オフ";
         var hid = HidService.current;
         return rfcommInput ? rfcommState + (inputConnected() ? rfcomm.gamepadStateText() : "")
                 : (hid == null ? "停止中" : hid.state());

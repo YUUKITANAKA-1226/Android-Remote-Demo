@@ -228,6 +228,11 @@ internal sealed partial class HostForm : Form
         {
             await TryPollServiceAsync();
         }
+        else if (!serviceConnected && runTask != null && !stopping)
+        {
+            await hotspot.SetRequestedAsync(autoHotspot.Checked && video.Checked &&
+                (addresses.SelectedItem as AddressChoice)?.Address == null);
+        }
         MaybeCheckForUpdatedBinary(force: false);
         UpdateStatus();
         UpdateRefreshInterval();

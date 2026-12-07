@@ -31,6 +31,9 @@ final class StreamAudio implements AutoCloseable {
     private static final long IDLE_PAUSE_MS = 120L;
     private static final long UNDERRUN_REPRIME_COOLDOWN_MS = 500L;
     private static final long RATE_ADJUST_INTERVAL_MS = 250L;
+    private static final long CATCHUP_SUSTAIN_MS = 350L;
+    private static final long CATCHUP_TRIM_INTERVAL_MS = 120L;
+    private static final long CATCHUP_EXCESS_MS = 45L;
     private static final float QUEUE_EMA_DECAY = 0.92f;
     private static final float QUEUE_EMA_ALPHA = 0.08f;
     private static final float DRIFT_FAST_THRESHOLD = 6.0f;
@@ -58,10 +61,14 @@ final class StreamAudio implements AutoCloseable {
     private boolean loggedPlaybackStart;
     private int reprimed;
     private int rateAdjusts;
+    private int catchupTrims;
     private int currentSampleRate;
     private int lastUnderrunCount;
     private long lastUnderrunReprimeMs;
     private long lastRateAdjustMs;
+    private long highBufferSinceMs;
+    private long lastTrimMs;
+    private long totalFramesWritten;
     private float smoothedQueueDepth;
     private byte[] decodedScratch = new byte[4096];
     private long opusPtsUs;
@@ -216,10 +223,12 @@ final class StreamAudio implements AutoCloseable {
                     pauseForReprime();
                     continue;
                 }
+                boolean skipWrite = false;
                 if (playing) {
                     int currentUnderruns = safeUnderrunCount();
                     if (currentUnderruns > lastUnderrunCount) {
                         lastUnderrunCount = currentUnderruns;
+                        highBufferSinceMs = 0;
                         long now = SystemClock.elapsedRealtime();
                         if (queuedAfterTake <= 1 && now - lastUnderrunReprimeMs >= UNDERRUN_REPRIME_COOLDOWN_MS) {
                             lastUnderrunReprimeMs = now;
@@ -227,6 +236,7 @@ final class StreamAudio implements AutoCloseable {
                         }
                     } else {
                         adjustPlaybackRateForDrift(queuedAfterTake);
+                        skipWrite = shouldTrimForCatchup(queuedAfterTake);
                     }
                 }
                 float gain = volume;
@@ -235,8 +245,8 @@ final class StreamAudio implements AutoCloseable {
                     lastVolume = gain;
                 }
                 if (opus && opusDecoder != null) {
-                    decodeAndWriteOpus(packet);
-                } else {
+                    decodeAndWriteOpus(packet, skipWrite);
+                } else if (!skipWrite) {
                     writePcm(packet, packet.length);
                 }
             }
@@ -257,7 +267,8 @@ final class StreamAudio implements AutoCloseable {
                     Log.i(TAG, "Audio stopped: underruns=" + safeUnderrunCount()
                             + ", skipped blocks=" + discarded
                             + ", reprimes=" + reprimed
-                            + ", rateAdjusts=" + rateAdjusts);
+                            + ", rateAdjusts=" + rateAdjusts
+                            + ", catchupTrims=" + catchupTrims);
                 }
             } finally { track.release(); }
         }
@@ -276,6 +287,8 @@ final class StreamAudio implements AutoCloseable {
         } catch (IllegalStateException ignored) { }
         playing = false;
         bytesToPrime = startBytes;
+        totalFramesWritten = 0;
+        highBufferSinceMs = 0;
         smoothedQueueDepth = 0f;
         resetPlaybackRate();
         lastUnderrunCount = safeUnderrunCount();
@@ -315,10 +328,38 @@ final class StreamAudio implements AutoCloseable {
         }
     }
 
-    private void decodeAndWriteOpus(byte[] packet) {
+    private long trackQueuedMs() {
+        if (!playing) return 0;
+        try {
+            long head = track.getPlaybackHeadPosition() & 0xFFFF_FFFFL;
+            long diff = totalFramesWritten - head;
+            if (diff <= 0 || diff > baseSampleRate * 2L) return 0;
+            return diff * 1_000L / baseSampleRate;
+        } catch (IllegalStateException ignored) {
+            return 0;
+        }
+    }
+
+    private boolean shouldTrimForCatchup(int queuedBlocks) {
+        long totalQueuedMs = trackQueuedMs() + (long) queuedBlocks * (opus ? 10L : 15L);
+        long now = SystemClock.elapsedRealtime();
+        if (totalQueuedMs >= targetBufferMs + CATCHUP_EXCESS_MS) {
+            if (highBufferSinceMs == 0) highBufferSinceMs = now;
+            if (now - highBufferSinceMs >= CATCHUP_SUSTAIN_MS && now - lastTrimMs >= CATCHUP_TRIM_INTERVAL_MS) {
+                lastTrimMs = now;
+                catchupTrims++;
+                return true;
+            }
+        } else if (totalQueuedMs <= targetBufferMs + 20L) {
+            highBufferSinceMs = 0;
+        }
+        return false;
+    }
+
+    private void decodeAndWriteOpus(byte[] packet, boolean skipWrite) {
         int inIndex = opusDecoder.dequeueInputBuffer(OPUS_DEQUEUE_IN_TIMEOUT_US);
         if (inIndex < 0 && !closed) {
-            drainOpusOutput(0);
+            drainOpusOutput(0, skipWrite);
             inIndex = opusDecoder.dequeueInputBuffer(OPUS_DEQUEUE_IN_TIMEOUT_US);
         }
         if (inIndex >= 0) {
@@ -330,10 +371,10 @@ final class StreamAudio implements AutoCloseable {
                 opusPtsUs += OPUS_FRAME_STEP_US;
             }
         }
-        drainOpusOutput(OPUS_DEQUEUE_OUT_TIMEOUT_US);
+        drainOpusOutput(OPUS_DEQUEUE_OUT_TIMEOUT_US, skipWrite);
     }
 
-    private void drainOpusOutput(long initialTimeoutUs) {
+    private void drainOpusOutput(long initialTimeoutUs, boolean skipWrite) {
         boolean produced = false;
         while (!closed) {
             int outIndex = opusDecoder.dequeueOutputBuffer(opusInfo, produced ? 0 : initialTimeoutUs);
@@ -342,7 +383,7 @@ final class StreamAudio implements AutoCloseable {
             produced = true;
             ByteBuffer outBuf = opusDecoder.getOutputBuffer(outIndex);
             int size = opusInfo.size;
-            if (outBuf != null && size > 0) {
+            if (!skipWrite && outBuf != null && size > 0) {
                 if (decodedScratch.length < size) decodedScratch = new byte[size];
                 outBuf.position(opusInfo.offset);
                 outBuf.get(decodedScratch, 0, size);
@@ -361,6 +402,7 @@ final class StreamAudio implements AutoCloseable {
                 throw new IllegalStateException("AudioTrack write returned " + written);
             }
             offset += written;
+            totalFramesWritten += written / FRAME_BYTES;
             if (!playing) {
                 bytesToPrime -= written;
                 if (bytesToPrime <= 0 || written < length) {

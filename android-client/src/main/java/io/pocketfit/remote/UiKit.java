@@ -131,6 +131,16 @@ final class UiKit {
         return selected != null && selected.getTag() instanceof Integer value ? value : defaultValue;
     }
 
+    static void selectRadioValue(RadioGroup group, int value) {
+        for (int i = 0; i < group.getChildCount(); i++) {
+            var child = group.getChildAt(i);
+            if (child.getTag() instanceof Integer tag && tag == value) {
+                group.check(child.getId());
+                return;
+            }
+        }
+    }
+
     TextView label(String text, int size, int color) {
         var view = new TextView(context);
         view.setText(text);

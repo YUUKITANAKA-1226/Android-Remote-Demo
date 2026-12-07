@@ -11,6 +11,7 @@ final class RemotePrefs {
     static final String PREFS_NAME = "settings";
     static final String KEY_BLUETOOTH_PC = "bluetooth_pc";
     static final String KEY_RFCOMM_INPUT = "rfcomm_input";
+    static final String KEY_PREFER_LAN_INPUT = "prefer_lan_input";
     static final String KEY_MINI_STATS = "mini_stats";
     static final String KEY_LAST_PC = "last_pc";
     static final String KEY_HOSTS = "hosts";
@@ -24,6 +25,14 @@ final class RemotePrefs {
     static final String KEY_ADAPTIVE_BITRATE = "adaptive_bitrate";
     static final String KEY_PREFER_OPUS = "prefer_opus";
     static final String KEY_PREFER_UDP = "prefer_udp";
+    static final String KEY_PREFER_SUBFRAMES = "prefer_subframes";
+    static final String KEY_DUAL_HEIGHT = "dual_height";
+    static final String KEY_DUAL_FPS = "dual_fps";
+    static final String KEY_DUAL_BITRATE = "dual_bitrate";
+    static final String KEY_DUAL_VIDEO_CODEC = "dual_video_codec";
+    static final String KEY_DUAL_PREFER_OPUS = "dual_prefer_opus";
+    static final String KEY_DUAL_ADAPTIVE_BITRATE = "dual_adaptive_bitrate";
+    static final String KEY_DUAL_AUDIO_BUFFER_MS = "dual_audio_buffer_ms";
     static final String KEY_WIFI_MODE = "wifi_mode";
     static final String KEY_DUAL_WIFI_LEGACY = "dual_wifi";
     static final String KEY_HOTSPOT_SSID = "hotspot_ssid";
@@ -41,8 +50,12 @@ final class RemotePrefs {
     static final String KEY_INVERT = "invert";
     static final String KEY_SWAP = "swap";
     static final String KEY_MODE_CHORD_GRACE_MS = "mode_chord_grace_ms";
-    static final int DEFAULT_MODE_CHORD_GRACE_MS = 150;
-    static final int MAX_MODE_CHORD_GRACE_MS = 300;
+    static final int DEFAULT_MODE_CHORD_GRACE_MS = 45;
+    static final int MAX_MODE_CHORD_GRACE_MS = 150;
+    static final String KEY_RT_BINARY = "rt_binary";
+    static final String KEY_RT_THRESHOLD_PERCENT = "rt_threshold_percent";
+    static final int DEFAULT_RT_THRESHOLD_PERCENT = 60;
+    static final int MAX_RT_THRESHOLD_PERCENT = 99;
 
     private final SharedPreferences prefs;
 
@@ -57,6 +70,9 @@ final class RemotePrefs {
 
     boolean rfcommInput() { return prefs.getBoolean(KEY_RFCOMM_INPUT, true); }
     void setRfcommInput(boolean enabled) { prefs.edit().putBoolean(KEY_RFCOMM_INPUT, enabled).apply(); }
+
+    boolean preferLanInput() { return prefs.getBoolean(KEY_PREFER_LAN_INPUT, false); }
+    void setPreferLanInput(boolean enabled) { prefs.edit().putBoolean(KEY_PREFER_LAN_INPUT, enabled).apply(); }
 
     boolean miniStats() { return prefs.getBoolean(KEY_MINI_STATS, false); }
     void setMiniStats(boolean enabled) { prefs.edit().putBoolean(KEY_MINI_STATS, enabled).apply(); }
@@ -93,6 +109,24 @@ final class RemotePrefs {
                 .apply();
     }
 
+    record QualityProfile(int height, int fps, int bitrate, int videoCodec,
+                          boolean preferOpus, boolean preferUdp, boolean adaptiveBitrate, int audioBufferMs) { }
+
+    static QualityProfile recommendedDualProfile() {
+        return new QualityProfile(
+                1080, 90, 30, defaultVideoCodec(),
+                true, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
+    }
+
+    private static int defaultVideoCodec() {
+        return StreamMedia.findAv1Decoder(1920, 1080, 60) != null ? StreamMedia.CODEC_AV1 : StreamMedia.CODEC_H264;
+    }
+
+    private static int validCodecOr(int candidate, int fallback) {
+        return (candidate == StreamMedia.CODEC_AV1 || candidate == StreamMedia.CODEC_HEVC || candidate == StreamMedia.CODEC_H264)
+                ? candidate : fallback;
+    }
+
     int monitor() { return prefs.getInt(KEY_MONITOR, -1); }
     void setMonitor(int index) { prefs.edit().putInt(KEY_MONITOR, index).apply(); }
 
@@ -103,6 +137,64 @@ final class RemotePrefs {
     boolean adaptiveBitrate() { return prefs.getBoolean(KEY_ADAPTIVE_BITRATE, false); }
     boolean preferOpus() { return prefs.getBoolean(KEY_PREFER_OPUS, true); }
     boolean preferUdp() { return prefs.getBoolean(KEY_PREFER_UDP, true); }
+    boolean preferSubframes() { return prefs.getBoolean(KEY_PREFER_SUBFRAMES, false); }
+
+    QualityProfile singleProfile() {
+        return new QualityProfile(height(), fps(), bitrate(), videoCodec(),
+                preferOpus(), preferUdp(), adaptiveBitrate(), audioBufferMs());
+    }
+
+    QualityProfile dualProfile() {
+        var rec = recommendedDualProfile();
+        int codec = prefs.contains(KEY_DUAL_VIDEO_CODEC)
+                ? validCodecOr(prefs.getInt(KEY_DUAL_VIDEO_CODEC, rec.videoCodec()), rec.videoCodec())
+                : rec.videoCodec();
+        int audioMs = prefs.contains(KEY_DUAL_AUDIO_BUFFER_MS)
+                ? StreamAudio.clampBufferMs(prefs.getInt(KEY_DUAL_AUDIO_BUFFER_MS, rec.audioBufferMs()))
+                : rec.audioBufferMs();
+        return new QualityProfile(
+                prefs.getInt(KEY_DUAL_HEIGHT, rec.height()),
+                prefs.getInt(KEY_DUAL_FPS, rec.fps()),
+                prefs.getInt(KEY_DUAL_BITRATE, rec.bitrate()),
+                codec,
+                prefs.getBoolean(KEY_DUAL_PREFER_OPUS, rec.preferOpus()),
+                true,
+                prefs.getBoolean(KEY_DUAL_ADAPTIVE_BITRATE, rec.adaptiveBitrate()),
+                audioMs);
+    }
+
+    QualityProfile profileForMode(int wifiMode) {
+        return wifiMode == WIFI_MODE_DUAL ? dualProfile() : singleProfile();
+    }
+
+    void saveQualitySettings(QualityProfile single, QualityProfile dual, int monitor, int volume, boolean miniStats,
+                             boolean preferSubframes) {
+        int sAudio = StreamAudio.clampBufferMs(single.audioBufferMs());
+        int dAudio = StreamAudio.clampBufferMs(dual.audioBufferMs());
+        prefs.edit()
+                .putInt(KEY_HEIGHT, single.height())
+                .putInt(KEY_FPS, single.fps())
+                .putInt(KEY_BITRATE, single.bitrate())
+                .putInt(KEY_VIDEO_CODEC, single.videoCodec())
+                .putBoolean(KEY_PREFER_HEVC_LEGACY, single.videoCodec() == StreamMedia.CODEC_HEVC)
+                .putBoolean(KEY_PREFER_OPUS, single.preferOpus())
+                .putBoolean(KEY_PREFER_UDP, single.preferUdp())
+                .putBoolean(KEY_ADAPTIVE_BITRATE, single.adaptiveBitrate())
+                .putInt(KEY_AUDIO_BUFFER_MS, sAudio)
+                .putBoolean(KEY_PREFER_AUDIO_LEGACY, sAudio >= 75)
+                .putInt(KEY_DUAL_HEIGHT, dual.height())
+                .putInt(KEY_DUAL_FPS, dual.fps())
+                .putInt(KEY_DUAL_BITRATE, dual.bitrate())
+                .putInt(KEY_DUAL_VIDEO_CODEC, dual.videoCodec())
+                .putBoolean(KEY_DUAL_PREFER_OPUS, dual.preferOpus())
+                .putBoolean(KEY_DUAL_ADAPTIVE_BITRATE, dual.adaptiveBitrate())
+                .putInt(KEY_DUAL_AUDIO_BUFFER_MS, dAudio)
+                .putInt(KEY_MONITOR, monitor)
+                .putInt(KEY_VOLUME, volume)
+                .putBoolean(KEY_MINI_STATS, miniStats)
+                .putBoolean(KEY_PREFER_SUBFRAMES, preferSubframes)
+                .apply();
+    }
     int wifiMode() {
         if (prefs.contains(KEY_WIFI_MODE)) {
             int saved = prefs.getInt(KEY_WIFI_MODE, WIFI_MODE_NORMAL);
@@ -133,7 +225,7 @@ final class RemotePrefs {
             }
         }
         if (prefs.getBoolean(KEY_PREFER_HEVC_LEGACY, false)) return StreamMedia.CODEC_HEVC;
-        return StreamMedia.findAv1Decoder(1920, 1080, 60) != null ? StreamMedia.CODEC_AV1 : StreamMedia.CODEC_H264;
+        return defaultVideoCodec();
     }
 
     int audioBufferMs() {
@@ -144,15 +236,24 @@ final class RemotePrefs {
                 : StreamAudio.DEFAULT_VIDEO_PRIORITY_MS;
     }
 
+    int audioBufferMs(int wifiMode) {
+        return profileForMode(wifiMode).audioBufferMs();
+    }
+
+    private static String formatProfileLine(String label, QualityProfile p, boolean dual) {
+        String codec = StreamMedia.codecName(p.videoCodec()) + (p.videoCodec() == StreamMedia.CODEC_H264 ? "" : "優先");
+        String audioTag = p.preferOpus() ? "Opus" : "PCM";
+        String udpTag = dual ? "/UDP×2" : (p.preferUdp() ? "/UDP" : "");
+        String abrTag = p.adaptiveBitrate() ? " ABR" : "";
+        return label + ": " + p.height() + "p / " + p.fps() + " FPS / " + p.bitrate() + " Mbps"
+                + " · " + codec + " · " + audioTag + udpTag + abrTag + " " + p.audioBufferMs() + "ms";
+    }
+
     String formatQualitySummary() {
         int mon = monitor();
         String monLabel = mon < 0 ? "" : " · モニター" + (mon + 1);
-        int codecVal = videoCodec();
-        String codec = " · " + StreamMedia.codecName(codecVal) + (codecVal == StreamMedia.CODEC_H264 ? "" : "優先");
-        String audioTag = preferOpus() ? "Opus" : "PCM";
-        String udpTag = preferUdp() ? "/UDP" : "";
-        return height() + "p / " + fps() + " FPS / " + bitrate() + " Mbps"
-                + codec + " · " + audioTag + udpTag + " " + audioBufferMs() + "ms" + monLabel;
+        return formatProfileLine("1回線", singleProfile(), false) + monLabel + "\n"
+                + formatProfileLine("2回線", dualProfile(), true);
     }
 
     StreamClient.Options buildStreamOptions(String ip, String sha, String code,
@@ -161,10 +262,11 @@ final class RemotePrefs {
         boolean registered = !sha.isEmpty() && isRegistered(sha);
         String ssid = (effectiveSsid != null && !effectiveSsid.trim().isEmpty())
                 ? effectiveSsid.trim() : hotspotSsid().trim();
+        var profile = profileForMode(wifiMode);
         return new StreamClient.Options(
                 ip, sha, hash, code, registered,
-                height(), fps(), bitrate(), monitor(), videoCodec(),
-                adaptiveBitrate(), preferOpus(), preferUdp(), rumble(),
+                profile.height(), profile.fps(), profile.bitrate(), monitor(), profile.videoCodec(),
+                profile.adaptiveBitrate(), profile.preferOpus(), profile.preferUdp(), rumble(), preferSubframes(),
                 wifiMode, onHotspotSelf, hotspotIp == null ? "" : hotspotIp.trim(),
                 ssid, hotspotPass(), hotspotWpa3());
     }

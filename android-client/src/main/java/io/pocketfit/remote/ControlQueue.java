@@ -33,9 +33,12 @@ final class ControlQueue {
     }
 
     void gamepad(byte[] report) {
-        int digital = report.length >= 3
+        int digital = report.length >= 9
                 ? (report[0] & 0xFF) | ((report[1] & 0xFF) << 8) | ((report[2] & 0xFF) << 16)
-                : -1;
+                        | (report[7] != 0 ? (1 << 24) : 0) | (report[8] != 0 ? (1 << 25) : 0)
+                : (report.length >= 3
+                        ? (report[0] & 0xFF) | ((report[1] & 0xFF) << 8) | ((report[2] & 0xFF) << 16)
+                        : -1);
         if (digital != lastGamepadDigital) {
             // Preserve rapid button/D-pad press & release transitions instead of coalescing them away.
             lastGamepadDigital = digital;

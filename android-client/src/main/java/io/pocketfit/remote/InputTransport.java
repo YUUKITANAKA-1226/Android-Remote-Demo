@@ -63,7 +63,10 @@ final class InputTransport {
     }
 
     boolean usingLanInput() {
-        synchronized (lock) { return activeStreamLocked() != null && !preferStreamInput; }
+        synchronized (lock) {
+            var stream = activeStreamLocked();
+            return stream != null && !stream.isUsb();
+        }
     }
 
     void resetCaches() {

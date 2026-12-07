@@ -1,7 +1,7 @@
 <Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
-  <Package Name="Pocket Fit Remote" Manufacturer="Pocket Fit Remote" Version="1.3.15"
+  <Package Name="Pocket Fit Remote" Manufacturer="Pocket Fit Remote" Version="1.3.19"
            UpgradeCode="96AF9D53-7027-4382-8C28-CDBE890063B8" Scope="perMachine">
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Pocket Fit Remote is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Pocket Fit Remote is already installed." />
     <MediaTemplate EmbedCab="yes" />
 
     <StandardDirectory Id="ProgramFiles64Folder">
@@ -25,6 +25,11 @@
                           Wait="yes" />
           <RegistryValue Root="HKLM" Key="Software\PocketFitRemote" Name="Installed" Type="integer" Value="1" />
         </Component>
+        <?ifdef NvencExe ?>
+        <Component Id="NvencSubframeHelper" Guid="4CAB7A1A-C2CF-41F8-B89B-B292A3A9C74F">
+          <File Id="NvencSubframeExe" Source="$(var.NvencExe)" KeyPath="yes" />
+        </Component>
+        <?endif?>
         <Component Id="LicenseDocs" Guid="6F73A2B1-9C4D-4E8A-B102-3D5C9A8F12E4">
           <File Id="LicenseFile" Source="$(sys.SOURCEFILEDIR)..\LICENSE" KeyPath="yes" />
           <File Id="ThirdPartyNoticesFile" Source="$(sys.SOURCEFILEDIR)..\THIRD_PARTY_NOTICES.md" />
@@ -41,6 +46,9 @@
 
     <Feature Id="PocketFitRemote" Title="Pocket Fit Remote">
       <ComponentRef Id="PocketFitHost" />
+      <?ifdef NvencExe ?>
+      <ComponentRef Id="NvencSubframeHelper" />
+      <?endif?>
       <ComponentRef Id="LicenseDocs" />
       <ComponentRef Id="StartMenuShortcut" />
     </Feature>

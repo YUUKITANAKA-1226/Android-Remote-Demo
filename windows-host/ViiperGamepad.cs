@@ -64,6 +64,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
 {
     private const int SendTimeoutMs = 2000;
     private const long RecoveryCooldownMs = 2500;
+    private const long MinButtonHoldMs = 20;
     private readonly Process server;
     private readonly Action<string> log;
     private readonly CancellationTokenSource lifetime = new();
@@ -84,6 +85,8 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     private uint busId;
     private byte lastKeyModifiers;
     private byte[] lastHidKeys = [];
+    private ushort lastPadButtons;
+    private readonly long[] padButtonPressedAtMs = new long[16];
     private long lastGamepadUpdate;
     private bool needsGamepadRelease;
 
@@ -254,6 +257,36 @@ internal sealed class ViiperGamepad : IVirtualGamepad
         {
             dev = gamepadDevice;
             if (dev == null) return;
+            long now = Environment.TickCount64;
+            ushort released = (ushort)(lastPadButtons & ~state.Buttons);
+            if (released != 0)
+            {
+                long waitMs = 0;
+                for (int bit = 0; bit < 16; bit++)
+                {
+                    if ((released & (1 << bit)) != 0)
+                    {
+                        long remaining = MinButtonHoldMs - (now - padButtonPressedAtMs[bit]);
+                        if (remaining > waitMs) waitMs = remaining;
+                    }
+                }
+                if (waitMs > 0)
+                {
+                    await Task.Delay((int)Math.Min(waitMs, MinButtonHoldMs), token);
+                    now = Environment.TickCount64;
+                    dev = gamepadDevice;
+                    if (dev == null) return;
+                }
+            }
+            ushort pressed = (ushort)(state.Buttons & ~lastPadButtons);
+            if (pressed != 0)
+            {
+                for (int bit = 0; bit < 16; bit++)
+                {
+                    if ((pressed & (1 << bit)) != 0) padButtonPressedAtMs[bit] = now;
+                }
+            }
+            lastPadButtons = state.Buttons;
             padBuffer.Buttons = state.Buttons;
             padBuffer.Lt = state.Lt;
             padBuffer.Rt = state.Rt;
@@ -265,7 +298,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             sendCts.CancelAfter(SendTimeoutMs);
             await dev.SendAsync(padBuffer, sendCts.Token);
             consecutiveGamepadFailures = 0;
-            lastGamepadUpdate = Environment.TickCount64;
+            lastGamepadUpdate = now;
             needsGamepadRelease = true;
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
@@ -488,6 +521,8 @@ internal sealed class ViiperGamepad : IVirtualGamepad
 
     private Task SendPadNeutralLockedAsync(ViiperDevice dev, CancellationToken token)
     {
+        lastPadButtons = 0;
+        Array.Clear(padButtonPressedAtMs);
         padBuffer.Buttons = 0; padBuffer.Lt = 0; padBuffer.Rt = 0;
         padBuffer.Lx = 0; padBuffer.Ly = 0; padBuffer.Rx = 0; padBuffer.Ry = 0;
         return dev.SendAsync(padBuffer, token);

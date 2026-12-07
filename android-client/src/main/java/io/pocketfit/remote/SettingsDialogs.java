@@ -5,6 +5,8 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.graphics.Typeface;
 import android.text.InputType;
+import android.view.View;
+import android.widget.Button;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.Toast;
@@ -48,38 +50,95 @@ final class SettingsDialogs {
                 .show();
     }
 
-    void showQuality(boolean currentMiniStats, BiConsumer<Boolean, Integer> onSaved) {
+    void showQuality(boolean currentMiniStats, boolean openDualTab, BiConsumer<Boolean, Integer> onSaved) {
         var panel = ui.dialogPanel();
-        int initialAudioMs = prefs.audioBufferMs();
+        final RemotePrefs.QualityProfile[] edits = { prefs.singleProfile(), prefs.dualProfile() };
+        final int[] activeTab = { openDualTab ? 1 : 0 };
+
+        ui.sectionHeading(panel, "編集する回線プロファイル", 0);
+        var profileGroup = ui.radioChoices(panel, activeTab[0],
+                new int[] {0, 1}, new String[] {"1回線（通常/HS/USB）", "2回線（UDP×2）"});
+        var profileHint = ui.label("", 12, UiKit.MUTED);
+        panel.addView(profileHint);
+        Button resetDualBtn = ui.action(panel, "2回線の推奨設定を適用（1080p / 90 FPS / 30 Mbps / 35ms / ABR OFF）", () -> { }, false);
+
+        RemotePrefs.QualityProfile initial = edits[activeTab[0]];
         panel.addView(ui.label("音声バッファ（遅延 ↔ 音切れ耐性）", 14, UiKit.TEXT));
         var presetRow = new LinearLayout(ui.context());
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         panel.addView(presetRow);
-        SeekBar audioBuf = ui.slider(panel, "開始バッファ (ms)", StreamAudio.MIN_BUFFER_MS, StreamAudio.MAX_BUFFER_MS, initialAudioMs);
+        SeekBar audioBuf = ui.slider(panel, "開始バッファ (ms)", StreamAudio.MIN_BUFFER_MS, StreamAudio.MAX_BUFFER_MS, initial.audioBufferMs());
         ui.action(presetRow, "映像優先 35ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_VIDEO_PRIORITY_MS), false);
         ui.action(presetRow, "バランス 60ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_BALANCED_MS), false);
         ui.action(presetRow, "音声優先 100ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_AUDIO_PRIORITY_MS), false);
         panel.addView(ui.label("小さいほど音の遅延が減り映像と揃います。音切れが出る場合は統計の「切」を見ながら少しずつ上げてください。", 12, UiKit.MUTED));
 
         ui.sectionHeading(panel, "解像度", 8);
-        var resGroup = ui.radioChoices(panel, prefs.height(),
+        var resGroup = ui.radioChoices(panel, initial.height(),
                 new int[] {720, 1080, 1440}, new String[] {"720p", "1080p", "1440p"});
         panel.addView(ui.label("1440pは2560×1440モニターでCPU縮小を省くゼロコピー配信になり低遅延です。", 12, UiKit.MUTED));
 
         ui.sectionHeading(panel, "フレームレート (FPS)", 6);
-        var fpsGroup = ui.radioChoices(panel, prefs.fps(),
+        var fpsGroup = ui.radioChoices(panel, initial.fps(),
                 new int[] {30, 60, 90, 120}, new String[] {"30", "60", "90", "120"});
-        var rate = ui.slider(panel, "ビットレート (Mbps)", 10, 50, Math.min(50, prefs.bitrate()));
+        var rate = ui.slider(panel, "ビットレート (Mbps)", 10, 50, Math.min(50, initial.bitrate()));
 
         ui.sectionHeading(panel, "映像コーデック（非対応時は自動フォールバック）", 6);
-        var codecGroup = ui.radioChoices(panel, prefs.videoCodec(),
+        var codecGroup = ui.radioChoices(panel, initial.videoCodec(),
                 new int[] {StreamMedia.CODEC_AV1, StreamMedia.CODEC_HEVC, StreamMedia.CODEC_H264},
                 new String[] {"AV1優先", "HEVC優先", "H.264"});
-        var opus = ui.toggle(panel, "Opus 音声圧縮（Wi-Fi 帯域を約90%節約）", prefs.preferOpus());
-        var udp = ui.toggle(panel, "Wi-Fi 低遅延 UDP 転送（FEC パケット補正）", prefs.preferUdp());
-        var adaptive = ui.toggle(panel, "回線に合わせてビットレートを調整", prefs.adaptiveBitrate());
+        var opus = ui.toggle(panel, "Opus 音声圧縮（Wi-Fi 帯域節約・UDP×2 音声対応）", initial.preferOpus());
+        var udp = ui.toggle(panel, "Wi-Fi 低遅延 UDP 転送（FEC パケット補正）", initial.preferUdp());
+        var adaptive = ui.toggle(panel, "回線に合わせてビットレートを調整（ABR）", initial.adaptiveBitrate());
 
-        ui.sectionHeading(panel, "配信モニター", 6);
+        Runnable captureCurrent = () -> {
+            int idx = activeTab[0];
+            boolean isDual = idx == 1;
+            edits[idx] = new RemotePrefs.QualityProfile(
+                    UiKit.selectedRadioValue(resGroup, edits[idx].height()),
+                    UiKit.selectedRadioValue(fpsGroup, edits[idx].fps()),
+                    rate.getProgress(),
+                    UiKit.selectedRadioValue(codecGroup, edits[idx].videoCodec()),
+                    opus.isChecked(),
+                    isDual || udp.isChecked(),
+                    adaptive.isChecked(),
+                    StreamAudio.clampBufferMs(audioBuf.getProgress()));
+        };
+
+        Runnable loadActive = () -> {
+            int idx = activeTab[0];
+            boolean isDual = idx == 1;
+            RemotePrefs.QualityProfile p = edits[idx];
+            audioBuf.setProgress(p.audioBufferMs());
+            UiKit.selectRadioValue(resGroup, p.height());
+            UiKit.selectRadioValue(fpsGroup, p.fps());
+            rate.setProgress(Math.min(50, Math.max(10, p.bitrate())));
+            UiKit.selectRadioValue(codecGroup, p.videoCodec());
+            opus.setChecked(p.preferOpus());
+            udp.setChecked(isDual || p.preferUdp());
+            udp.setEnabled(!isDual);
+            adaptive.setChecked(p.adaptiveBitrate());
+            resetDualBtn.setVisibility(isDual ? View.VISIBLE : View.GONE);
+            profileHint.setText(isDual
+                    ? "2回線（UDP×2）接続時に使われる設定です。UDP は常に有効で、固定ビットレート（ABR OFF）が安定します。"
+                    : "通常Wi-Fi・ホットスポット単体・USB接続時に使われる設定です。");
+        };
+
+        resetDualBtn.setOnClickListener(v -> {
+            edits[1] = RemotePrefs.recommendedDualProfile();
+            loadActive.run();
+        });
+        profileGroup.setOnCheckedChangeListener((group, checkedId) -> {
+            captureCurrent.run();
+            activeTab[0] = UiKit.selectedRadioValue(profileGroup, 0);
+            loadActive.run();
+        });
+        loadActive.run();
+
+        ui.sectionHeading(panel, "共通設定（全モード共通）", 10);
+        var subframes = ui.toggle(panel, "サブフレーム転送（試験的）", prefs.preferSubframes());
+        panel.addView(ui.label("対応する NVIDIA NVENC ホストで H.264 / HEVC / AV1 の先行送信を行います（非対応時は自動切替）。", 12, UiKit.MUTED));
+        ui.sectionHeading(panel, "配信モニター", 4);
         var monitorGroup = ui.radioChoices(panel, prefs.monitor(),
                 new int[] {-1, 0, 1}, new String[] {"PC設定", "モニター1", "モニター2"});
         var volume = ui.slider(panel, "音量 (%)", 0, 100, prefs.volume());
@@ -87,25 +146,11 @@ final class SettingsDialogs {
 
         ui.menuDialog().setTitle("画質・音量・表示").setView(ui.scroll(panel)).setNegativeButton("キャンセル", null)
                 .setPositiveButton("保存", (d, w) -> {
-                    int selectedAudioMs = StreamAudio.clampBufferMs(audioBuf.getProgress());
-                    int selectedCodec = UiKit.selectedRadioValue(codecGroup, prefs.videoCodec());
+                    captureCurrent.run();
                     boolean miniEnabled = showMini.isChecked();
                     int vol = volume.getProgress();
-                    prefs.raw().edit()
-                            .putInt(RemotePrefs.KEY_HEIGHT, UiKit.selectedRadioValue(resGroup, 1080))
-                            .putInt(RemotePrefs.KEY_FPS, UiKit.selectedRadioValue(fpsGroup, 60))
-                            .putInt(RemotePrefs.KEY_BITRATE, rate.getProgress())
-                            .putInt(RemotePrefs.KEY_MONITOR, UiKit.selectedRadioValue(monitorGroup, -1))
-                            .putInt(RemotePrefs.KEY_VIDEO_CODEC, selectedCodec)
-                            .putBoolean(RemotePrefs.KEY_PREFER_HEVC_LEGACY, selectedCodec == StreamMedia.CODEC_HEVC)
-                            .putBoolean(RemotePrefs.KEY_PREFER_OPUS, opus.isChecked())
-                            .putBoolean(RemotePrefs.KEY_PREFER_UDP, udp.isChecked())
-                            .putBoolean(RemotePrefs.KEY_ADAPTIVE_BITRATE, adaptive.isChecked())
-                            .putInt(RemotePrefs.KEY_VOLUME, vol)
-                            .putInt(RemotePrefs.KEY_AUDIO_BUFFER_MS, selectedAudioMs)
-                            .putBoolean(RemotePrefs.KEY_PREFER_AUDIO_LEGACY, selectedAudioMs >= 75)
-                            .putBoolean(RemotePrefs.KEY_MINI_STATS, miniEnabled)
-                            .apply();
+                    int monitor = UiKit.selectedRadioValue(monitorGroup, -1);
+                    prefs.saveQualitySettings(edits[0], edits[1], monitor, vol, miniEnabled, subframes.isChecked());
                     onSaved.accept(miniEnabled, vol);
                 }).show();
     }
@@ -142,8 +187,14 @@ final class SettingsDialogs {
         panel.addView(ui.label("START ＋ SELECT 同時押し時の誤爆を防ぐ待ち時間です（0 で猶予なし）。", 12, UiKit.MUTED));
         var invert = ui.toggle(panel, "スティックの上下を反転", raw.getBoolean(RemotePrefs.KEY_INVERT, false));
         var swap = ui.toggle(panel, "A↔B と X↔Y を入れ替える", raw.getBoolean(RemotePrefs.KEY_SWAP, false));
+        var binaryRt = ui.toggle(panel, "RT を二値入力にする（ゲームパッド）", raw.getBoolean(RemotePrefs.KEY_RT_BINARY, false));
+        var rtThreshold = ui.slider(panel, "RT 切り替え位置 (%)", 0, RemotePrefs.MAX_RT_THRESHOLD_PERCENT,
+                raw.getInt(RemotePrefs.KEY_RT_THRESHOLD_PERCENT, RemotePrefs.DEFAULT_RT_THRESHOLD_PERCENT));
+        rtThreshold.setEnabled(binaryRt.isChecked());
+        binaryRt.setOnCheckedChangeListener((button, checked) -> rtThreshold.setEnabled(checked));
+        panel.addView(ui.label("設定した割合を超えると 255、以下では 0 を送ります。", 12, UiKit.MUTED));
         var rumble = ui.toggle(panel, "コントローラー振動フィードバック（ランブル）", raw.getBoolean(RemotePrefs.KEY_RUMBLE, false));
-        panel.addView(ui.label("START ＋ SELECT の同時長押しでモードを切り替えます。", 12, UiKit.MUTED));
+        panel.addView(ui.label("START ＋ SELECT の同時押しでモードを即切り替えます。", 12, UiKit.MUTED));
         ui.menuDialog().setTitle("入力設定").setView(ui.scroll(panel)).setNegativeButton("キャンセル", null)
                 .setPositiveButton("保存", (d, w) -> {
                     raw.edit()
@@ -153,6 +204,8 @@ final class SettingsDialogs {
                             .putInt(RemotePrefs.KEY_MODE_CHORD_GRACE_MS, chordGrace.getProgress())
                             .putBoolean(RemotePrefs.KEY_INVERT, invert.isChecked())
                             .putBoolean(RemotePrefs.KEY_SWAP, swap.isChecked())
+                            .putBoolean(RemotePrefs.KEY_RT_BINARY, binaryRt.isChecked())
+                            .putInt(RemotePrefs.KEY_RT_THRESHOLD_PERCENT, rtThreshold.getProgress())
                             .putBoolean(RemotePrefs.KEY_RUMBLE, rumble.isChecked())
                             .remove("modeKey")
                             .apply();

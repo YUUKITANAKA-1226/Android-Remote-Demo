@@ -40,7 +40,8 @@ flowchart LR
    - タッチ絶対座標等の `SendInput` は専用スレッドで `OpenInputDesktop` → `SetThreadDesktop` 追従を行い、UAC 承認・ロック画面 PIN 入力を通す。
 3. **トレイ UI（一般ユーザーセッション）**
    - ローカル専用名前付きパイプ `\\.\pipe\PocketFitRemote.Service` 経由でワーカーを制御。
-   - USB-C 接続用の `UsbAdbBridge`（`adb reverse tcp:47990 tcp:47990`）はユーザー側で実行し、`LocalSystem` がユーザー領域の `adb.exe` を直接起動しない構成にしている。
+   - USB-C 接続用の `UsbAdbBridge` はユーザーセッションで ADB を実行する。対象端末へ `adb reverse tcp:47990 tcp:47990` を設定し、以降は `reverse --list` で確認して消失時に再設定する。トンネルを確立できた端末を **USB-C 準備完了** の台数に含める。
+   - `MobileHotspot` は配信待ち受けと自動起動設定に合わせて Windows のモバイルホットスポットを制御する。自動起動が有効な間は約 15 秒間隔で再確認し、Windows の省電力などで停止した場合に起動を試みる。設定は待ち受け中にも適用され、アプリが起動したホットスポットを停止対象とする。
 
 ---
 
@@ -50,8 +51,9 @@ flowchart LR
 
 ### 外部ネットワークからの遮断
 - **受信 IP 制限**: `HostNetwork.IsLocal` でプライベート IPv4（RFC 1918 / Link-Local / Loopback）以外の接続・UDP 探索を拒否。
-- **Windows ファイアウォール**: サービス導入時に TCP 47990 / UDP 47991（探索）/ UDP 47992（暗号化メディア転送）の受信許可を **プライベートプロファイルかつ `LocalSubnet` のみ**に限定（パブリック Wi-Fi や外部サブネットは遮断）。
-- **認証・暗号化**: TLS 1.2 / 1.3 上で ECDSA P-256 鍵によるチャレンジ・レスポンス認証＋4 桁確認コード承認（`TrustedDevices` 登録後は自動接続）。Wi-Fi/LAN 配信時の UDP 47992 メディア転送では、TLS セッションごとに 256-bit ランダム鍵と 64-bit セッション ID を交換し、全パケットを **AES-256-GCM**（方向別ノンス空間＋スライディングリプレイ保護）で認証暗号化する。
+- **Windows ファイアウォール** の通常 LAN 規則は TCP 47990 / UDP 47991 / UDP 47992 をプライベートプロファイルの `LocalSubnet` に許可する。サービスの配信ワーカーは、配信を待ち受けるホットスポットが稼働している間、同じポートに Public プロファイルの無線向け規則を追加する。対象 EXE、ホットスポット側のローカル IPv4（探索にはブロードキャストも含む）、接続元のホットスポットサブネットを指定し、ホットスポットや配信待ち受けの停止時に削除する。
+- **認証と暗号化** は TLS 1.2 / 1.3 上で行う。ECDSA P-256 鍵によるチャレンジ・レスポンス認証と初回の 4 桁確認コード承認を使い、`TrustedDevices` 登録後は再承認を省く。UDP メディア用の 256-bit ランダム鍵と 64-bit セッション ID は TLS 上で交換し、UDP パケットを **AES-256-GCM** で認証暗号化する。
+- **ホットスポットの接続情報** は、証明書指紋でホストを確認した TLS 接続上で、端末鍵の認証と `TrustedDevices` の登録確認を通過した端末に返す。UDP 探索応答に含まれる接続情報はホットスポットの状態・IPv4・SSID まで。
 - **ロック画面保護**: `Default` 以外のデスクトップ（ロック画面・サインイン画面）中は **登録済み端末のみ接続許可**とし、新規ペアリングや承認を拒否。
 
 ### ローカル権限昇格（LPE）対策
@@ -66,7 +68,8 @@ flowchart LR
 - **構成**: Windows ホストが公式 `viiper.exe` を別プロセスとして起動し、MIT ライセンスの `Viiper.Client` 経由で同一仮想 USB バス上に **Xbox 360 (`XInput`) / USB マウス / USB キーボード** を生成。カーネル USB ドライバ（署名済み `usbip-win2`）経由のため、ゲーム画面や UAC 画面でも入力が通る。
 - **非公開起動**: `--usb.addr=127.0.0.1:<port>`、`--api.addr=127.0.0.1:<port>`、`--api.require-local-host-auth`、`--no-tray`、`--update-notify=none` を必ず指定し、LAN には一切公開しない。
 - **安定化・自動復旧**:
-  - Xbox 360 の振動出力（2B）とキーボード LED 出力（1B）を `OnOutput` で常時ドレインし、ゲーム中の振動によるバッファ詰まりを防止すると同時に、振動値（左右モーター強度）を配信経路および Bluetooth RFCOMM（`PFR-RFCOMM3`）経由で Pocket Fit の `VibratorManager` へフィードバックする。
+  - Xbox 360 の振動出力（2B）とキーボード LED 出力（1B）を `OnOutput` で常時ドレインし、ゲーム中の振動によるバッファ詰まりを防止する。左右モーターの強度は配信経路または Bluetooth RFCOMM（`PFR-RFCOMM3` 以降）経由で Pocket Fit のバイブレーションに反映する。
+  - `ViiperGamepad` は Xbox 360 ボタンの押下から 20 ms 未満で解放を受信した場合、短い押下をゲームが読み取れるよう解放レポートの送信を遅らせる。
   - `OnDisconnect` や送信失敗時はログを記録して壊れたデバイスを破棄し、`xbox360` の自動再アタッチ（サーバー不調時は `SharedVirtualGamepad` による透過再起動）を行う。
   - Xbox 360 ゲームパッドは 750 ms 以上の無通信時にニュートラル送信で押しっぱなしを防止（USB マウス・キーボードの長押しは定期 Ping では解放せず、セッション切断時に `ReleaseAllAsync` で全仮想デバイスを確実に解放）。
 
@@ -74,57 +77,69 @@ flowchart LR
 
 ## 4. 映像・音声・入力パイプラインの要点
 
-- **映像**: `ddagrab`（等倍＋NVIDIA GPU 時は D3D11 ゼロコピー、縮小時は NV12 転送で PCIe 負荷削減）→ NVENC / AMF / QSV / CPU（**AV1 [IVF] / HEVC / H.264 [FLV]** の即時フレーム送出、`av1_nvenc` / `hevc_nvenc` は自動プローブ＋フォールバック）。回線状況に応じた自動ビットレート調整（`AdaptiveVideoRate`）にも対応。Android 側は `MediaCodec` の低遅延設定（`KEY_LOW_LATENCY` / `KEY_PRIORITY=0` / `KEY_OPERATING_RATE`、Qualcomm `c2.qti.av1.decoder.low_latency` 等を優先）と受信バッファ再利用で描画遅延と GC スパイクを抑制。
-- **Wi-Fi メディア転送（UDP 47992）**: LAN/Wi-Fi 接続時（USB-C ループバックを除く）は、大容量の映像フレームを **1280B シャード分割＋8:1 インターリーブ XOR FEC パリティ＋マイクロペーシング** で AES-256-GCM 暗号化 UDP 送信し、TCP の Head-of-Line Blocking による遅延スパイクと Wi-Fi バースト欠損（連続パケットロス）の両方を抑える。一方、低帯域（128 kbps）の Opus 音声は信頼性の高い TLS/TCP 経路で送ることで音切れ（underrun）をゼロに抑える。UDP 到達前は映像も自動で TLS/TCP にフォールバックする。
-- **音声**: WASAPI Loopback（48 kHz ステレオ、Opus 有効時は 10 ms バッファ）。既定では pure C# の `Concentus` により **Opus 低遅延 10 ms（128 kbps）** へ圧縮し、非圧縮 PCM（1.54 Mbps）比で約 92% の Wi-Fi 帯域を映像に譲る。Android 側は内蔵 `MediaCodec`（`audio/opus`）でデコード後、独立スレッドの `AudioTrack` で再生（開始バッファ長 20〜120 ms）。任意で無音仮想デバイスへ一時切替して PC スピーカーを消音。
+- **映像**: `ddagrab`（等倍＋NVIDIA GPU 時は D3D11 ゼロコピー、縮小時は NV12 転送で PCIe 負荷削減）→ NVENC / AMF / QSV / CPU（**AV1 [IVF] / HEVC / H.264 [FLV]** の即時フレーム送出、`av1_nvenc` / `hevc_nvenc` は自動プローブ＋フォールバック）。回線状況に応じた自動ビットレート調整（`AdaptiveVideoRate`）にも対応。Android 側は `MediaCodec` の低遅延設定（`KEY_LOW_LATENCY` / `KEY_PRIORITY=0` / `KEY_OPERATING_RATE`、Qualcomm `c2.qti.av1.decoder.low_latency` 等を優先）と専用投入スレッド（有界キュー・再利用バッファプール・世代番号付き欠損復帰）により、受信スレッドをデコード待ちから切り離しつつ遅延と GC スパイクを抑制。
+- **Wi-Fi メディア転送（UDP 47992）** は映像フレームを 1280B シャードに分割し、8:1 インターリーブ XOR FEC とマイクロペーシングを適用する。Opus 音声も UDP で送る。UDP が未確立の場合や UDP 送信に失敗した場合は、映像と Opus を TLS/TCP で送る。非圧縮 PCM、制御、入力、振動は TLS/TCP を使い、USB-C 直接接続では全通信が TLS/TCP を通る。
+- **UDP×2** では、同時接続対応の Android 上で通常 Wi-Fi を主回線にし、`SecondaryWifiLink` が PC ホットスポットへのローカル接続を要求する。ホットスポットへの接続試行後に Wi-Fi 低遅延ロックを取得し、配信を開始する。TLS/TCP は主回線を使い、ホストは映像シャード、FEC パリティ、Opus の同じ暗号化データグラムを両方の UDP 経路へ送る。Android 側は両経路から先着した有効なコピーを処理し、同じカウンターのパケットを重複排除する。副回線を確立できない場合や失った場合は主回線で配信する。ホットスポット単体接続では、ホットスポット側のネットワークを TLS/TCP と UDP の両方に使う。
+- **NVENC サブフレーム転送** は試験設定を有効にしたセッションで、NVIDIA GPU 側の DXGI Desktop Duplication と NVENC のサブフレーム読み出しを使う（**H.264 / HEVC / AV1** 対応）。DXGI のハードウェアカーソル情報（`COLOR` / `MASKED_COLOR` / `MONOCHROME`）も D3D11 ピクセルシェーダーでフレームへ合成する。ホストは H.264 / HEVC を 4 スライス、AV1 を 1×4 タイルで圧縮し、読み出せた分から転送する。UDP は読み出しごとに既存のシャードと FEC 処理を適用し、UDP×2 では両回線へ送る。Android はピクチャ ID と断片番号で完全なピクチャ（Annex B または AV1 OBU 列）に復元してから投入キュー経由で `MediaCodec` に渡す。欠けたピクチャは破棄して次のキーフレームを待つ。対応するヘルパーを起動できない場合や、セキュアデスクトップでは FFmpeg のフレーム転送を使う。
+- **音声** は WASAPI Loopback で 48 kHz ステレオを取り込み、既定で `Concentus` により Opus 10 ms（128 kbps）へ圧縮する。Android 側は `MediaCodec`（`audio/opus`）でデコードし、独立スレッドの `AudioTrack` で再生する（開始バッファ 20〜120 ms）。アプリのキューと `AudioTrack` の滞留時間を測り、音声が継続して溜まると再生に書き込む音声ブロックを間引いて遅延を抑える。PC 側で無音デバイスへの一時切替を使った場合、終了時に Windows の既定出力をコンソール・マルチメディア・通信のロールごとに復元する。
 - **入力**:
-  - 配信中・入力専用画面ともに `ControlQueue` で送信を共通化。ゲームパッドのボタン・十字キー遷移は上書きせず順番どおり送信し、スティック連続値のみ最新状態へ統合。
-  - `START + SELECT` 同時長押し（0.55 秒）でマウス ⇄ ゲームパッド切替（`ACTION_UP` 欠落時も次回押下またはタイムアウトでロック解除）。
+  - `InputTransport` は USB-C 直接接続と明示的な **LAN (Wi-Fi)** 設定で配信経由の入力を優先する。Bluetooth モードでは接続済みの RFCOMM／HID を優先し、未接続時はユーザーが許可したセッションに限り配信経由へ切り替える。
+  - `BluetoothController` は RFCOMM の切断後、再接続処理中にアダプターがまだオフなら再試行する。ユーザーが切断した場合や LAN 入力を選んだ場合は、アプリ復帰・配信開始時の自動再接続を抑止する。
+  - `ControlQueue` はゲームパッドのボタン・十字キー遷移とトリガーのゼロ／非ゼロの遷移を順に送信し、遷移間のアナログ連続値を最新状態へ統合する。
+  - `START + SELECT` は両ボタンが押された時点でマウス ⇄ ゲームパッドを切り替える。個別押下の送信を待つ猶予は既定 45 ms、調整範囲は 0〜150 ms。
   - 配信経路は `Wire` の単一バッファ送信（5B ヘッダ＋ペイロード）で TLS レコード数を最小化。
 
 ---
 
-## 5. プロトコル仕様・主要モジュール対応表（Windows v1.3.15 / Android v0.29）
+## 5. プロトコル仕様・主要モジュール対応表（Windows v1.3.19 / Android v0.31）
 
-後続の開発・保守（別エージェントへの引き継ぎ含む）向けの最新プロトコル要点です。
+Windows ホストと Android クライアント間の通信仕様です。
 
 ### 主要モジュール構成
 - **Android (`android-client/src/main/java/io/pocketfit/remote/`)**:
   - 画面・UI 制御: `MainActivity`（ライフサイクル・オーケストレーション）、`PlaybackOverlayController`（映像表示・HUD・右上モードバッジ・トースト）、`BluetoothController`（RFCOMM/HID 接続・権限管理）、`MouseMappingDialog` / `SettingsDialogs` / `UiKit` / `RemotePrefs`、`VirtualKeyboardOverlay`
   - 入力処理: `PadInput`（コントローラー入力・マウスエミュレーション）、`MouseMapping`（十字・WASD 1・WASD 2 の通常／RT 長押しと WASD の LT 長押しの割り当て）、`InputTransport`（Stream/RFCOMM/HID 経路統合）、`TouchInput`、`ControllerMenuNavigation`、`HapticFeedback`、`HidService`、`RfcommClient`
-  - 配信メディア: `StreamClient`、`StreamMedia`、`StreamStats`、`StreamAudio`、`UdpMediaReceiver`、`HostDiscovery`、`SessionLogStore`、`Wire`、`ControlQueue`、`DeviceKeys`
+  - 配信メディア: `StreamClient`、`StreamMedia`、`StreamStats`、`StreamAudio`、`UdpMediaReceiver`、`SecondaryWifiLink`、`HostDiscovery`、`SessionLogStore`、`Wire`、`ControlQueue`、`DeviceKeys`
 - **Windows ホスト (`windows-host/`)**:
   - 配信・入力コア: `HostRuntime`、`HostState` + `PeerThrottleTable`、`RemoteSession`、`InputRouter`、`RfcommHost`、`WindowsInput`、`ViiperGamepad` + `HidKeyMapper`、`VirtualGamepad`、`AudioRouting`、`OpusAudioEncoder`
   - 映像・転送: `VideoCapture` + `VideoStreamDemuxer`、`DxgiDisplay`、`AdaptiveVideoRate`、`UdpMediaSession`、`DesktopProcess`、`StreamHelpers`、`Wire`
   - サービス・IPC・セキュリティ: `ServiceProtocol`（DTO/定数）、`ServiceIpc`（Server/Client・パイプ ACL）、`CallerIdentity`（トークン/PID/実行ファイル検査）、`WindowsServiceHost`、`ServiceInstaller`、`HostStorage`、`TrustedDevices`、`FirewallSetup`、`UsbAdbBridge`
 - **Windows トレイ (`windows-tray/`)**:
-  - `Program`、`ServiceWorker`、`HostForm`（`.cs` / `.Settings.cs` / `.Hosting.cs` / `.Status.cs`）、`UiBuilder`、`TrayDialogs`、`EncoderPresentation`、`BinaryUpdateWatcher`、`TrayHelpers`、`TraySettings`、`FfmpegSetup`、`ViiperSetup`
+  - `Program`、`ServiceWorker`、`HostForm`（`.cs` / `.Settings.cs` / `.Hosting.cs` / `.Status.cs`）、`MobileHotspot`、`UiBuilder`、`TrayDialogs`、`EncoderPresentation`、`BinaryUpdateWatcher`、`TrayHelpers`、`TraySettings`、`FfmpegSetup`、`ViiperSetup`
 
 ### ポートとファイアウォール境界
-| ポート | 用途 | 暗号化・認証 | ファイアウォール範囲 |
-| --- | --- | --- | --- |
-| TCP `47990` | 認証・制御・入力・振動・USB 配信・UDP フォールバック | TLS 1.2/1.3 + ECDSA P-256 | Private Profile / `LocalSubnet` |
-| UDP `47991` | LAN 自動検出（`PFR-DISCOVER1` / `PFR-HOST1`） | プライベート IP 制限 | Private Profile / `LocalSubnet` |
-| UDP `47992` | Wi-Fi 低遅延メディア転送（映像シャード＋XOR FEC）※Opus 音声は TCP 47990 固定 | セッション鍵 AES-256-GCM + スライディングリプレイ保護 | Private Profile / `LocalSubnet` |
+| ポート | 用途 | 暗号化・認証 |
+| --- | --- | --- |
+| TCP `47990` | 認証・制御・入力・振動・ホットスポット情報同期・USB 配信・UDP フォールバック・PCM 音声 | TLS 1.2/1.3 + ECDSA P-256 |
+| UDP `47991` | LAN 自動検出（`PFR-DISCOVER2` / `PFR-HOST2`、旧版は末尾 `1`） | プライベート IP 制限 |
+| UDP `47992` | Wi-Fi 低遅延メディア転送（映像シャードと XOR FEC、Opus 音声） | セッション鍵 AES-256-GCM、カウンターによるリプレイ保護 |
+
+`PFR-HOST2` はホスト名・IPv4・ポート・証明書指紋に加え、ホットスポット状態を返す。状態は `off`、`self:<SSID>`（ホットスポット側から探索した場合）、または `on:<IPv4>:<SSID>`。
 
 ### `Wire` パケット種別（`windows-host/Wire.cs` ↔ `android-client/.../Wire.java`）
-- `Hello (1)` / `Ready (2)` / `Video (3)` / `Audio (4)` / `Pointer (5)` / `Error (6)` / `Ping (7)` / `Pong (8)` / `Gamepad (9)` / `Challenge (10)` / `Proof (11)` / `Paired (12)` / `PairingRequired (13)` / `Keyboard (14)` / `NetworkFeedback (15)` / `VideoRate (16)` / **`Rumble (17)`**（2B: `[left, right]`） / **`KeyframeRequest (18)`**（0B）
+- `Hello (1)` / `Ready (2)` / `Error (3)` / `Video (4)` / `Audio (5)` / `Pointer (6)` / `Ping (7)` / `Pong (8)` / `Gamepad (9)` / `Challenge (10)` / `Proof (11)` / `PairingRequired (12)` / `Paired (13)` / `Keyboard (14)` / `NetworkFeedback (15)` / `VideoRate (16)` / `Rumble (17)`（2B、`[left, right]`） / `KeyframeRequest (18)`（0B） / `HotspotConfig (19)`
 - **RFCOMM 入力プロトコル**: `PFR-RFCOMM4` は `Pong` の 1 バイトで仮想 Xbox パッドの準備状態（`0` または `1`）を通知します。旧ホストには `PFR-RFCOMM3`（`Rumble` 対応）、`PFR-RFCOMM2`、`PFR-RFCOMM1` の順で接続します。
 
 ### `PFR2` ハンドシェイク拡張と `READY` 応答
-- **クライアント要求（機能トークン、`+` 区切り）**: `av1` / `hevc` / `h264`、`abr`、`opus`、`udp`、`rumble`（旧ホストが拒否した場合は自動で互換フォールバック再接続）。
+- **クライアント要求（機能トークン、`+` 区切り）**: `av1` / `hevc` / `h264`、`abr`、`opus`、`udp`、`dualudp`、`rumble`、`subframe`（旧ホストが拒否した場合は互換モードで再接続）。
 - **ホスト応答（`READY`）**:
   - 0〜6 行目: `width`, `height`, `audioRate`, `channels`, `fps`, `monitorCount`, `activeMonitor`
   - 7 行目: 確定コーデック（`av1` / `hevc` / `h264`）
-  - 8 行目: `+` 区切りの有効機能（`abr`, `opus`, `rumble`, `udp=<port>:<sessionIdHex8B>:<keyBase64Url_32B>`）
+  - 8 行目: `+` 区切りの有効機能（`abr`、`opus`、`rumble`、`subframe`、`udp=<port>:<sessionIdHex8B>:<keyBase64Url_32B>`、`altudp=<ホットスポット IPv4>`）
+
+`subframe` を双方が指定した場合、映像ペイロード（H.264 / HEVC / AV1）は従来の完全ピクチャまたは 7 バイトのヘッダー付き断片になる。最初のバイト `0xff` は断片の識別子（Annex B の先頭 `0x00`・AV1 OBU の先頭 `0x00..0x7E` のいずれとも衝突しない）、2 バイト目は開始・終了・キーフレームのビット、3 バイト目は 0 始まりの断片番号、残りの 4 バイトはピクチャ ID（ビッグエンディアン）。TCP の `Video` と UDP の映像シャードは同じペイロード形式を使う。
+
+### ホットスポット接続情報の同期
+
+クライアントは配信とは別の TLS 接続で `PFR2\n<端末名>\nHSYNC\n-\n<端末公開鍵>` を `Hello` として送る。ホストは `Challenge` / `Proof` で端末鍵を確認し、登録済みの端末に `HotspotConfig`（UTF-8 の `SSID\nパスワード`）を返す。Android は保存情報が足りないときのほか、保存済み情報でホットスポットに接続できなかったときにも同期し、変更があれば再試行する。
 
 ### UDP `47992` パケット構造（`UdpMediaSession.cs` ↔ `UdpMediaReceiver.java`）
 - **外側フレーム**: `[0..7] sessionId (8B)` + `[8..15] nonceCounter (uint64 BE)` + `AES-256-GCM 暗号文` + `GCM Tag (16B)`
   - AAD = 先頭 16B、Nonce (12B) = `sessionId[0..3]` + `nonceCounter (8B BE)`
-  - ノンス空間分離: クライアント送信は MSB = `1`、ホスト送信は MSB = `0`
+  - カウンターの領域はホスト送信が最上位ビット `0`、クライアントの主回線が上位 2 ビット `10`、副回線が `11`。ホストはクライアントの経路ごとに最大カウンターを保持し、Android は両受信経路で共通のスライディングウィンドウを使う。
 - **平文種別**:
-  - `1 (KindHello)`: 1B（クライアント → ホストの到達確認・2 秒ごとのキープアライブ）
-  - `2 (KindAudio)`: `[0]=2`, `[1..4]=audioSeq (uint32 BE)`, `[5..]=Opus パケット (10ms / 128kbps)`
+  - `1 (KindHello)`: 1B（クライアント → ホストの到達確認と 2 秒ごとのキープアライブ）。主回線の送信元 IP は TLS ピアと一致し、副回線はホットスポットのサブネットに属する必要がある。副回線から 6 秒超受信がなければ、ホストはその送信先を外す。
+  - `2 (KindAudio)`: `[0]=2`, `[1..4]=audioSeq (uint32 BE)`, `[5..]=Opus パケット (10ms / 128kbps)`。受信側は既に処理したシーケンス以前の音声を破棄する。
   - `3 (KindVideoData)`: `[0]=3`, `[1..4]=frameId`, `[5..6]=shardIdx`, `[7..8]=totalShards`, `[9..10]=fecGroupSize (8)`, `[11..14]=frameTotalLen`, `[15..]=データ (最大 1280B)`
   - `4 (KindVideoFec)`: `[0]=4`, `[1..4]=frameId`, `[5..6]=groupIdx`, `[7..8]=totalShards`, `[9..10]=fecGroupSize (8)`, `[11..14]=frameTotalLen`, `[15..]=1280B インターリーブ XOR パリティ`（シャード `s % numGroups == groupIdx` をカバーし、連続 `numGroups` パケットまでの Wi-Fi バースト欠損を即時復元）
 

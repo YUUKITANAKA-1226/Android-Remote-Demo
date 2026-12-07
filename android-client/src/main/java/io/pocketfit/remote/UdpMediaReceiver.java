@@ -72,6 +72,7 @@ final class UdpMediaReceiver implements AutoCloseable {
     private final InetAddress hostAddress;
     private final Config config;
     private final long reorderGraceMs;
+    private final int unitsPerPicture;
     private final SecretKeySpec secretKey;
     private final StreamMedia media;
     private final Supplier<Float> volumeSupplier;
@@ -104,13 +105,15 @@ final class UdpMediaReceiver implements AutoCloseable {
     private long lastDeliveredFrameId = 0;
     private byte[] assembledFrame = new byte[256 * 1024];
 
-    UdpMediaReceiver(Network primaryNetwork, String hostIp, Config config, int fps, StreamMedia media,
+    UdpMediaReceiver(Network primaryNetwork, String hostIp, Config config, int fps, boolean subframes, StreamMedia media,
                      Supplier<Float> volumeSupplier, Runnable onPacketLoss,
                      Consumer<IOException> onFatalError) throws IOException {
         this.primaryNetwork = primaryNetwork;
         this.hostAddress = InetAddress.getByName(hostIp);
         this.config = config;
         this.reorderGraceMs = Math.max(MIN_REORDER_GRACE_MS, Math.min(MAX_REORDER_GRACE_MS, 600L / Math.max(1, fps)));
+        // Keep the queue limits in pictures when one picture can occupy several FEC units.
+        unitsPerPicture = subframes ? H264Subframes.MAX_PARTS : 1;
         this.secretKey = new SecretKeySpec(config.key(), "AES");
         this.media = media;
         this.volumeSupplier = volumeSupplier;
@@ -423,9 +426,8 @@ final class UdpMediaReceiver implements AutoCloseable {
             VideoFrame first = firstEntry.getValue();
             if (first.isComplete()) {
                 if (lastDeliveredFrameId > 0 && first.frameId > lastDeliveredFrameId + 1) {
-                    // One or more whole frames were completely lost (zero shards arrived).
-                    // Wait briefly in case an earlier frame is still in flight; otherwise mark loss so we wait for a clean keyframe.
-                    if ((now - first.createdAtMs) < reorderGraceMs && activeFrames.size() <= 2) {
+                    // No shards arrived for one or more units. Allow reordering before requesting a keyframe.
+                    if ((now - first.createdAtMs) < reorderGraceMs && activeFrames.size() <= 2 * unitsPerPicture) {
                         break;
                     }
                     if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
@@ -445,7 +447,7 @@ final class UdpMediaReceiver implements AutoCloseable {
             }
             // Wait briefly for slight Wi-Fi packet reordering before declaring packet loss.
             boolean hasNewer = activeFrames.size() > 1;
-            boolean expired = hasNewer && ((now - first.createdAtMs) >= reorderGraceMs || activeFrames.size() > 3);
+            boolean expired = hasNewer && ((now - first.createdAtMs) >= reorderGraceMs || activeFrames.size() > 3 * unitsPerPicture);
             if (!expired) break;
             if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
                     now + ",incomplete_frame," + first.frameId + "," + (first.totalShards - first.receivedShards));
@@ -469,8 +471,7 @@ final class UdpMediaReceiver implements AutoCloseable {
             System.arraycopy(shard, 0, assembledFrame, s * SHARD_PAYLOAD_BYTES, shard.length);
         }
         lastDeliveredFrameId = frame.frameId;
-        receivedFrames.incrementAndGet();
-        media.video(assembledFrame, frame.totalLen);
+        if (media.video(assembledFrame, frame.totalLen)) receivedFrames.incrementAndGet();
     }
 
     private boolean matchesSessionId(byte[] buf) {

@@ -11,11 +11,24 @@ import android.view.Surface;
 
 import java.io.IOException;
 import java.nio.ByteBuffer;
+import java.util.ArrayDeque;
+import java.util.function.Consumer;
 
 final class StreamMedia implements AutoCloseable {
     static final int CODEC_H264 = 0;
     static final int CODEC_HEVC = 1;
     static final int CODEC_AV1 = 2;
+
+    private static final int VIDEO_QUEUE_CAPACITY = 2;
+    private static final int VIDEO_POOL_CAPACITY = VIDEO_QUEUE_CAPACITY + 1;
+    private static final int INITIAL_SLOT_BYTES = 128 * 1024;
+
+    private static final class FrameSlot {
+        byte[] data = new byte[INITIAL_SLOT_BYTES];
+        int length;
+        long generation;
+        long enqueuedAtNs;
+    }
 
     static String codecName(int codec) {
         return codec == CODEC_AV1 ? "AV1" : codec == CODEC_HEVC ? "HEVC" : "H.264";
@@ -32,25 +45,50 @@ final class StreamMedia implements AutoCloseable {
     private final MediaCodec.BufferInfo output = new MediaCodec.BufferInfo();
     private final StreamAudio audio;
     private final StreamStats stats;
+    private final H264Subframes subframes;
     private final String explicitDecoderName;
-    private final Object videoLock = new Object();
+    private final Runnable onKeyframeNeeded;
+    private final Consumer<IOException> onFatalError;
+    private final Object ingestLock = new Object();
+    private final Object queueLock = new Object();
+    private final Object decoderLock = new Object();
+    private final ArrayDeque<FrameSlot> pendingFrames = new ArrayDeque<>(VIDEO_QUEUE_CAPACITY);
+    private final ArrayDeque<FrameSlot> freeSlots = new ArrayDeque<>(VIDEO_POOL_CAPACITY);
+    private final Thread feeder;
     private MediaCodec decoder;
     private Thread renderer;
     private volatile RuntimeException renderFailure;
+    private volatile IOException feedFailure;
     private volatile boolean needKey = true;
     private volatile boolean closed;
+    private long lossGeneration;
+    private long appliedGeneration;
     private long lastTime;
+    private long queuedPictures;
+    private long queueOverflows;
+    private long dequeueTimeouts;
+    private int maxQueueDepth;
+    private long maxQueueWaitUs;
+    private long maxDequeueUs;
 
     StreamMedia(int width, int height, int fps, Surface surface, int rate, int audioBufferMs,
-                int codec, String explicitDecoderName, boolean opus) {
+                int codec, String explicitDecoderName, boolean opus, boolean acceptSubframes,
+                Runnable onKeyframeNeeded, Consumer<IOException> onFatalError) {
         this.width = width;
         this.height = height;
         this.fps = fps;
         this.codec = codec;
         this.surface = surface;
         this.explicitDecoderName = explicitDecoderName;
+        this.onKeyframeNeeded = onKeyframeNeeded;
+        this.onFatalError = onFatalError;
         this.stats = new StreamStats(width, height, fps, codec);
+        subframes = acceptSubframes ? new H264Subframes() : null;
         audio = rate == 0 ? null : StreamAudio.open(rate, audioBufferMs, opus);
+        for (int i = 0; i < VIDEO_POOL_CAPACITY; i++) freeSlots.addLast(new FrameSlot());
+        feeder = new Thread(this::feedLoop, "PocketFit video input");
+        feeder.setPriority(Thread.MAX_PRIORITY - 1);
+        feeder.start();
     }
 
     static String findHevcDecoder(int width, int height, int fps) {
@@ -79,31 +117,194 @@ final class StreamMedia implements AutoCloseable {
     }
 
     void markPacketLoss() {
-        stats.recordLossStarted(needKey);
-        needKey = true;
+        synchronized (ingestLock) {
+            if (subframes != null) subframes.discardPartial();
+            signalLoss(false);
+        }
+    }
+
+    private void signalLoss(boolean requestKeyframe) {
+        synchronized (queueLock) {
+            lossGeneration++;
+            while (!pendingFrames.isEmpty()) {
+                returnSlotLocked(pendingFrames.removeFirst());
+                stats.recordDropped();
+            }
+            queueLock.notifyAll();
+        }
+        if (requestKeyframe && onKeyframeNeeded != null) onKeyframeNeeded.run();
+    }
+
+    private void returnSlotLocked(FrameSlot slot) {
+        if (freeSlots.size() < VIDEO_POOL_CAPACITY) freeSlots.addLast(slot);
     }
 
     void noteAbrRateChange() {
         stats.recordAbrChange();
     }
 
-    void video(byte[] packet, int length) throws IOException {
-        synchronized (videoLock) {
-            if (closed) return;
-            videoLocked(packet, length);
+    boolean video(byte[] packet, int length) throws IOException {
+        boolean requestKeyframe = false;
+        boolean accepted;
+        synchronized (ingestLock) {
+            if (closed) return false;
+            checkFailure();
+            if (subframes != null) {
+                if (length > 0 && (packet[0] & 0xff) == H264Subframes.MARKER) {
+                    length = subframes.append(packet, length);
+                    if (subframes.lostPacket()) {
+                        signalLoss(false);
+                        requestKeyframe = true;
+                    }
+                    if (length == 0) {
+                        accepted = false;
+                        // Release ingestLock before triggering control queue notification.
+                        packet = null;
+                    } else {
+                        packet = subframes.buffer();
+                    }
+                } else if (subframes.discardPartial()) {
+                    signalLoss(false);
+                    requestKeyframe = true;
+                }
+            }
+            if (packet == null) {
+                accepted = false;
+            } else {
+                if (length < 2 || length > Wire.MAX_FRAME_BYTES) throw new IOException("不正な映像フレームです");
+                accepted = enqueuePicture(packet, length);
+                if (!accepted) requestKeyframe = true;
+            }
+        }
+        if (requestKeyframe && onKeyframeNeeded != null) onKeyframeNeeded.run();
+        return accepted;
+    }
+
+    private boolean enqueuePicture(byte[] packet, int length) {
+        synchronized (queueLock) {
+            if (closed) return false;
+            if (pendingFrames.size() >= VIDEO_QUEUE_CAPACITY) {
+                queueOverflows++;
+                lossGeneration++;
+                while (!pendingFrames.isEmpty()) {
+                    returnSlotLocked(pendingFrames.removeFirst());
+                    stats.recordDropped();
+                }
+                if (!isRandomAccessPicture(packet, length)) {
+                    stats.recordDropped();
+                    queueLock.notifyAll();
+                    return false;
+                }
+                // New picture itself is a random-access keyframe: keep it under the new generation for fast recovery.
+            }
+            FrameSlot slot = freeSlots.pollFirst();
+            if (slot == null) slot = new FrameSlot();
+            if (slot.data.length < length) {
+                slot.data = new byte[Math.min(Wire.MAX_FRAME_BYTES, Math.max(length, slot.data.length * 2))];
+            }
+            System.arraycopy(packet, 0, slot.data, 0, length);
+            slot.length = length;
+            slot.generation = lossGeneration;
+            slot.enqueuedAtNs = SystemClock.elapsedRealtimeNanos();
+            pendingFrames.addLast(slot);
+            queuedPictures++;
+            int depth = pendingFrames.size();
+            if (depth > maxQueueDepth) maxQueueDepth = depth;
+            queueLock.notifyAll();
+            return true;
         }
     }
 
-    private void videoLocked(byte[] packet, int length) throws IOException {
+    private void checkFailure() throws IOException {
+        if (feedFailure != null) throw feedFailure;
+        if (renderFailure != null) throw new IOException("映像デコーダーが停止しました", renderFailure);
+    }
+
+    private void feedLoop() {
+        try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY); }
+        catch (SecurityException | IllegalArgumentException ignored) { }
+        try {
+            while (!closed) {
+                FrameSlot slot;
+                long currentGen;
+                synchronized (queueLock) {
+                    while (pendingFrames.isEmpty() && !closed) {
+                        queueLock.wait();
+                    }
+                    if (closed) break;
+                    slot = pendingFrames.removeFirst();
+                    currentGen = lossGeneration;
+                }
+                try {
+                    if (slot.generation < currentGen) {
+                        stats.recordDropped();
+                        continue;
+                    }
+                    if (slot.generation > appliedGeneration) {
+                        stats.recordLossStarted(needKey);
+                        needKey = true;
+                        appliedGeneration = slot.generation;
+                    }
+                    long waitUs = Math.max(0L, (SystemClock.elapsedRealtimeNanos() - slot.enqueuedAtNs) / 1_000L);
+                    if (waitUs > maxQueueWaitUs) maxQueueWaitUs = waitUs;
+                    synchronized (decoderLock) {
+                        if (closed) break;
+                        decodePicture(slot.data, slot.length);
+                    }
+                } finally {
+                    synchronized (queueLock) {
+                        returnSlotLocked(slot);
+                    }
+                }
+            }
+        } catch (InterruptedException ignored) {
+            Thread.currentThread().interrupt();
+        } catch (IOException error) {
+            if (!closed) {
+                feedFailure = error;
+                if (onFatalError != null) onFatalError.accept(error);
+            }
+        } catch (RuntimeException error) {
+            if (!closed) {
+                IOException wrapped = new IOException("映像デコーダー入力が停止しました", error);
+                feedFailure = wrapped;
+                if (onFatalError != null) onFatalError.accept(wrapped);
+            }
+        }
+    }
+
+    private boolean isRandomAccessPicture(byte[] packet, int length) {
+        if (codec == CODEC_AV1) return isAv1KeyFrame(packet, length);
+        if (length < 5) return false;
+        boolean hevc = codec == CODEC_HEVC;
+        for (int start = startCode(packet, 0, length); start >= 0;) {
+            int header = start + (packet[start + 2] == 1 ? 3 : 4);
+            int type = hevc ? (packet[header] >> 1) & 63 : packet[header] & 31;
+            if (hevc) {
+                // Stop at the first VCL NAL: all slices in a picture share IRAP vs non-IRAP status.
+                if (type <= 31) return type >= 16 && type <= 21;
+            } else {
+                if (type >= 1 && type <= 5) return type == 5;
+            }
+            start = startCode(packet, header + 1, length);
+        }
+        return false;
+    }
+
+    private void decodePicture(byte[] packet, int length) throws IOException {
         if (renderFailure != null) throw new IOException("映像デコーダーが停止しました", renderFailure);
         if (length < 2) throw new IOException("不正な映像フレームです");
         stats.recordInputFrame(SystemClock.elapsedRealtime());
 
         boolean key;
-        if (codec == CODEC_AV1) {
+        if (decoder != null) {
+            if (codec != CODEC_AV1 && length < 5) throw new IOException("不正な映像フレームです");
+            key = isRandomAccessPicture(packet, length);
+            if (needKey && !key) { stats.recordDropped(); return; }
+        } else if (codec == CODEC_AV1) {
             key = isAv1KeyFrame(packet, length);
             if (needKey && !key) { stats.recordDropped(); return; }
-            if (decoder == null) startDecoder(null, null, null);
+            startDecoder(null, null, null);
         } else {
             if (length < 5) throw new IOException("不正な映像フレームです");
             boolean hevc = codec == CODEC_HEVC;
@@ -114,7 +315,7 @@ final class StreamMedia implements AutoCloseable {
                 int next = startCode(packet, header + 1, length);
                 int type = hevc ? (packet[header] >> 1) & 63 : packet[header] & 31;
                 key |= hevc ? (type >= 16 && type <= 21) : type == 5;
-                if (decoder == null && (hevc ? type >= 32 && type <= 34 : type == 7 || type == 8)) {
+                if (hevc ? type >= 32 && type <= 34 : type == 7 || type == 8) {
                     int end = next < 0 ? length : next;
                     byte[] parameter = new byte[4 + end - header];
                     parameter[3] = 1;
@@ -126,15 +327,17 @@ final class StreamMedia implements AutoCloseable {
                 start = next;
             }
             if (needKey && !key) { stats.recordDropped(); return; }
-            if (decoder == null) {
-                if (sps == null || pps == null || (hevc && vps == null)) { stats.recordDropped(); return; }
-                startDecoder(vps, sps, pps);
-            }
+            if (sps == null || pps == null || (hevc && vps == null)) { stats.recordDropped(); return; }
+            startDecoder(vps, sps, pps);
         }
 
+        long dequeueStartNs = SystemClock.elapsedRealtimeNanos();
         int index = decoder.dequeueInputBuffer(2_000);
+        long dequeueUs = Math.max(0L, (SystemClock.elapsedRealtimeNanos() - dequeueStartNs) / 1_000L);
+        if (dequeueUs > maxDequeueUs) maxDequeueUs = dequeueUs;
         if (index < 0) {
-            markPacketLoss();
+            dequeueTimeouts++;
+            signalLoss(true);
             return;
         }
         ByteBuffer buffer = decoder.getInputBuffer(index);
@@ -269,7 +472,16 @@ final class StreamMedia implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
-        synchronized (videoLock) {
+        synchronized (queueLock) {
+            while (!pendingFrames.isEmpty()) returnSlotLocked(pendingFrames.removeFirst());
+            queueLock.notifyAll();
+        }
+        feeder.interrupt();
+        if (Thread.currentThread() != feeder) {
+            try { feeder.join(300); }
+            catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+        }
+        synchronized (decoderLock) {
             if (renderer != null) {
                 renderer.interrupt();
                 try { renderer.join(100); }
@@ -280,6 +492,12 @@ final class StreamMedia implements AutoCloseable {
                 decoder = null;
                 if (audio != null) audio.close();
             }
+        }
+        if (queuedPictures > 0) {
+            Log.i("PocketFitStream", String.format(java.util.Locale.US,
+                    "Video input queue: pictures=%d, maxDepth=%d/%d, overflows=%d, dequeueTimeouts=%d, maxQueueWait=%.2fms, maxDequeue=%.2fms",
+                    queuedPictures, maxQueueDepth, VIDEO_QUEUE_CAPACITY, queueOverflows, dequeueTimeouts,
+                    maxQueueWaitUs / 1000.0, maxDequeueUs / 1000.0));
         }
     }
 }

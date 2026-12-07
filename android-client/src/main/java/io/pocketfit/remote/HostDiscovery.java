@@ -36,17 +36,21 @@ final class HostDiscovery {
         var found = new LinkedHashMap<String, FoundHost>();
         try (var socket = new DatagramSocket()) {
             socket.setBroadcast(true);
-            socket.setSoTimeout(250);
+            socket.setSoTimeout(200);
             var targets = broadcastTargets();
-            for (InetAddress target : targets) {
-                try { socket.send(new DatagramPacket(PROBE_V2, PROBE_V2.length, target, PORT)); }
-                catch (IOException ignored) { }
-                try { socket.send(new DatagramPacket(PROBE_V1, PROBE_V1.length, target, PORT)); }
-                catch (IOException ignored) { }
-            }
-            long deadline = SystemClock.elapsedRealtime() + 850;
+            sendProbe(socket, targets, PROBE_V2);
+            long started = SystemClock.elapsedRealtime();
+            long secondRoundAt = started + 220;
+            long deadline = started + 900;
+            boolean sentSecondRound = false;
             byte[] buffer = new byte[512];
             while (SystemClock.elapsedRealtime() < deadline) {
+                long now = SystemClock.elapsedRealtime();
+                if (!sentSecondRound && now >= secondRoundAt) {
+                    sentSecondRound = true;
+                    sendProbe(socket, targets, PROBE_V2);
+                    sendProbe(socket, targets, PROBE_V1);
+                }
                 var packet = new DatagramPacket(buffer, buffer.length);
                 try {
                     socket.receive(packet);
@@ -60,6 +64,12 @@ final class HostDiscovery {
                     if (existing == null || (!existing.supportsV2() && host.supportsV2())) {
                         found.put(key, host);
                     }
+                    // If only a V1 reply arrived, confirm V2 status directly via unicast to avoid broadcast loss.
+                    if (!host.supportsV2() && (existing == null || !existing.supportsV2())) {
+                        try {
+                            socket.send(new DatagramPacket(PROBE_V2, PROBE_V2.length, packet.getAddress(), PORT));
+                        } catch (IOException ignored) { }
+                    }
                 }
             }
         } catch (IOException ignored) {
@@ -67,6 +77,13 @@ final class HostDiscovery {
         var result = new ArrayList<>(found.values());
         result.sort(Comparator.comparing(FoundHost::name, String.CASE_INSENSITIVE_ORDER).thenComparing(FoundHost::address));
         return result;
+    }
+
+    private static void sendProbe(DatagramSocket socket, List<InetAddress> targets, byte[] probe) {
+        for (InetAddress target : targets) {
+            try { socket.send(new DatagramPacket(probe, probe.length, target, PORT)); }
+            catch (IOException ignored) { }
+        }
     }
 
     private static List<InetAddress> broadcastTargets() {
