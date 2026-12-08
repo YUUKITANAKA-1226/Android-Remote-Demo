@@ -501,6 +501,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
 
     private async Task WriteMedia(CancellationToken token)
     {
+        Func<ValueTask<bool>> writePriority = () => WriteAudioOrControl(token);
         while (await mediaReady.Reader.WaitToReadAsync(token))
         {
             mediaReady.Reader.TryRead(out _);
@@ -513,27 +514,11 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                     BinaryPrimitives.WriteInt32BigEndian(notice, rate);
                     await WritePacket(Wire.VideoRate, notice, token);
                 }
-                // Drain up to a few queued audio/control packets first so video framing never stalls 10 ms audio packets,
-                // while still giving video a turn every iteration.
-                bool hasAudioOrControl = false;
-                for (int i = 0; i < 4 && outgoingAudioAndControl.Reader.TryRead(out var packet); i++)
-                {
-                    hasAudioOrControl = true;
-                    if (packet.Kind == Wire.Audio && opusAudio && udpMedia?.IsClientReady == true
-                        && udpMedia.TrySendAudioPacket(packet.Data))
-                    {
-                        continue;
-                    }
-                    await WritePacket(packet.Kind, packet.Data, token);
-                }
+                bool hasAudioOrControl = await writePriority();
                 if (outgoingVideo.Reader.TryRead(out var frame))
                 {
                     long started = Stopwatch.GetTimestamp();
-                    if (udpMedia?.IsClientReady == true && udpMedia.TrySendVideoFrame(frame))
-                    {
-                        // Sent over encrypted UDP with XOR FEC (zero TCP Head-of-Line blocking).
-                    }
-                    else
+                    if (udpMedia?.IsClientReady != true || !await udpMedia.TrySendVideoFrameAsync(frame, writePriority, token))
                     {
                         await WritePacket(Wire.Video, frame, token);
                     }
@@ -549,6 +534,22 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 else if (!hasAudioOrControl) break;
             }
         }
+    }
+
+    private async ValueTask<bool> WriteAudioOrControl(CancellationToken token)
+    {
+        bool hasAudioOrControl = false;
+        for (int i = 0; i < 4 && outgoingAudioAndControl.Reader.TryRead(out var packet); i++)
+        {
+            hasAudioOrControl = true;
+            if (packet.Kind == Wire.Audio && opusAudio && udpMedia?.IsClientReady == true
+                && udpMedia.TrySendAudioPacket(packet.Data))
+            {
+                continue;
+            }
+            await WritePacket(packet.Kind, packet.Data, token);
+        }
+        return hasAudioOrControl;
     }
 
     private async Task WatchVideoThroughput(CancellationToken token)
