@@ -523,7 +523,7 @@ final class StreamClient implements AutoCloseable {
                             || (requestedCodec == StreamMedia.CODEC_AV1 && hasHevcDecoder)));
 
             if (width < 2 || width > 2560 || height < 2 || height > 1440 ||
-                    (fps != 30 && fps != 60 && fps != 90 && fps != 120) ||
+                    (fps != 30 && fps != 40 && fps != 60 && fps != 90 && fps != 120) ||
                     !codecAllowed ||
                     (adaptive && !requestAdaptive) ||
                     (opus && !requestOpus) ||

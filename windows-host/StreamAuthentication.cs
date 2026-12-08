@@ -96,7 +96,7 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
         }
         int qOffset = baseLen - 3;
         if (!int.TryParse(fields[qOffset], out int height) || height is not (720 or 1080 or 1440) ||
-            !int.TryParse(fields[qOffset + 1], out int fps) || fps is not (30 or 60 or 90 or 120) ||
+            !int.TryParse(fields[qOffset + 1], out int fps) || fps is not (30 or 40 or 60 or 90 or 120) ||
             !int.TryParse(fields[qOffset + 2], out int bitrate) || bitrate is < 10 or > 50) return null;
         return new StreamHello(fields[1], method.Value, fields[method == LoginMethod.LegacyPin ? 2 : 3],
             method == LoginMethod.LegacyPin ? "" : fields[4], height, fps, bitrate, monitorIndex,

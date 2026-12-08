@@ -128,7 +128,7 @@ final class SettingsDialogs {
         var resGroup = ui.radioChoices(panel, initial.height(),
                 new int[] {720, 1080, 1440}, new String[] {"720p", "1080p", "1440p"});
         var fpsGroup = ui.radioChoices(panel, initial.fps(),
-                new int[] {30, 60, 90, 120}, new String[] {"30", "60", "90", "120"});
+                new int[] {30, 40, 60, 90, 120}, new String[] {"30", "40", "60", "90", "120"});
         var rate = ui.slider(panel, "ビットレート (Mbps)", 10, 50, Math.min(50, initial.bitrate()));
 
         ui.sectionHeading(panel, "映像・音声方式", 6);
