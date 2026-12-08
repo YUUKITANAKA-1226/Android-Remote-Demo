@@ -72,6 +72,7 @@ final class StreamClient implements AutoCloseable {
     private final int audioBufferMs;
     private final ControlQueue controls = new ControlQueue();
     private final AtomicLong lastKeyframeRequestAt = new AtomicLong();
+    private final AtomicReference<StreamMedia> activeMedia = new AtomicReference<>();
     private byte[] pendingFeedback;
     private byte[] pendingKeyframeRequest;
     private volatile Socket socket;
@@ -135,6 +136,8 @@ final class StreamClient implements AutoCloseable {
         synchronized (controls) {
             if (!ready()) return;
             pendingKeyframeRequest = frame(KEYFRAME_REQUEST, new byte[0]);
+            StreamMedia media = activeMedia.get();
+            if (media != null) media.noteKeyframeRequested();
             controls.notifyAll();
         }
     }
@@ -411,6 +414,7 @@ final class StreamClient implements AutoCloseable {
                                      settings.subframes(), media, () -> volume,
                                      this::requestKeyframe, err -> { mediaFailure = err; close(); })
                              : null) {
+                    activeMedia.set(media);
                     activeUdpReceiver.set(udpReceiver);
                     if (udpReceiver != null) {
                         udpReceiver.start();
@@ -421,6 +425,7 @@ final class StreamClient implements AutoCloseable {
                     }
                     receive(in, media, udpReceiver, settings.adaptive());
                 } finally {
+                    activeMedia.set(null);
                     activeUdpReceiver.set(null);
                 }
                 if (mediaFailure != null) throw mediaFailure;

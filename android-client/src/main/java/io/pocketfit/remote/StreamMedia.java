@@ -341,7 +341,11 @@ final class StreamMedia implements AutoCloseable {
             synchronized (queueLock) {
                 if (closed || slot.generation != lossGeneration) return;
             }
-            if (remainingUs > 0) index = decoder.dequeueInputBuffer(Math.min(2_000, remainingUs));
+            if (remainingUs > 0) {
+                stats.recordDecodeRetry();
+                index = decoder.dequeueInputBuffer(Math.min(2_000, remainingUs));
+                if (index >= 0) stats.recordDecodeRetrySaved();
+            }
         }
         long dequeueUs = Math.max(0L, (SystemClock.elapsedRealtimeNanos() - dequeueStartNs) / 1_000L);
         if (dequeueUs > maxDequeueUs) maxDequeueUs = dequeueUs;
@@ -467,6 +471,10 @@ final class StreamMedia implements AutoCloseable {
 
     void udpAudio(int sequence, byte[] packet, int offset, int length, float volume) throws IOException {
         if (audio != null) audio.enqueueUdp(sequence, packet, offset, length, volume);
+    }
+
+    void noteKeyframeRequested() {
+        stats.recordKeyframeRequested();
     }
 
     String[] stats(long elapsed, long bytes, long rtt, boolean udpActive, boolean dualUdpActive, long fecRecovered) {

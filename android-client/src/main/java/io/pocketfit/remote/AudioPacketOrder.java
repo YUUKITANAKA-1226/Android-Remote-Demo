@@ -12,6 +12,8 @@ final class AudioPacketOrder {
     private boolean started;
     private int next;
     private long deadline;
+    private long audioGapWaits;
+    private long audioGapTimeouts;
 
     AudioPacketOrder(Consumer<byte[]> play) { this.play = play; }
 
@@ -28,7 +30,10 @@ final class AudioPacketOrder {
             next = sequence;
         } else if (distance > 0) {
             ahead.putIfAbsent(sequence, packet);
-            if (deadline == 0) deadline = now + GAP_WAIT_MS;
+            if (deadline == 0) {
+                deadline = now + GAP_WAIT_MS;
+                audioGapWaits++;
+            }
             return;
         }
         play.accept(packet);
@@ -42,8 +47,14 @@ final class AudioPacketOrder {
     }
 
     void expire(long now) {
-        if (deadline != 0 && now >= deadline) flush();
+        if (deadline != 0 && now >= deadline) {
+            flush();
+            audioGapTimeouts++;
+        }
     }
+
+    long audioGapWaits() { return audioGapWaits; }
+    long audioGapTimeouts() { return audioGapTimeouts; }
 
     long waitMs(long now) { return deadline == 0 ? 0 : Math.max(1, deadline - now); }
 

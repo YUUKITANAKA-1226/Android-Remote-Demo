@@ -166,6 +166,18 @@ final class StreamAudio implements AutoCloseable {
 
     int discardedCount() { return discarded; }
 
+    long audioGapWaits() {
+        synchronized (pending) {
+            return udpOrder.audioGapWaits();
+        }
+    }
+
+    long audioGapTimeouts() {
+        synchronized (pending) {
+            return udpOrder.audioGapTimeouts();
+        }
+    }
+
     void enqueue(byte[] packet, int length, float gain) throws IOException {
         if (opus) {
             if (length <= 0 || length > MAX_OPUS_PACKET_BYTES) throw new IOException("不正なOpusパケットです");
