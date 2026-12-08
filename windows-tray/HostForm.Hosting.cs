@@ -50,6 +50,7 @@ internal sealed partial class HostForm
                 serviceConnected = false;
                 serviceSnapshot = null;
                 serviceSettingsSynced = false;
+                ShowTuning(localTuning);
                 StopServiceUsbBridge();
             }
             return false;
@@ -107,6 +108,7 @@ internal sealed partial class HostForm
                 serviceConnected = false;
                 serviceSnapshot = null;
                 serviceSettingsSynced = false;
+                ShowTuning(localTuning);
                 StopServiceUsbBridge();
                 Log("Windows サービスを解除しました。一般ユーザーモードへ切り替えます。");
                 await hotspot.SetRequestedAsync(false);
@@ -313,10 +315,11 @@ internal sealed partial class HostForm
         if (!videoReady && !bluetooth.Checked) return false;
 
         string encoder = ((EncoderChoice)encoders.SelectedItem!).Code;
+        localTuning = ReadTuning(localTuning);
         try
         {
             new TraySettings(bluetooth.Checked, video.Checked, configured?.ToString(), executable, encoder,
-                monitorId, mutePcSpeaker.Checked, auto1080pSingleMonitor.Checked).Save();
+                monitorId, mutePcSpeaker.Checked, auto1080pSingleMonitor.Checked, localTuning).Save();
         }
         catch (Exception error) when (error is IOException or UnauthorizedAccessException)
         {
@@ -327,7 +330,8 @@ internal sealed partial class HostForm
         host = new HostRuntime(
             new HostOptions(videoReady ? address : null, executable, encoder, bluetooth.Checked, monitorId,
                 mutePcSpeaker.Checked, configured == null, Auto1080pSingleMonitor: auto1080pSingleMonitor.Checked,
-                HotspotCredentialsProvider: MobileHotspot.TryGetCredentials),
+                HotspotCredentialsProvider: MobileHotspot.TryGetCredentials,
+                SessionSettingsProvider: () => localTuning),
             Log,
             trustedDevices: trustedDevices);
         runTask = RunHostAsync(host, stop);

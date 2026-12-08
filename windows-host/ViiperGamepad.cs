@@ -64,7 +64,6 @@ internal sealed class ViiperGamepad : IVirtualGamepad
 {
     private const int SendTimeoutMs = 2000;
     private const long RecoveryCooldownMs = 2500;
-    private const long MinButtonHoldMs = 20;
     private readonly Process server;
     private readonly Action<string> log;
     private readonly CancellationTokenSource lifetime = new();
@@ -86,8 +85,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     private byte lastKeyModifiers;
     private byte[] lastHidKeys = [];
     private ushort lastPadButtons;
-    private readonly long[] padButtonPressedAtMs = new long[16];
-    private readonly bool deferPadReleases = Environment.GetEnvironmentVariable("POCKETFIT_VIIPER_DEFER_RELEASE") == "1";
+    private readonly long[] padButtonReleaseAtMs = new long[16];
     private ushort pendingPadReleases;
     private int padReleaseGeneration;
     private bool padReleaseWorkerRunning;
@@ -247,7 +245,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
         if (type == "xbox360") TriggerGamepadRecovery();
     }
 
-    public async ValueTask UpdateAsync(byte[] report, CancellationToken token)
+    public async ValueTask UpdateAsync(byte[] report, GamepadTiming timing, CancellationToken token)
     {
         var dev = gamepadDevice;
         if (dev == null)
@@ -263,29 +261,28 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             if (dev == null) return;
             long now = Environment.TickCount64;
             ushort buttons = state.Buttons;
-            if (deferPadReleases)
+            // An up must reach the device before another down for the same button.
+            ushort repeated = (ushort)(pendingPadReleases & buttons);
+            if (repeated != 0)
             {
-                // An up must reach the device before another down for the same button.
-                ushort repeated = (ushort)(pendingPadReleases & buttons);
-                if (repeated != 0)
+                long delay;
+                while ((delay = LongestHoldRemaining(repeated, now)) > 0)
                 {
-                    long delay;
-                    while ((delay = LongestHoldRemaining(repeated, now)) > 0)
-                    {
-                        await Task.Delay((int)delay, token);
-                        now = Environment.TickCount64;
-                    }
-                    if (!ReferenceEquals(gamepadDevice, dev)) return;
-                    await SendDuePadReleasesLockedAsync(dev, now);
+                    await Task.Delay((int)delay, token);
+                    now = Environment.TickCount64;
                 }
+                if (!ReferenceEquals(gamepadDevice, dev)) return;
+                await SendDuePadReleasesLockedAsync(dev, now);
+            }
 
-                ushort released = (ushort)(lastPadButtons & ~buttons);
+            ushort released = (ushort)(lastPadButtons & ~buttons);
+            if (timing.DeferRelease)
+            {
                 pendingPadReleases = HeldPadButtons(released, now);
                 buttons |= pendingPadReleases;
             }
             else
             {
-                ushort released = (ushort)(lastPadButtons & ~buttons);
                 long waitMs = LongestHoldRemaining(released, now);
                 if (waitMs > 0)
                 {
@@ -294,13 +291,14 @@ internal sealed class ViiperGamepad : IVirtualGamepad
                     dev = gamepadDevice;
                     if (dev == null) return;
                 }
+                pendingPadReleases = 0;
             }
             ushort pressed = (ushort)(buttons & ~lastPadButtons);
             if (pressed != 0)
             {
                 for (int bit = 0; bit < 16; bit++)
                 {
-                    if ((pressed & (1 << bit)) != 0) padButtonPressedAtMs[bit] = now;
+                    if ((pressed & (1 << bit)) != 0) padButtonReleaseAtMs[bit] = now + timing.MinButtonHoldMs;
                 }
             }
             lastPadButtons = buttons;
@@ -330,7 +328,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     }
 
     private long HoldRemaining(int bit, long now) =>
-        Math.Clamp(MinButtonHoldMs - (now - padButtonPressedAtMs[bit]), 0, MinButtonHoldMs);
+        Math.Max(0, padButtonReleaseAtMs[bit] - now);
 
     private long LongestHoldRemaining(ushort buttons, long now)
     {
@@ -373,7 +371,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             while (true)
             {
                 await gate.WaitAsync(token);
-                long delay = MinButtonHoldMs;
+                long delay;
                 try
                 {
                     if (generation != padReleaseGeneration) return;
@@ -389,6 +387,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
                         padReleaseWorkerRunning = false;
                         return;
                     }
+                    delay = long.MaxValue;
                     for (int bit = 0; bit < 16; bit++)
                         if ((pendingPadReleases & (1 << bit)) != 0) delay = Math.Min(delay, HoldRemaining(bit, now));
                 }
@@ -649,7 +648,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     {
         ClearPadReleaseState();
         lastPadButtons = 0;
-        Array.Clear(padButtonPressedAtMs);
+        Array.Clear(padButtonReleaseAtMs);
         padBuffer.Buttons = 0; padBuffer.Lt = 0; padBuffer.Rt = 0;
         padBuffer.Lx = 0; padBuffer.Ly = 0; padBuffer.Rx = 0; padBuffer.Ry = 0;
         return dev.SendAsync(padBuffer, token);

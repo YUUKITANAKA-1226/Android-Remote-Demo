@@ -16,6 +16,7 @@ internal sealed record RemoteSessionConfig(
     int Bitrate,
     bool MutePcSpeaker,
     bool EagerVirtualInput,
+    ServiceSettings Tuning,
     int MonitorCount = 1,
     int ActiveMonitorIndex = 0,
     bool AllowSecureDesktop = false,
@@ -36,7 +37,13 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         FullMode = BoundedChannelFullMode.DropOldest
     });
     private readonly Channel<bool> mediaReady = Channel.CreateBounded<bool>(1);
-    private readonly AdaptiveVideoRate? adaptiveRate = config.AdaptiveBitrate ? new(config.Bitrate) : null;
+    private readonly AdaptiveVideoRate? adaptiveRate = config.AdaptiveBitrate ? new(config.Bitrate,
+        ServiceSettings.AbrMinMbpsRange.Clamp(config.Tuning.AbrMinMbps),
+        ServiceSettings.AbrRecoveryDelayMsRange.Clamp(config.Tuning.AbrRecoveryDelayMs)) : null;
+    private readonly int keyframeThrottleMs = ServiceSettings.KeyframeThrottleMsRange.Clamp(config.Tuning.KeyframeThrottleMs);
+    private readonly bool nvencEventCapture = config.Tuning.NvencEventCapture ??
+        (Environment.GetEnvironmentVariable("POCKETFIT_NVENC_EVENT_CAPTURE") == "1");
+    private readonly GamepadTiming gamepadTiming = config.Tuning.ResolveGamepadTiming();
     private readonly string? subframeExecutable = config.PreferSubframes &&
         config.Encoder == "nvenc" && config.Monitor?.IsNvidia == true ? NvencSubframe.FindExecutable() : null;
     private readonly object captureGate = new();
@@ -295,7 +302,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         string codecToken = videoCodec.ToWireToken();
         string[] arguments = [$"{target.AdapterIndex}", $"{target.OutputIndex}", $"{size.Width}", $"{size.Height}",
             $"{fps}", $"{targetRate}", codecToken];
-        bool eventCapture = adaptiveRate == null && Environment.GetEnvironmentVariable("POCKETFIT_NVENC_EVENT_CAPTURE") == "1";
+        bool eventCapture = adaptiveRate == null && nvencEventCapture;
         if (eventCapture) arguments = [.. arguments, "--event-capture"];
         int processId = 0;
         try
@@ -698,7 +705,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
 
     private async Task ReadInput(CancellationToken token)
     {
-        var router = new InputRouter(input, EnsureVirtualGamepad, secureDesktopEnabled);
+        var router = new InputRouter(input, EnsureVirtualGamepad, secureDesktopEnabled, gamepadTiming);
         using var deadline = new CancellationTokenSource();
         using var cancelRegistration = token.Register(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
         while (!token.IsCancellationRequested)
@@ -744,7 +751,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         int pid = Volatile.Read(ref subframeProcessId);
         long now = Environment.TickCount64;
         if (pid == 0 || now < nextSubframeKeyframeRequest) return;
-        nextSubframeKeyframeRequest = now + 250;
+        nextSubframeKeyframeRequest = now + keyframeThrottleMs;
         try
         {
             if (!EventWaitHandle.TryOpenExisting($@"Local\PocketFitNvencKeyframe.{pid}", out var keyframe)) return;

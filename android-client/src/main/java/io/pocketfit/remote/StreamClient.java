@@ -70,6 +70,7 @@ final class StreamClient implements AutoCloseable {
     private final Surface surface;
     private final Listener listener;
     private final int audioBufferMs;
+    private final RemotePrefs.StreamTuning tuning;
     private final ControlQueue controls = new ControlQueue();
     private final AtomicLong lastKeyframeRequestAt = new AtomicLong();
     private final AtomicReference<StreamMedia> activeMedia = new AtomicReference<>();
@@ -86,6 +87,7 @@ final class StreamClient implements AutoCloseable {
         this.surface = surface;
         this.volume = volume;
         this.audioBufferMs = audioBufferMs;
+        this.tuning = new RemotePrefs(appContext).streamTuning();
         this.listener = listener;
     }
 
@@ -131,7 +133,7 @@ final class StreamClient implements AutoCloseable {
     private void requestKeyframe() {
         long now = SystemClock.elapsedRealtime();
         long prev = lastKeyframeRequestAt.get();
-        if (now - prev < 1_500 || !lastKeyframeRequestAt.compareAndSet(prev, now)) return;
+        if (now - prev < tuning.keyframeThrottleMs() || !lastKeyframeRequestAt.compareAndSet(prev, now)) return;
         if (!ready()) return;
         synchronized (controls) {
             if (!ready()) return;
@@ -407,11 +409,11 @@ final class StreamClient implements AutoCloseable {
                 String decoderName = settings.videoCodec() == StreamMedia.CODEC_AV1 ? av1Decoder
                         : settings.videoCodec() == StreamMedia.CODEC_HEVC ? hevcDecoder : null;
                 try (var media = new StreamMedia(settings.width(), settings.height(), settings.fps(), surface,
-                        settings.audioRate(), audioBufferMs, settings.videoCodec(), decoderName, settings.opus(), settings.subframes(),
+                        settings.audioRate(), audioBufferMs, settings.videoCodec(), decoderName, settings.opus(), settings.subframes(), tuning,
                         this::requestKeyframe, err -> { mediaFailure = err; close(); });
                      var udpReceiver = settings.udpConfig() != null
                              ? new UdpMediaReceiver(primaryNetwork, connectAddress, settings.udpConfig(), settings.fps(),
-                                     settings.subframes(), media, () -> volume,
+                                     settings.subframes(), tuning.reorderGraceMs(), media, () -> volume,
                                      this::requestKeyframe, err -> { mediaFailure = err; close(); })
                              : null) {
                     activeMedia.set(media);

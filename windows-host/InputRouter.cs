@@ -2,7 +2,7 @@ using System.Buffers.Binary;
 
 namespace PocketFit.Hosting;
 
-internal sealed class InputRouter(WindowsInput input, Func<IVirtualGamepad?> getGamepad, bool secureDesktopEnabled)
+internal sealed class InputRouter(WindowsInput input, Func<IVirtualGamepad?> getGamepad, bool secureDesktopEnabled, GamepadTiming gamepadTiming)
 {
     private long nextInteractiveCheck;
     private bool interactive = true;
@@ -55,7 +55,7 @@ internal sealed class InputRouter(WindowsInput input, Func<IVirtualGamepad?> get
         if (kind == Wire.Gamepad && data.Length == 9 && data[2] <= 8)
         {
             var gamepad = getGamepad();
-            if (gamepad != null) await gamepad.UpdateAsync(data, token);
+            if (gamepad != null) await gamepad.UpdateAsync(data, gamepadTiming, token);
             return true;
         }
 

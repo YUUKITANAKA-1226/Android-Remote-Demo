@@ -107,13 +107,15 @@ final class UdpMediaReceiver implements AutoCloseable {
     private long maxHostCounter;
     private long lastDeliveredFrameId = 0;
 
-    UdpMediaReceiver(Network primaryNetwork, String hostIp, Config config, int fps, boolean subframes, StreamMedia media,
+    UdpMediaReceiver(Network primaryNetwork, String hostIp, Config config, int fps, boolean subframes, int reorderGraceMs, StreamMedia media,
                      Supplier<Float> volumeSupplier, Runnable onPacketLoss,
                      Consumer<IOException> onFatalError) throws IOException {
         this.primaryNetwork = primaryNetwork;
         this.hostAddress = InetAddress.getByName(hostIp);
         this.config = config;
-        this.reorderGraceMs = Math.max(MIN_REORDER_GRACE_MS, Math.min(MAX_REORDER_GRACE_MS, 600L / Math.max(1, fps)));
+        this.reorderGraceMs = reorderGraceMs == -1
+                ? Math.max(MIN_REORDER_GRACE_MS, Math.min(MAX_REORDER_GRACE_MS, 600L / Math.max(1, fps)))
+                : reorderGraceMs;
         // Keep the queue limits in pictures when one picture can occupy several FEC units.
         unitsPerPicture = subframes ? H264Subframes.MAX_PARTS : 1;
         this.secretKey = new SecretKeySpec(config.key(), "AES");

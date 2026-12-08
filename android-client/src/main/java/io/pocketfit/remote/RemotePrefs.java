@@ -3,8 +3,11 @@ package io.pocketfit.remote;
 import android.content.Context;
 import android.content.SharedPreferences;
 
+import java.math.BigDecimal;
+import java.math.BigInteger;
 import java.util.Collections;
 import java.util.HashSet;
+import java.util.Map;
 import java.util.Set;
 
 final class RemotePrefs {
@@ -56,6 +59,76 @@ final class RemotePrefs {
     static final String KEY_RT_THRESHOLD_PERCENT = "rt_threshold_percent";
     static final int DEFAULT_RT_THRESHOLD_PERCENT = 60;
     static final int MAX_RT_THRESHOLD_PERCENT = 99;
+
+    enum TuningSetting {
+        DECODE_FIRST_WAIT_US("decode_first_wait_us", 2_000, 0, 10_000),
+        DECODE_RETRY_DEADLINE_FRAMES("decode_retry_deadline_frames", 1, 0, 2, true),
+        DECODE_RETRY_MAX("decode_retry_max", 1, 0, 3),
+        AUDIO_GAP_WAIT_MS("audio_gap_wait_ms", 4, 0, 20),
+        AUDIO_MAX_FORWARD_PACKETS("audio_max_forward_packets", 3, 1, 8),
+        KEYFRAME_THROTTLE_MS("keyframe_throttle_ms", 1_500, 250, 10_000),
+        REORDER_GRACE_MS("reorder_grace_ms", -1, 1, 50),
+        VIDEO_QUEUE_CAPACITY("video_queue_capacity", 2, 1, 4);
+
+        final String key;
+        final int defaultValue, min, max;
+        final boolean fractional;
+
+        TuningSetting(String key, int defaultValue, int min, int max) {
+            this(key, defaultValue, min, max, false);
+        }
+
+        TuningSetting(String key, int defaultValue, int min, int max, boolean fractional) {
+            this.key = key;
+            this.defaultValue = defaultValue;
+            this.min = min;
+            this.max = max;
+            this.fractional = fractional;
+        }
+
+        private double clamp(double value) {
+            if (!Double.isFinite(value) || (!fractional && value != Math.rint(value))) return defaultValue;
+            if (this == REORDER_GRACE_MS && value == -1) return -1;
+            return Math.max(min, Math.min(max, value));
+        }
+
+        double read(Map<String, ?> values) {
+            return values.get(key) instanceof Number number ? clamp(number.doubleValue()) : defaultValue;
+        }
+
+        String format(double value) {
+            return fractional ? Float.toString((float) value) : Integer.toString((int) value);
+        }
+
+        void write(SharedPreferences.Editor editor, String text) {
+            double value = defaultValue;
+            try {
+                var input = fractional ? new BigDecimal(text.trim().replace(',', '.'))
+                        : new BigDecimal(new BigInteger(text.trim()));
+                value = this == REORDER_GRACE_MS && input.compareTo(BigDecimal.valueOf(-1)) == 0
+                        ? -1 : input.max(BigDecimal.valueOf(min)).min(BigDecimal.valueOf(max)).doubleValue();
+            } catch (NumberFormatException ignored) { }
+            if (fractional) editor.putFloat(key, (float) value);
+            else editor.putInt(key, (int) value);
+        }
+    }
+
+    record StreamTuning(int decodeFirstWaitUs, double decodeRetryDeadlineFrames, int decodeRetryMax,
+                        int audioGapWaitMs, int audioMaxForwardPackets, int keyframeThrottleMs,
+                        int reorderGraceMs, int videoQueueCapacity) { }
+
+    StreamTuning streamTuning() {
+        var values = prefs.getAll();
+        return new StreamTuning(
+                (int) TuningSetting.DECODE_FIRST_WAIT_US.read(values),
+                TuningSetting.DECODE_RETRY_DEADLINE_FRAMES.read(values),
+                (int) TuningSetting.DECODE_RETRY_MAX.read(values),
+                (int) TuningSetting.AUDIO_GAP_WAIT_MS.read(values),
+                (int) TuningSetting.AUDIO_MAX_FORWARD_PACKETS.read(values),
+                (int) TuningSetting.KEYFRAME_THROTTLE_MS.read(values),
+                (int) TuningSetting.REORDER_GRACE_MS.read(values),
+                (int) TuningSetting.VIDEO_QUEUE_CAPACITY.read(values));
+    }
 
     private final SharedPreferences prefs;
 
@@ -168,10 +241,10 @@ final class RemotePrefs {
     }
 
     void saveQualitySettings(QualityProfile single, QualityProfile dual, int monitor, int volume, boolean miniStats,
-                             boolean preferSubframes) {
+                             boolean preferSubframes, Map<TuningSetting, String> tuning) {
         int sAudio = StreamAudio.clampBufferMs(single.audioBufferMs());
         int dAudio = StreamAudio.clampBufferMs(dual.audioBufferMs());
-        prefs.edit()
+        var editor = prefs.edit()
                 .putInt(KEY_HEIGHT, single.height())
                 .putInt(KEY_FPS, single.fps())
                 .putInt(KEY_BITRATE, single.bitrate())
@@ -192,8 +265,9 @@ final class RemotePrefs {
                 .putInt(KEY_MONITOR, monitor)
                 .putInt(KEY_VOLUME, volume)
                 .putBoolean(KEY_MINI_STATS, miniStats)
-                .putBoolean(KEY_PREFER_SUBFRAMES, preferSubframes)
-                .apply();
+                .putBoolean(KEY_PREFER_SUBFRAMES, preferSubframes);
+        tuning.forEach((setting, input) -> setting.write(editor, input));
+        editor.apply();
     }
     int wifiMode() {
         if (prefs.contains(KEY_WIFI_MODE)) {

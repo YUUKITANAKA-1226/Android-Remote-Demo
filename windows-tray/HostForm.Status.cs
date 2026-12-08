@@ -51,6 +51,7 @@ internal sealed partial class HostForm
         run.Text = trayRun.Text = startingLocalHost ? "開始中…" : stopping ? "停止中…" : running ? "待ち受けを停止" : "待ち受けを開始";
         run.Enabled = trayRun.Enabled = !startingLocalHost && !stopping && !exiting && !managingService && download == null && (running || bluetooth.Checked || video.Checked);
         bool idle = !running && !startingLocalHost && !stopping && download == null;
+        saveTuning.Enabled = !startingLocalHost && !stopping && !exiting && !managingService;
         bluetooth.Enabled = video.Enabled = idle;
         addresses.Enabled = monitors.Enabled = encoders.Enabled = ffmpeg.Enabled = browse.Enabled = mutePcSpeaker.Enabled = idle && video.Checked;
         auto1080pSingleMonitor.Enabled = idle && video.Checked;
@@ -89,6 +90,7 @@ internal sealed partial class HostForm
         run.Text = trayRun.Text = snap.Stopping ? "停止中…" : running ? "待ち受けを停止" : "待ち受けを開始";
         run.Enabled = trayRun.Enabled = !busy && (running || bluetooth.Checked || video.Checked);
         bool idle = !running && !busy;
+        saveTuning.Enabled = !busy;
         bluetooth.Enabled = video.Enabled = idle;
         addresses.Enabled = monitors.Enabled = encoders.Enabled = mutePcSpeaker.Enabled = idle && video.Checked;
         auto1080pSingleMonitor.Enabled = idle && video.Checked;

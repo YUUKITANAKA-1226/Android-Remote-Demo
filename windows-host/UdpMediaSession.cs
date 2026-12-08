@@ -30,6 +30,9 @@ internal sealed class UdpMediaSession : IDisposable
     private readonly IPAddress expectedPeerAddress;
     private readonly HotspotNetwork? altHotspot;
     private readonly Action<string> log;
+    private readonly int burstPackets;
+    private readonly long paceTicks;
+    private readonly int paceThresholdShards;
     private readonly object sendGate = new();
     private readonly byte[] encryptPlain = new byte[15 + ShardPayloadBytes];
     private readonly byte[] encryptPacket = new byte[HeaderBytes + 15 + ShardPayloadBytes + TagBytes];
@@ -51,7 +54,7 @@ internal sealed class UdpMediaSession : IDisposable
     public bool IsClientReady => clientEndpoint != null || secondaryEndpoint != null;
 
     private UdpMediaSession(UdpClient udp, int localPort, byte[] sessionId, byte[] key,
-        IPAddress expectedPeerAddress, HotspotNetwork? altHotspot, Action<string> log)
+        IPAddress expectedPeerAddress, HotspotNetwork? altHotspot, Action<string> log, ServiceSettings tuning)
     {
         this.udp = udp;
         LocalPort = localPort;
@@ -62,12 +65,16 @@ internal sealed class UdpMediaSession : IDisposable
         this.expectedPeerAddress = expectedPeerAddress;
         this.altHotspot = altHotspot;
         this.log = log;
+        burstPackets = ServiceSettings.UdpBurstPacketsRange.Clamp(tuning.UdpBurstPackets);
+        int paceUs = ServiceSettings.UdpPaceUsRange.Clamp(tuning.UdpPaceUs);
+        paceTicks = Stopwatch.Frequency * paceUs / 1_000_000L;
+        paceThresholdShards = ServiceSettings.UdpPaceThresholdShardsRange.Clamp(tuning.UdpPaceThresholdShards);
         aes = new AesGcm(key, TagBytes);
         udp.Client.SendBufferSize = 1024 * 1024;
         udp.Client.ReceiveBufferSize = 256 * 1024;
     }
 
-    public static UdpMediaSession? TryCreate(IPAddress expectedPeerAddress, Action<string> log, HotspotNetwork? altHotspot = null)
+    public static UdpMediaSession? TryCreate(IPAddress expectedPeerAddress, Action<string> log, HotspotNetwork? altHotspot, ServiceSettings tuning)
     {
         if (IPAddress.IsLoopback(expectedPeerAddress) || !HostNetwork.IsLocal(expectedPeerAddress)) return null;
         if (altHotspot != null && IsInSubnet(expectedPeerAddress, altHotspot.SubnetCidr))
@@ -79,7 +86,7 @@ internal sealed class UdpMediaSession : IDisposable
             udp = new UdpClient(new IPEndPoint(IPAddress.Any, Port));
             byte[] sid = RandomNumberGenerator.GetBytes(8);
             byte[] key = RandomNumberGenerator.GetBytes(32);
-            return new UdpMediaSession(udp, Port, sid, key, expectedPeerAddress, altHotspot, log);
+            return new UdpMediaSession(udp, Port, sid, key, expectedPeerAddress, altHotspot, log, tuning);
         }
         catch (SocketException ex)
         {
@@ -218,8 +225,8 @@ internal sealed class UdpMediaSession : IDisposable
         int fecTotalBytes = numGroups * ShardPayloadBytes;
         byte[] fec = ArrayPool<byte>.Shared.Rent(fecTotalBytes);
         Array.Clear(fec, 0, fecTotalBytes);
-        bool pace = totalShards > 12;
-        int burstSize = pace ? 8 : totalPackets;
+        bool useBursts = totalShards > paceThresholdShards;
+        int burstSize = useBursts ? burstPackets : totalPackets;
         try
         {
             for (int start = 0; start < totalPackets; start += burstSize)
@@ -258,11 +265,11 @@ internal sealed class UdpMediaSession : IDisposable
                     }
                 }
 
-                if (pace && end - start == burstSize)
+                if (useBursts && end - start == burstSize)
                 {
-                    long resumeAt = Stopwatch.GetTimestamp() + Stopwatch.Frequency * 80 / 1_000_000L;
+                    long resumeAt = Stopwatch.GetTimestamp() + paceTicks;
                     await writePriority();
-                    while (Stopwatch.GetTimestamp() < resumeAt) Thread.SpinWait(16);
+                    while (paceTicks > 0 && Stopwatch.GetTimestamp() < resumeAt) Thread.SpinWait(16);
                 }
             }
             return true;

@@ -203,6 +203,7 @@ internal sealed partial class HostForm : Form
         var registered = UiBuilder.NewButton("登録済み端末");
         registered.Click += (_, _) => ShowTrustedDevices();
         UiBuilder.AddWide(clients, UiBuilder.Row(approve, reject, registered, disconnect, log));
+        AddTuningSettings(page);
     }
 
     private void AddManualField(TableLayoutPanel table, string text, Control field, Control action)

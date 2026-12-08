@@ -7,12 +7,16 @@ import android.graphics.Typeface;
 import android.text.InputType;
 import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.Toast;
 
+import java.util.EnumMap;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
+
+import io.pocketfit.remote.RemotePrefs.TuningSetting;
 
 final class SettingsDialogs {
     private final UiKit ui;
@@ -144,13 +148,39 @@ final class SettingsDialogs {
         var volume = ui.slider(panel, "音量 (%)", 0, 100, prefs.volume());
         var showMini = ui.toggle(panel, "配信中にミニ統計（FPS・遅延）を表示", currentMiniStats);
 
+        ui.sectionHeading(panel, "詳細調整", 10);
+        panel.addView(ui.label("変更は次回のストリーム接続から適用されます。", 12, UiKit.MUTED));
+        var savedTuning = prefs.raw().getAll();
+        var tuningFields = new EnumMap<TuningSetting, EditText>(TuningSetting.class);
+        for (var setting : TuningSetting.values()) {
+            String label = switch (setting) {
+                case DECODE_FIRST_WAIT_US -> "デコーダー初回待ち (µs)";
+                case DECODE_RETRY_DEADLINE_FRAMES -> "デコーダー再試行の上限 (フレーム周期の倍率)";
+                case DECODE_RETRY_MAX -> "デコーダー再試行回数 (回)";
+                case AUDIO_GAP_WAIT_MS -> "音声ギャップ待ち (ms)";
+                case AUDIO_MAX_FORWARD_PACKETS -> "音声の最大先行パケット数 (パケット)";
+                case KEYFRAME_THROTTLE_MS -> "キーフレーム要求スロットル (ms)";
+                case REORDER_GRACE_MS -> "UDP 並び替え猶予 (ms、-1 = 自動)";
+                case VIDEO_QUEUE_CAPACITY -> "映像受信キュー容量 (フレーム)";
+            };
+            String defaultValue = setting.format(setting.defaultValue);
+            ui.sectionHeading(panel, label + " ／ 既定 " + defaultValue, 6);
+            int inputType = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED;
+            if (setting.fractional) inputType |= InputType.TYPE_NUMBER_FLAG_DECIMAL;
+            var field = ui.field(panel, label, setting.format(setting.read(savedTuning)), inputType);
+            tuningFields.put(setting, field);
+            ui.action(panel, "既定に戻す", () -> field.setText(defaultValue), false);
+        }
+
         ui.menuDialog().setTitle("画質・音量・表示").setView(ui.scroll(panel)).setNegativeButton("キャンセル", null)
                 .setPositiveButton("保存", (d, w) -> {
                     captureCurrent.run();
                     boolean miniEnabled = showMini.isChecked();
                     int vol = volume.getProgress();
                     int monitor = UiKit.selectedRadioValue(monitorGroup, -1);
-                    prefs.saveQualitySettings(edits[0], edits[1], monitor, vol, miniEnabled, subframes.isChecked());
+                    var tuning = new EnumMap<TuningSetting, String>(TuningSetting.class);
+                    tuningFields.forEach((setting, field) -> tuning.put(setting, field.getText().toString()));
+                    prefs.saveQualitySettings(edits[0], edits[1], monitor, vol, miniEnabled, subframes.isChecked(), tuning);
                     onSaved.accept(miniEnabled, vol);
                 }).show();
     }

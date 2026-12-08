@@ -11,7 +11,8 @@ public sealed record HostOptions(IPAddress? Address, string Ffmpeg, string Encod
     string? MonitorId = null, bool MutePcSpeaker = false, bool ListenAllLocal = false,
     string? DataDirectory = null, bool UseMachineKeySet = false, bool EnableUsbAdb = true,
     bool AllowSecureDesktop = false, bool Auto1080pSingleMonitor = false,
-    Func<(string Ssid, string Passphrase)?>? HotspotCredentialsProvider = null);
+    Func<(string Ssid, string Passphrase)?>? HotspotCredentialsProvider = null,
+    Func<ServiceSettings>? SessionSettingsProvider = null);
 public sealed record VideoListener(IPAddress Address, int Port, string Fingerprint);
 public sealed record HostApproval(Guid Id, string Device, bool RegistersDevice, string? ConfirmationCode = null);
 public sealed record HostStatus(VideoListener? Video, string? Pin, HostApproval? Approval, string? StreamingClient,
@@ -24,12 +25,15 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
     private readonly HostState streaming = new(log);
     private readonly TrustedDevices devices = trustedDevices ?? new(options.DataDirectory ?? HostNetwork.DataDirectory);
     private readonly object trustGate = new();
+    private static readonly ServiceSettings DefaultSessionSettings = new();
     private readonly SharedVirtualGamepad sharedGamepad = new(log);
     private readonly Lazy<Task<bool>> hevcAvailable = new(() => VideoCapture.SupportsHevcAsync(options.Ffmpeg));
     private readonly Lazy<Task<bool>> av1Available = new(() => VideoCapture.SupportsAv1Async(options.Ffmpeg));
     private volatile RfcommHost? rfcomm;
     private volatile VideoListener? video;
     private volatile UsbAdbBridge? usbBridge;
+
+    private ServiceSettings GetSessionSettings() => options.SessionSettingsProvider?.Invoke() ?? DefaultSessionSettings;
 
     public HostStatus Status => streaming.GetStatus(video, rfcomm?.Listening == true, rfcomm?.ClientMode, usbBridge?.ConnectedCount ?? 0);
 
@@ -65,7 +69,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
         if (options.Address == null && !options.Bluetooth) throw new InvalidOperationException("Select a host function to start.");
         WindowsInput.EnableDpiAwareness();
         using var shutdown = CancellationTokenSource.CreateLinkedTokenSource(stop);
-        using var bluetooth = options.Bluetooth ? RfcommHost.TryStart(sharedGamepad, log, options.AllowSecureDesktop) : null;
+        using var bluetooth = options.Bluetooth ? RfcommHost.TryStart(sharedGamepad, log, options.AllowSecureDesktop, GetSessionSettings) : null;
         rfcomm = bluetooth;
         var bluetoothTask = bluetooth?.Run(shutdown.Token) ?? Task.CompletedTask;
         try
@@ -206,13 +210,14 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                     var altHotspot = !isUsb && hello.PreferUdp && hello.PreferDualUdp
                         ? FirewallSetup.FindActiveMobileHotspot()
                         : null;
+                    var tuning = GetSessionSettings();
                     using var udpMedia = !isUsb && hello.PreferUdp
-                        ? UdpMediaSession.TryCreate(peer.Address, log, altHotspot)
+                        ? UdpMediaSession.TryCreate(peer.Address, log, altHotspot, tuning)
                         : null;
                     var sessionConfig = new RemoteSessionConfig(
                         options.Ffmpeg, options.Encoder, selectedMonitor, monitorBounds, size,
                         hello.Fps, hello.Bitrate, options.MutePcSpeaker, isUsb,
-                        monitorCount, activeMonitorIndex, options.AllowSecureDesktop, codec,
+                        tuning, monitorCount, activeMonitorIndex, options.AllowSecureDesktop, codec,
                         hello.AdaptiveBitrate, hello.PreferOpus, hello.SupportsRumble, hello.PreferSubframes);
                     await using var stream = new RemoteSession(ssl, sessionConfig, sharedGamepad, log, udpMedia);
                     streaming.SetStreamingClient(isUsb ? $"{hello.Name} (USB-C)" : device);

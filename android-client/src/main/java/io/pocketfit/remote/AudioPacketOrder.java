@@ -5,8 +5,8 @@ import java.util.function.Consumer;
 
 // Called under StreamAudio's playback queue lock. Java int subtraction compares nearby sequences across wrap.
 final class AudioPacketOrder {
-    private static final int MAX_FORWARD_PACKETS = 3;
-    private static final long GAP_WAIT_MS = 4;
+    private final int maxForwardPackets;
+    private final int gapWaitMs;
     private final HashMap<Integer, byte[]> ahead = new HashMap<>(4);
     private final Consumer<byte[]> play;
     private boolean started;
@@ -15,7 +15,11 @@ final class AudioPacketOrder {
     private long audioGapWaits;
     private long audioGapTimeouts;
 
-    AudioPacketOrder(Consumer<byte[]> play) { this.play = play; }
+    AudioPacketOrder(Consumer<byte[]> play, int maxForwardPackets, int gapWaitMs) {
+        this.play = play;
+        this.maxForwardPackets = maxForwardPackets;
+        this.gapWaitMs = gapWaitMs;
+    }
 
     void offer(int sequence, byte[] packet, long now) {
         expire(now);
@@ -25,13 +29,13 @@ final class AudioPacketOrder {
         }
         int distance = sequence - next;
         if (distance < 0) return;
-        if (distance > MAX_FORWARD_PACKETS) {
+        if (distance > maxForwardPackets || (distance > 0 && gapWaitMs == 0)) {
             flush();
             next = sequence;
         } else if (distance > 0) {
             ahead.putIfAbsent(sequence, packet);
             if (deadline == 0) {
-                deadline = now + GAP_WAIT_MS;
+                deadline = now + gapWaitMs;
                 audioGapWaits++;
             }
             return;
@@ -65,7 +69,7 @@ final class AudioPacketOrder {
 
     private void flush() {
         int start = next;
-        for (int i = 0; i <= MAX_FORWARD_PACKETS && !ahead.isEmpty(); i++) {
+        for (int i = 0; i <= maxForwardPackets && !ahead.isEmpty(); i++) {
             int sequence = start + i;
             byte[] packet = ahead.remove(sequence);
             if (packet == null) continue;

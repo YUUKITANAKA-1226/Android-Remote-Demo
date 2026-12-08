@@ -48,7 +48,7 @@ final class StreamAudio implements AutoCloseable {
     private final MediaCodec opusDecoder;
     private final MediaCodec.BufferInfo opusInfo = new MediaCodec.BufferInfo();
     private final ArrayDeque<byte[]> pending = new ArrayDeque<>();
-    private final AudioPacketOrder udpOrder = new AudioPacketOrder(this::addPending);
+    private final AudioPacketOrder udpOrder;
     private final int maxPending;
     private final int startBytes;
     private final int targetBufferMs;
@@ -83,7 +83,7 @@ final class StreamAudio implements AutoCloseable {
         return Build.VERSION.SDK_INT >= 29;
     }
 
-    static StreamAudio open(int rate, int requestedStartMs, boolean opus) {
+    static StreamAudio open(int rate, int requestedStartMs, boolean opus, RemotePrefs.StreamTuning tuning) {
         int startMs = clampBufferMs(requestedStartMs);
         // Keep AudioTrack ring buffer roomy to absorb Wi-Fi jitter and OS scheduling hiccups;
         // on API 31+ setStartThresholdInFrames preserves the requested startMs latency.
@@ -110,7 +110,7 @@ final class StreamAudio implements AutoCloseable {
             Log.i(TAG, "Audio configured: codec=" + (opus ? "Opus" : "PCM") + ", target=" + startMs
                     + " ms, start=" + startFrames + " frames, capacity=" + track.getBufferSizeInFrames()
                     + " frames, queue=" + maxPendingBlocks);
-            return new StreamAudio(track, decoder, maxPendingBlocks, startFrames * FRAME_BYTES, startMs, rate, opus);
+            return new StreamAudio(track, decoder, maxPendingBlocks, startFrames * FRAME_BYTES, startMs, rate, opus, tuning);
         } catch (IOException | RuntimeException error) {
             if (decoder != null) try { decoder.release(); } catch (RuntimeException ignored) { }
             if (track != null) track.release();
@@ -142,7 +142,8 @@ final class StreamAudio implements AutoCloseable {
         return codec;
     }
 
-    private StreamAudio(AudioTrack track, MediaCodec opusDecoder, int maxPending, int startBytes, int targetBufferMs, int baseSampleRate, boolean opus) {
+    private StreamAudio(AudioTrack track, MediaCodec opusDecoder, int maxPending, int startBytes,
+                        int targetBufferMs, int baseSampleRate, boolean opus, RemotePrefs.StreamTuning tuning) {
         this.track = track;
         this.opusDecoder = opusDecoder;
         this.maxPending = maxPending;
@@ -151,6 +152,7 @@ final class StreamAudio implements AutoCloseable {
         this.baseSampleRate = baseSampleRate;
         this.currentSampleRate = baseSampleRate;
         this.opus = opus;
+        udpOrder = new AudioPacketOrder(this::addPending, tuning.audioMaxForwardPackets(), tuning.audioGapWaitMs());
         writer = new Thread(this::play, "PocketFit audio output");
         writer.start();
     }

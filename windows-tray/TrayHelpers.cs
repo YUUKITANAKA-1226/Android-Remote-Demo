@@ -21,6 +21,7 @@ internal static class TrayIpcCli
     public const string SetupViiper = "setup-viiper";
     public const string NewPin = "new-pin";
     public const string Start = "start";
+    public const string UpdateSettings = "update-settings";
 }
 
 internal sealed class LogRingBuffer(int capacity = 120)
