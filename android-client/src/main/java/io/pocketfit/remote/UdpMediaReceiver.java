@@ -248,6 +248,7 @@ final class UdpMediaReceiver implements AutoCloseable {
                 }
 
                 long arrivedAt = SystemClock.elapsedRealtime();
+                int kind = plainBuf[0] & 0xFF;
                 synchronized (frameLock) {
                     if (isCounterOldOrSeenLocked(counter)) {
                         if (secondary) noteSecondaryActive(arrivedAt, targetHost, loggedSecondaryActive);
@@ -268,18 +269,21 @@ final class UdpMediaReceiver implements AutoCloseable {
                     }
                     receivedBytes.addAndGet(packetLen);
 
-                    int kind = plainBuf[0] & 0xFF;
                     try {
-                        if (kind == KIND_AUDIO) {
-                            handleAudio(plainBuf, plainLen);
-                        } else if (kind == KIND_VIDEO_DATA || kind == KIND_VIDEO_FEC) {
+                        if (kind == KIND_VIDEO_DATA || kind == KIND_VIDEO_FEC) {
                             handleVideo(kind, plainBuf, plainLen, arrivedAt);
                         }
                     } catch (IOException mediaError) {
-                        if (!closed) {
-                            Log.w(TAG, "UDP media pipeline failed", mediaError);
-                            if (onFatalError != null) onFatalError.accept(mediaError);
-                        }
+                        reportMediaError(mediaError);
+                        break;
+                    }
+                }
+
+                if (kind == KIND_AUDIO) {
+                    try {
+                        handleAudio(plainBuf, plainLen);
+                    } catch (IOException mediaError) {
+                        reportMediaError(mediaError);
                         break;
                     }
                 }
@@ -291,6 +295,13 @@ final class UdpMediaReceiver implements AutoCloseable {
         } finally {
             if (secondary) secondarySocket = null;
             else socket = null;
+        }
+    }
+
+    private void reportMediaError(IOException mediaError) {
+        if (!closed) {
+            Log.w(TAG, "UDP media pipeline failed", mediaError);
+            if (onFatalError != null) onFatalError.accept(mediaError);
         }
     }
 
