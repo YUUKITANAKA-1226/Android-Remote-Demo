@@ -89,7 +89,6 @@ final class UdpMediaReceiver implements AutoCloseable {
     private long lastReportedFecRecovered;
     private final long[] seenHostCounters = new long[REPLAY_WINDOW];
     private final TreeMap<Long, VideoFrame> activeFrames = new TreeMap<>();
-    private final byte[] audioScratch = new byte[4096];
     private volatile DatagramSocket socket;
     private volatile DatagramSocket secondarySocket;
     private volatile boolean closed;
@@ -101,7 +100,6 @@ final class UdpMediaReceiver implements AutoCloseable {
     private long clientCounter;
     private long secondaryClientCounter;
     private long maxHostCounter;
-    private long lastAudioSeq = -1;
     private long lastDeliveredFrameId = 0;
     private byte[] assembledFrame = new byte[256 * 1024];
 
@@ -337,13 +335,8 @@ final class UdpMediaReceiver implements AutoCloseable {
 
     private void handleAudio(byte[] plain, int plainLen) throws IOException {
         if (plainLen <= AUDIO_HEADER_BYTES) return;
-        long seq = readBe32(plain, 1);
-        if (lastAudioSeq >= 0 && seq <= lastAudioSeq && (lastAudioSeq - seq) < 0x8000_0000L) return;
-        lastAudioSeq = seq;
-        int audioLen = plainLen - AUDIO_HEADER_BYTES;
-        if (audioLen > audioScratch.length) return;
-        System.arraycopy(plain, AUDIO_HEADER_BYTES, audioScratch, 0, audioLen);
-        media.audio(audioScratch, audioLen, volumeSupplier.get());
+        media.udpAudio((int) readBe32(plain, 1), plain, AUDIO_HEADER_BYTES,
+                plainLen - AUDIO_HEADER_BYTES, volumeSupplier.get());
     }
 
     private void handleVideo(int kind, byte[] plain, int plainLen, long now) throws IOException {
