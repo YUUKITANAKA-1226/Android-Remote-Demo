@@ -368,7 +368,7 @@ final class RemotePrefs {
     private static String formatProfileLine(String label, QualityProfile p, boolean dual) {
         String codec = StreamMedia.codecName(p.videoCodec()) + (p.videoCodec() == StreamMedia.CODEC_H264 ? "" : "優先");
         String audioTag = p.preferOpus() ? "Opus" : "PCM";
-        String udpTag = dual || p.preferUdp() ? "/UDP" : "";
+        String udpTag = dual ? "/UDP×2・FEC分離" : (p.preferUdp() ? "/UDP" : "");
         String abrTag = p.adaptiveBitrate() ? " ABR" : "";
         return label + ": " + p.height() + "p / " + p.fps() + " FPS / " + p.bitrate() + " Mbps"
                 + " · " + codec + " · " + audioTag + udpTag + abrTag + " " + p.audioBufferMs() + "ms";

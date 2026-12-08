@@ -44,6 +44,8 @@ internal sealed class UdpMediaSession : IDisposable
 
     private volatile PeerPath? primaryPath;
     private volatile PeerPath? secondaryPath;
+    private bool primaryTimeoutLogged;
+    private bool secondaryTimeoutLogged;
     private ulong sendCounter;
     private ulong maxPrimaryClientCounter;
     private ulong maxSecondaryClientCounter;
@@ -295,8 +297,28 @@ internal sealed class UdpMediaSession : IDisposable
         long now = Environment.TickCount64;
         var primary = primaryPath;
         var secondary = secondaryPath;
-        return (primary != null && (!FecSplit || primary.IsFresh(now)) ? primary.Endpoint : null,
-                secondary?.IsFresh(now) == true ? secondary.Endpoint : null);
+        bool primaryFresh = primary != null && (!FecSplit || primary.IsFresh(now));
+        bool secondaryFresh = secondary?.IsFresh(now) == true;
+        if (FecSplit && primary != null && !primaryFresh && !primaryTimeoutLogged)
+        {
+            primaryTimeoutLogged = true;
+            log("UDP media primary path timed out; continuing on secondary.");
+        }
+        else if (primaryFresh)
+        {
+            primaryTimeoutLogged = false;
+        }
+        if (secondary != null && !secondaryFresh && !secondaryTimeoutLogged)
+        {
+            secondaryTimeoutLogged = true;
+            log("UDP media secondary hotspot path timed out; continuing on primary.");
+        }
+        else if (secondaryFresh)
+        {
+            secondaryTimeoutLogged = false;
+        }
+        return (primaryFresh ? primary!.Endpoint : null,
+                secondaryFresh ? secondary!.Endpoint : null);
     }
 
     private bool SendEncryptedLocked(IPEndPoint? first, IPEndPoint? second, int plainLen, bool fallbackOnly = false)
