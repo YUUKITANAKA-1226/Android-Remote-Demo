@@ -104,8 +104,7 @@ public final class HidService extends Service {
                 connected = device;
                 connecting = null;
                 pairing = false;
-                getSharedPreferences(RemotePrefs.PREFS_NAME, MODE_PRIVATE)
-                        .edit().putString(RemotePrefs.KEY_BLUETOOTH_PC, target).apply();
+                new RemotePrefs(HidService.this).setBluetoothPc(target);
                 release();
                 status("Bluetooth 接続済み · " + name(device));
                 Log.i(TAG, "HID connected");

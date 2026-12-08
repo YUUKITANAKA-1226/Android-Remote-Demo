@@ -5,22 +5,68 @@ import android.content.ClipData;
 import android.content.ClipboardManager;
 import android.graphics.Typeface;
 import android.text.InputType;
-import android.view.View;
 import android.widget.Button;
+import android.widget.EditText;
 import android.widget.LinearLayout;
 import android.widget.SeekBar;
 import android.widget.Toast;
 
+import java.util.EnumMap;
 import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 
+import io.pocketfit.remote.RemotePrefs.TuningSetting;
+
 final class SettingsDialogs {
+    interface ConnectionToolsCallbacks {
+        void onApplyIp(String ip);
+        void onOpenSavedHosts();
+        void onOpenManualPair();
+        void onOpenHotspotConfig();
+        void onBluetoothOsPair();
+        void onBluetoothChoosePc();
+        void onBluetoothRegisterPc();
+        void onBluetoothDisconnect();
+    }
+
     private final UiKit ui;
     private final RemotePrefs prefs;
 
     SettingsDialogs(UiKit ui, RemotePrefs prefs) {
         this.ui = ui;
         this.prefs = prefs;
+    }
+
+    void showConnectionTools(String currentIp, boolean showRegisterRfcomm, ConnectionToolsCallbacks cb) {
+        var panel = ui.dialogPanel();
+        ui.sectionHeading(panel, "接続先 PC（手動設定）", 0);
+        panel.addView(ui.label("通常はホーム画面の自動検出だけで接続できます。自動検出できない場合や手動設定したい場合に使います。", 12, UiKit.MUTED));
+        var ipField = ui.field(panel, "PCのIPv4アドレス", currentIp == null ? "" : currentIp,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+
+        var row1 = ui.actions(panel);
+        ui.action(row1, "保存済みPC", cb::onOpenSavedHosts, false);
+        ui.action(row1, "手動設定（指紋・PIN）", cb::onOpenManualPair, false);
+
+        var row2 = ui.actions(panel);
+        ui.action(row2, "HS設定（ホットスポット）", cb::onOpenHotspotConfig, false);
+
+        ui.sectionHeading(panel, "Bluetooth 入力管理", 10);
+        panel.addView(ui.label("RFCOMM / BT HID のペアリングや接続先PCを切り替えたい場合に使います。", 12, UiKit.MUTED));
+        var btRow1 = ui.actions(panel);
+        ui.action(btRow1, "OSペアリング", cb::onBluetoothOsPair, false);
+        ui.action(btRow1, "PCを選択・再接続", cb::onBluetoothChoosePc, true);
+
+        var btRow2 = ui.actions(panel);
+        if (showRegisterRfcomm) {
+            ui.action(btRow2, "ペアリング済みPCを登録", cb::onBluetoothRegisterPc, false);
+        }
+        ui.action(btRow2, "Bluetooth切断", cb::onBluetoothDisconnect, false);
+
+        ui.menuDialog().setTitle("接続詳細・Bluetooth管理").setView(ui.scroll(panel))
+                .setNegativeButton("閉じる", null)
+                .setPositiveButton("IPを適用", (d, w) -> cb.onApplyIp(UiKit.normalized(ipField).trim()))
+                .show();
     }
 
     void showSavedHosts(Consumer<String> onSelected) {
@@ -54,40 +100,42 @@ final class SettingsDialogs {
         var panel = ui.dialogPanel();
         final RemotePrefs.QualityProfile[] edits = { prefs.singleProfile(), prefs.dualProfile() };
         final int[] activeTab = { openDualTab ? 1 : 0 };
+        final Integer[] presetMaxRefresh = { null };
+        final Boolean[] presetUseAAudio = { null };
 
         ui.sectionHeading(panel, "編集する回線プロファイル", 0);
         var profileGroup = ui.radioChoices(panel, activeTab[0],
                 new int[] {0, 1}, new String[] {"1回線（通常/HS/USB）", "2回線（UDP×2）"});
         var profileHint = ui.label("", 12, UiKit.MUTED);
         panel.addView(profileHint);
-        Button resetDualBtn = ui.action(panel, "2回線の推奨設定を適用（1080p / 90 FPS / 30 Mbps / 35ms / ABR OFF）", () -> { }, false);
+        Button actionGameBtn = ui.action(panel, "アクションゲーム向けを適用（1080p / 90 FPS / 35 Mbps / PCM5 / 25ms / FPS同期）", () -> { }, true);
+        Button ultraLowBtn = ui.action(panel, "超低遅延・音ゲー向けを適用（1080p / 90 FPS / 30 Mbps / PCM5 / 18ms / 最大Hz）", () -> { }, false);
+        Button resetProfileBtn = ui.action(panel, "安定推奨を適用（1080p / 90 FPS / 30 Mbps / Opus5 / 35ms / ABR OFF）", () -> { }, false);
 
         RemotePrefs.QualityProfile initial = edits[activeTab[0]];
-        panel.addView(ui.label("音声バッファ（遅延 ↔ 音切れ耐性）", 14, UiKit.TEXT));
+        ui.sectionHeading(panel, "音声バッファ（遅延 ↔ 音切れ耐性）", 8);
         var presetRow = new LinearLayout(ui.context());
         presetRow.setOrientation(LinearLayout.HORIZONTAL);
         panel.addView(presetRow);
         SeekBar audioBuf = ui.slider(panel, "開始バッファ (ms)", StreamAudio.MIN_BUFFER_MS, StreamAudio.MAX_BUFFER_MS, initial.audioBufferMs());
-        ui.action(presetRow, "映像優先 35ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_VIDEO_PRIORITY_MS), false);
-        ui.action(presetRow, "バランス 60ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_BALANCED_MS), false);
-        ui.action(presetRow, "音声優先 100ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_AUDIO_PRIORITY_MS), false);
-        panel.addView(ui.label("小さいほど音の遅延が減り映像と揃います。音切れが出る場合は統計の「切」を見ながら少しずつ上げてください。", 12, UiKit.MUTED));
+        ui.action(presetRow, "超低 18ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_ULTRA_LOW_MS), false);
+        ui.action(presetRow, "映像 35ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_VIDEO_PRIORITY_MS), false);
+        ui.action(presetRow, "標準 60ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_BALANCED_MS), false);
+        ui.action(presetRow, "音声 100ms", () -> audioBuf.setProgress(StreamAudio.DEFAULT_AUDIO_PRIORITY_MS), false);
+        panel.addView(ui.label("小さいほど音の遅延が減ります（最小 5ms）。統計の「切」を見ながら音切れ 0 の最小値に合わせてください。", 12, UiKit.MUTED));
 
-        ui.sectionHeading(panel, "解像度", 8);
+        ui.sectionHeading(panel, "解像度・FPS・ビットレート", 8);
         var resGroup = ui.radioChoices(panel, initial.height(),
                 new int[] {720, 1080, 1440}, new String[] {"720p", "1080p", "1440p"});
-        panel.addView(ui.label("1440pは2560×1440モニターでCPU縮小を省くゼロコピー配信になり低遅延です。", 12, UiKit.MUTED));
-
-        ui.sectionHeading(panel, "フレームレート (FPS)", 6);
         var fpsGroup = ui.radioChoices(panel, initial.fps(),
                 new int[] {30, 60, 90, 120}, new String[] {"30", "60", "90", "120"});
         var rate = ui.slider(panel, "ビットレート (Mbps)", 10, 50, Math.min(50, initial.bitrate()));
 
-        ui.sectionHeading(panel, "映像コーデック（非対応時は自動フォールバック）", 6);
+        ui.sectionHeading(panel, "映像・音声方式", 6);
         var codecGroup = ui.radioChoices(panel, initial.videoCodec(),
                 new int[] {StreamMedia.CODEC_AV1, StreamMedia.CODEC_HEVC, StreamMedia.CODEC_H264},
                 new String[] {"AV1優先", "HEVC優先", "H.264"});
-        var opus = ui.toggle(panel, "Opus 音声圧縮（Wi-Fi 帯域節約・UDP×2 音声対応）", initial.preferOpus());
+        var opus = ui.toggle(panel, "Opus 5ms 音声圧縮（OFF＝5ms 非圧縮 PCM / UDP×2 対応で最低遅延）", initial.preferOpus());
         var udp = ui.toggle(panel, "Wi-Fi 低遅延 UDP 転送（FEC パケット補正）", initial.preferUdp());
         var adaptive = ui.toggle(panel, "回線に合わせてビットレートを調整（ABR）", initial.adaptiveBitrate());
 
@@ -118,15 +166,27 @@ final class SettingsDialogs {
             udp.setChecked(isDual || p.preferUdp());
             udp.setEnabled(!isDual);
             adaptive.setChecked(p.adaptiveBitrate());
-            resetDualBtn.setVisibility(isDual ? View.VISIBLE : View.GONE);
+            actionGameBtn.setText(isDual
+                    ? "アクションゲーム向けを適用（1080p / 90 FPS / 35 Mbps / PCM5 / 25ms / FPS同期）"
+                    : "アクションゲーム向けを適用（1080p / 60 FPS / 25 Mbps / Opus5 / 35ms / FPS同期）");
+            ultraLowBtn.setText(isDual
+                    ? "超低遅延・音ゲー向けを適用（1080p / 90 FPS / 30 Mbps / PCM5 / 18ms / 最大Hz）"
+                    : "超低遅延・音ゲー向けを適用（1080p / 90 FPS / 30 Mbps / PCM5 / 18ms / 最大Hz）");
+            resetProfileBtn.setText(isDual
+                    ? "2回線の安定推奨を適用（1080p / 90 FPS / 30 Mbps / Opus5 / 35ms / ABR OFF）"
+                    : "1回線の標準設定を適用（1080p / 60 FPS / 20 Mbps / Opus5 / 35ms / ABR OFF）");
             profileHint.setText(isDual
                     ? "2回線（UDP×2）接続時に使われる設定です。UDP は常に有効で、固定ビットレート（ABR OFF）が安定します。"
                     : "通常Wi-Fi・ホットスポット単体・USB接続時に使われる設定です。");
         };
 
-        resetDualBtn.setOnClickListener(v -> {
-            edits[1] = RemotePrefs.recommendedDualProfile();
+        resetProfileBtn.setOnClickListener(v -> {
+            int idx = activeTab[0];
+            edits[idx] = idx == 1 ? RemotePrefs.recommendedDualProfile() : RemotePrefs.recommendedSingleProfile();
+            presetMaxRefresh[0] = 0;
+            presetUseAAudio[0] = true;
             loadActive.run();
+            Toast.makeText(ui.context(), "安定推奨プリセットを適用しました（下の「保存」で確定）", Toast.LENGTH_SHORT).show();
         });
         profileGroup.setOnCheckedChangeListener((group, checkedId) -> {
             captureCurrent.run();
@@ -136,22 +196,90 @@ final class SettingsDialogs {
         loadActive.run();
 
         ui.sectionHeading(panel, "共通設定（全モード共通）", 10);
-        var subframes = ui.toggle(panel, "サブフレーム転送（試験的）", prefs.preferSubframes());
-        panel.addView(ui.label("対応する NVIDIA NVENC ホストで H.264 / HEVC / AV1 の先行送信を行います（非対応時は自動切替）。", 12, UiKit.MUTED));
+        var subframes = ui.toggle(panel, "サブフレーム転送（NVIDIA NVENC 低遅延）", prefs.preferSubframes());
         ui.sectionHeading(panel, "配信モニター", 4);
         var monitorGroup = ui.radioChoices(panel, prefs.monitor(),
                 new int[] {-1, 0, 1}, new String[] {"PC設定", "モニター1", "モニター2"});
         var volume = ui.slider(panel, "音量 (%)", 0, 100, prefs.volume());
         var showMini = ui.toggle(panel, "配信中にミニ統計（FPS・遅延）を表示", currentMiniStats);
+        ui.action(panel, "詳細チューニング（開発者向け）を開く…", this::showAdvancedTuning, false);
 
-        ui.menuDialog().setTitle("画質・音量・表示").setView(ui.scroll(panel)).setNegativeButton("キャンセル", null)
+        actionGameBtn.setOnClickListener(v -> {
+            int idx = activeTab[0];
+            edits[idx] = RemotePrefs.actionGameProfile(idx == 1);
+            subframes.setChecked(true);
+            presetMaxRefresh[0] = 0;
+            presetUseAAudio[0] = true;
+            loadActive.run();
+            Toast.makeText(ui.context(), "アクションゲーム向け（滑らかFPS同期・AAudio）を適用しました（下の「保存」で確定）", Toast.LENGTH_SHORT).show();
+        });
+
+        ultraLowBtn.setOnClickListener(v -> {
+            int idx = activeTab[0];
+            edits[idx] = RemotePrefs.ultraLowLatencyProfile();
+            subframes.setChecked(true);
+            presetMaxRefresh[0] = 1;
+            presetUseAAudio[0] = true;
+            loadActive.run();
+            Toast.makeText(ui.context(), "超低遅延・音ゲー向け（最大Hz固定・AAudio）を適用しました（下の「保存」で確定）", Toast.LENGTH_SHORT).show();
+        });
+
+        ui.menuDialog().setTitle("画質・プリセット・音声").setView(ui.scroll(panel)).setNegativeButton("キャンセル", null)
                 .setPositiveButton("保存", (d, w) -> {
                     captureCurrent.run();
                     boolean miniEnabled = showMini.isChecked();
                     int vol = volume.getProgress();
                     int monitor = UiKit.selectedRadioValue(monitorGroup, -1);
-                    prefs.saveQualitySettings(edits[0], edits[1], monitor, vol, miniEnabled, subframes.isChecked());
+                    EnumMap<TuningSetting, String> tuning = null;
+                    if (presetMaxRefresh[0] != null || presetUseAAudio[0] != null) {
+                        tuning = new EnumMap<>(TuningSetting.class);
+                        if (presetMaxRefresh[0] != null) tuning.put(TuningSetting.MAX_REFRESH_RATE, String.valueOf(presetMaxRefresh[0]));
+                        if (presetUseAAudio[0] != null) tuning.put(TuningSetting.USE_AAUDIO, presetUseAAudio[0] ? "1" : "0");
+                    }
+                    prefs.saveQualitySettings(edits[0], edits[1], monitor, vol, miniEnabled, subframes.isChecked(), tuning);
                     onSaved.accept(miniEnabled, vol);
+                }).show();
+    }
+
+    void showAdvancedTuning() {
+        var panel = ui.dialogPanel();
+        panel.addView(ui.label("通常は既定値のままで問題ありません。変更は次回のストリーム接続から適用されます。", 12, UiKit.MUTED));
+        var savedTuning = prefs.raw().getAll();
+        var tuningFields = new EnumMap<TuningSetting, EditText>(TuningSetting.class);
+        for (var setting : TuningSetting.values()) {
+            String label = switch (setting) {
+                case DECODE_FIRST_WAIT_US -> "デコーダー初回待ち (µs)";
+                case DECODE_RETRY_DEADLINE_FRAMES -> "デコーダー再試行の上限 (フレーム周期の倍率)";
+                case DECODE_RETRY_MAX -> "デコーダー再試行回数 (回)";
+                case AUDIO_GAP_WAIT_MS -> "音声ギャップ待ち (ms)";
+                case AUDIO_MAX_FORWARD_PACKETS -> "音声の最大先行パケット数 (パケット)";
+                case KEYFRAME_THROTTLE_MS -> "キーフレーム要求スロットル (ms)";
+                case REORDER_GRACE_MS -> "UDP 並び替え猶予 (ms、-1 = 自動)";
+                case VIDEO_QUEUE_CAPACITY -> "映像受信キュー容量 (フレーム)";
+                case MAX_REFRESH_RATE -> "画面リフレッシュレート最大固定 (0=配信FPS, 1=最大Hz)";
+                case USE_AAUDIO -> "AAudio 排他低遅延出力 (0=AudioTrack, 1=AAudio)";
+            };
+            String defaultValue = setting.format(setting.defaultValue);
+            ui.sectionHeading(panel, label + " ／ 既定 " + defaultValue, 6);
+            int inputType = InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_FLAG_SIGNED;
+            if (setting.fractional) inputType |= InputType.TYPE_NUMBER_FLAG_DECIMAL;
+            var field = ui.field(panel, label, setting.format(setting.read(savedTuning)), inputType);
+            tuningFields.put(setting, field);
+            ui.action(panel, "既定に戻す", () -> field.setText(defaultValue), false);
+        }
+        ui.menuDialog().setTitle("詳細調整（開発者向け）").setView(ui.scroll(panel))
+                .setNegativeButton("キャンセル", null)
+                .setNeutralButton("すべて既定に戻す", (d, w) -> {
+                    var defaults = new EnumMap<TuningSetting, String>(TuningSetting.class);
+                    for (var s : TuningSetting.values()) defaults.put(s, s.format(s.defaultValue));
+                    prefs.saveTuningSettings(defaults);
+                    Toast.makeText(ui.context(), "詳細調整をすべて既定に戻しました", Toast.LENGTH_SHORT).show();
+                })
+                .setPositiveButton("保存", (d, w) -> {
+                    var tuning = new EnumMap<TuningSetting, String>(TuningSetting.class);
+                    tuningFields.forEach((setting, field) -> tuning.put(setting, field.getText().toString()));
+                    prefs.saveTuningSettings(tuning);
+                    Toast.makeText(ui.context(), "詳細調整を保存しました", Toast.LENGTH_SHORT).show();
                 }).show();
     }
 

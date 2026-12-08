@@ -19,8 +19,7 @@ final class StreamMedia implements AutoCloseable {
     static final int CODEC_HEVC = 1;
     static final int CODEC_AV1 = 2;
 
-    private static final int VIDEO_QUEUE_CAPACITY = 2;
-    private static final int VIDEO_POOL_CAPACITY = VIDEO_QUEUE_CAPACITY + 1;
+    private static final int DECODE_RETRY_WAIT_US = 2_000;
     private static final int INITIAL_SLOT_BYTES = 128 * 1024;
 
     private static final class FrameSlot {
@@ -52,8 +51,12 @@ final class StreamMedia implements AutoCloseable {
     private final Object ingestLock = new Object();
     private final Object queueLock = new Object();
     private final Object decoderLock = new Object();
-    private final ArrayDeque<FrameSlot> pendingFrames = new ArrayDeque<>(VIDEO_QUEUE_CAPACITY);
-    private final ArrayDeque<FrameSlot> freeSlots = new ArrayDeque<>(VIDEO_POOL_CAPACITY);
+    private final RemotePrefs.StreamTuning tuning;
+    private final long decodeRetryDeadlineNs;
+    private final int videoQueueCapacity;
+    private final int videoPoolCapacity;
+    private final ArrayDeque<FrameSlot> pendingFrames;
+    private final ArrayDeque<FrameSlot> freeSlots;
     private final Thread feeder;
     private MediaCodec decoder;
     private Thread renderer;
@@ -72,7 +75,8 @@ final class StreamMedia implements AutoCloseable {
     private long maxDequeueUs;
 
     StreamMedia(int width, int height, int fps, Surface surface, int rate, int audioBufferMs,
-                int codec, String explicitDecoderName, boolean opus, boolean acceptSubframes,
+                int codec, String explicitDecoderName, boolean opus, boolean udpPcm, int audioPacketMs,
+                boolean acceptSubframes, RemotePrefs.StreamTuning tuning,
                 Runnable onKeyframeNeeded, Consumer<IOException> onFatalError) {
         this.width = width;
         this.height = height;
@@ -84,8 +88,14 @@ final class StreamMedia implements AutoCloseable {
         this.onFatalError = onFatalError;
         this.stats = new StreamStats(width, height, fps, codec);
         subframes = acceptSubframes ? new H264Subframes() : null;
-        audio = rate == 0 ? null : StreamAudio.open(rate, audioBufferMs, opus);
-        for (int i = 0; i < VIDEO_POOL_CAPACITY; i++) freeSlots.addLast(new FrameSlot());
+        this.tuning = tuning;
+        decodeRetryDeadlineNs = (long) (1_000_000_000L * tuning.decodeRetryDeadlineFrames() / fps);
+        videoQueueCapacity = tuning.videoQueueCapacity();
+        videoPoolCapacity = videoQueueCapacity + 1;
+        pendingFrames = new ArrayDeque<>(videoQueueCapacity);
+        freeSlots = new ArrayDeque<>(videoPoolCapacity);
+        audio = rate == 0 ? null : StreamAudio.open(rate, audioBufferMs, opus, udpPcm, audioPacketMs, tuning);
+        for (int i = 0; i < videoPoolCapacity; i++) freeSlots.addLast(new FrameSlot());
         feeder = new Thread(this::feedLoop, "PocketFit video input");
         feeder.setPriority(Thread.MAX_PRIORITY - 1);
         feeder.start();
@@ -136,7 +146,7 @@ final class StreamMedia implements AutoCloseable {
     }
 
     private void returnSlotLocked(FrameSlot slot) {
-        if (freeSlots.size() < VIDEO_POOL_CAPACITY) freeSlots.addLast(slot);
+        if (freeSlots.size() < videoPoolCapacity) freeSlots.addLast(slot);
     }
 
     void noteAbrRateChange() {
@@ -183,7 +193,7 @@ final class StreamMedia implements AutoCloseable {
     private boolean enqueuePicture(byte[] packet, int length) {
         synchronized (queueLock) {
             if (closed) return false;
-            if (pendingFrames.size() >= VIDEO_QUEUE_CAPACITY) {
+            if (pendingFrames.size() >= videoQueueCapacity) {
                 queueOverflows++;
                 lossGeneration++;
                 while (!pendingFrames.isEmpty()) {
@@ -249,7 +259,7 @@ final class StreamMedia implements AutoCloseable {
                     if (waitUs > maxQueueWaitUs) maxQueueWaitUs = waitUs;
                     synchronized (decoderLock) {
                         if (closed) break;
-                        decodePicture(slot.data, slot.length);
+                        decodePicture(slot);
                     }
                 } finally {
                     synchronized (queueLock) {
@@ -291,7 +301,9 @@ final class StreamMedia implements AutoCloseable {
         return false;
     }
 
-    private void decodePicture(byte[] packet, int length) throws IOException {
+    private void decodePicture(FrameSlot slot) throws IOException {
+        byte[] packet = slot.data;
+        int length = slot.length;
         if (renderFailure != null) throw new IOException("映像デコーダーが停止しました", renderFailure);
         if (length < 2) throw new IOException("不正な映像フレームです");
         stats.recordInputFrame(SystemClock.elapsedRealtime());
@@ -332,12 +344,27 @@ final class StreamMedia implements AutoCloseable {
         }
 
         long dequeueStartNs = SystemClock.elapsedRealtimeNanos();
-        int index = decoder.dequeueInputBuffer(2_000);
+        int index = decoder.dequeueInputBuffer(tuning.decodeFirstWaitUs());
+        for (int retry = 0; index < 0 && retry < tuning.decodeRetryMax() && decodeRetryDeadlineNs > 0; retry++) {
+            long remainingUs = (slot.enqueuedAtNs + decodeRetryDeadlineNs
+                    - SystemClock.elapsedRealtimeNanos()) / 1_000;
+            synchronized (queueLock) {
+                if (closed || slot.generation != lossGeneration) return;
+            }
+            if (remainingUs <= 0) break;
+            stats.recordDecodeRetry();
+            index = decoder.dequeueInputBuffer(Math.min(DECODE_RETRY_WAIT_US, remainingUs));
+            if (index >= 0) stats.recordDecodeRetrySaved();
+        }
         long dequeueUs = Math.max(0L, (SystemClock.elapsedRealtimeNanos() - dequeueStartNs) / 1_000L);
         if (dequeueUs > maxDequeueUs) maxDequeueUs = dequeueUs;
         if (index < 0) {
             dequeueTimeouts++;
-            signalLoss(true);
+            synchronized (queueLock) {
+                if (closed || slot.generation != lossGeneration) return;
+                signalLoss(false);
+            }
+            if (onKeyframeNeeded != null) onKeyframeNeeded.run();
             return;
         }
         ByteBuffer buffer = decoder.getInputBuffer(index);
@@ -413,7 +440,7 @@ final class StreamMedia implements AutoCloseable {
             decoder = createDecoder();
             decoder.configure(decoderFormat(vps, sps, pps), surface, null, 0);
         }
-        if (Build.VERSION.SDK_INT >= 30) {
+        if (Build.VERSION.SDK_INT >= 30 && !tuning.maxRefreshRate()) {
             try { surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE); }
             catch (RuntimeException ignored) { }
         }
@@ -449,6 +476,14 @@ final class StreamMedia implements AutoCloseable {
 
     void audio(byte[] packet, int length, float volume) throws IOException {
         if (audio != null) audio.enqueue(packet, length, volume);
+    }
+
+    void udpAudio(int sequence, byte[] packet, int offset, int length, float volume) throws IOException {
+        if (audio != null) audio.enqueueUdp(sequence, packet, offset, length, volume);
+    }
+
+    void noteKeyframeRequested() {
+        stats.recordKeyframeRequested();
     }
 
     String[] stats(long elapsed, long bytes, long rtt, boolean udpActive, boolean dualUdpActive, long fecRecovered) {
@@ -496,7 +531,7 @@ final class StreamMedia implements AutoCloseable {
         if (queuedPictures > 0) {
             Log.i("PocketFitStream", String.format(java.util.Locale.US,
                     "Video input queue: pictures=%d, maxDepth=%d/%d, overflows=%d, dequeueTimeouts=%d, maxQueueWait=%.2fms, maxDequeue=%.2fms",
-                    queuedPictures, maxQueueDepth, VIDEO_QUEUE_CAPACITY, queueOverflows, dequeueTimeouts,
+                    queuedPictures, maxQueueDepth, videoQueueCapacity, queueOverflows, dequeueTimeouts,
                     maxQueueWaitUs / 1000.0, maxDequeueUs / 1000.0));
         }
     }

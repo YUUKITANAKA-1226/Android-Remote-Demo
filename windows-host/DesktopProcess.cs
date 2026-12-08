@@ -2,6 +2,7 @@ using System.ComponentModel;
 using System.Runtime.InteropServices;
 using System.Text;
 using Microsoft.Win32.SafeHandles;
+using static PocketFit.Hosting.ProcessInterop;
 
 namespace PocketFit.Hosting;
 
@@ -14,10 +15,12 @@ internal sealed class DesktopProcess : IDisposable
     private int disposed;
 
     public Stream StandardOutput => stdoutStream;
+    public int Id { get; }
 
-    private DesktopProcess(SafeProcessHandle processHandle, FileStream stdoutStream, StreamReader stderrReader, Action<string>? onErrorLine)
+    private DesktopProcess(SafeProcessHandle processHandle, int id, FileStream stdoutStream, StreamReader stderrReader, Action<string>? onErrorLine)
     {
         this.processHandle = processHandle;
+        Id = id;
         this.stdoutStream = stdoutStream;
         this.stderrReader = stderrReader;
         stderrTask = Task.Run(() => DrainStderr(stderrReader, onErrorLine));
@@ -88,7 +91,7 @@ internal sealed class DesktopProcess : IDisposable
             stderrRead = null;
             var stderr = new StreamReader(stderrStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: false);
 
-            return new DesktopProcess(processHandle, stdout, stderr, onErrorLine);
+            return new DesktopProcess(processHandle, procInfo.ProcessId, stdout, stderr, onErrorLine);
         }
         finally
         {
@@ -218,32 +221,6 @@ internal sealed class DesktopProcess : IDisposable
         public int Length;
         public IntPtr SecurityDescriptor;
         [MarshalAs(UnmanagedType.Bool)] public bool InheritHandle;
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct StartupInfoW
-    {
-        public int Size;
-        public string? Reserved;
-        public string? Desktop;
-        public string? Title;
-        public int X, Y, XSize, YSize, XCountChars, YCountChars, FillAttribute;
-        public uint Flags;
-        public short ShowWindow;
-        public short Reserved2;
-        public IntPtr Reserved3;
-        public IntPtr StdInput;
-        public IntPtr StdOutput;
-        public IntPtr StdError;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ProcessInformation
-    {
-        public IntPtr ProcessHandle;
-        public IntPtr ThreadHandle;
-        public int ProcessId;
-        public int ThreadId;
     }
 
     [DllImport("kernel32.dll", SetLastError = true)]

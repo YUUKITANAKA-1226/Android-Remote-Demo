@@ -5,6 +5,7 @@ import android.graphics.Color;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Handler;
+import android.view.Display;
 import android.view.Gravity;
 import android.view.SurfaceHolder;
 import android.view.SurfaceView;
@@ -166,12 +167,12 @@ final class PlaybackOverlayController {
     boolean isHudVisible() { return hudVisible; }
     boolean isMiniStatsEnabled() { return miniStatsEnabled; }
 
-    void enterPlayback(int requestedFps, String statusText) {
+    void enterPlayback(int requestedFps, boolean maxRefreshRate, String statusText) {
         inPlayback = true;
         streamReady = false;
         mouseLayer = MouseMapping.Layer.NORMAL;
         streamWidth = streamHeight = 0;
-        setPreferredRefreshRate(requestedFps);
+        setPreferredRefreshRate(maxRefreshRate ? maxDisplayRefreshRate(requestedFps) : requestedFps);
         streamState.setText(statusText);
         miniStats.setText("");
         miniStats.setVisibility(View.GONE);
@@ -345,6 +346,23 @@ final class PlaybackOverlayController {
             params.width = w;
             params.height = h;
             picture.setLayoutParams(params);
+        }
+    }
+
+    @SuppressWarnings("deprecation")
+    private float maxDisplayRefreshRate(int fallbackFps) {
+        try {
+            Display display = Build.VERSION.SDK_INT >= 30
+                    ? activity.getDisplay()
+                    : activity.getWindowManager().getDefaultDisplay();
+            if (display == null) return fallbackFps;
+            float maxHz = fallbackFps;
+            for (Display.Mode mode : display.getSupportedModes()) {
+                if (mode.getRefreshRate() > maxHz) maxHz = mode.getRefreshRate();
+            }
+            return maxHz;
+        } catch (RuntimeException ignored) {
+            return fallbackFps;
         }
     }
 

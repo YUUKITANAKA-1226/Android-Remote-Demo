@@ -69,10 +69,6 @@ final class InputTransport {
         }
     }
 
-    void resetCaches() {
-        synchronized (lock) { resetCachesLocked(); }
-    }
-
     private void resetCachesLocked() {
         lastGamepadSendMs = 0;
         lastSentMouseButtons = 0;

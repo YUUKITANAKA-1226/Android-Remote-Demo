@@ -10,7 +10,7 @@ internal interface IVirtualGamepad : IAsyncDisposable
     bool IsHealthy { get; }
     bool IsGamepadReady { get; }
     event Action<byte, byte>? RumbleChanged;
-    ValueTask UpdateAsync(byte[] report, CancellationToken token);
+    ValueTask UpdateAsync(byte[] report, GamepadTiming timing, CancellationToken token);
     ValueTask UpdatePointerAsync(byte buttons, short dx, short dy, short wheel, CancellationToken token);
     ValueTask UpdateKeyboardAsync(byte modifiers, ReadOnlyMemory<byte> windowsVks, CancellationToken token);
     ValueTask ReleaseIfStaleAsync(CancellationToken token);
@@ -287,7 +287,7 @@ internal sealed class ViGEmGamepad : IVirtualGamepad
         }
     }
 
-    public ValueTask UpdateAsync(byte[] report, CancellationToken token)
+    public ValueTask UpdateAsync(byte[] report, GamepadTiming timing, CancellationToken token)
     {
         var state = VirtualGamepadFactory.DecodeReport(report);
         lock (gate)

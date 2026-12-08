@@ -1,3 +1,6 @@
+using System.Text.Json;
+using System.Text.Json.Serialization;
+
 namespace PocketFit.Hosting;
 
 public static class ServiceActions
@@ -31,6 +34,108 @@ public sealed record ServiceSettings
     public bool MutePcSpeaker { get; init; }
     public bool Auto1080pSingleMonitor { get; init; }
     public bool AutoStart { get; init; } = true;
+
+    public static readonly TuningRange KeyframeThrottleMsRange = new(100, 2_000, 250);
+    public static readonly TuningRange UdpBurstPacketsRange = new(1, 32, 8);
+    public static readonly TuningRange UdpPaceUsRange = new(0, 500, 80);
+    public static readonly TuningRange UdpPaceThresholdShardsRange = new(0, 64, 12);
+    public static readonly TuningRange MinButtonHoldMsRange = new(0, 100, 20);
+    public static readonly TuningRange AbrMinMbpsRange = new(1, 20, 6);
+    public static readonly TuningRange AbrRecoveryDelayMsRange = new(1_000, 60_000, 10_000);
+
+    [JsonPropertyName("keyframe_throttle_ms"), JsonConverter(typeof(TuningIntegerConverter))]
+    public int? KeyframeThrottleMs { get; init; } = KeyframeThrottleMsRange.Default;
+
+    [JsonPropertyName("udp_burst_packets"), JsonConverter(typeof(TuningIntegerConverter))]
+    public int? UdpBurstPackets { get; init; } = UdpBurstPacketsRange.Default;
+
+    [JsonPropertyName("udp_pace_us"), JsonConverter(typeof(TuningIntegerConverter))]
+    public int? UdpPaceUs { get; init; } = UdpPaceUsRange.Default;
+
+    [JsonPropertyName("udp_pace_threshold_shards"), JsonConverter(typeof(TuningIntegerConverter))]
+    public int? UdpPaceThresholdShards { get; init; } = UdpPaceThresholdShardsRange.Default;
+
+    [JsonPropertyName("min_button_hold_ms"), JsonConverter(typeof(TuningIntegerConverter))]
+    public int? MinButtonHoldMs { get; init; } = MinButtonHoldMsRange.Default;
+
+    [JsonPropertyName("abr_min_mbps"), JsonConverter(typeof(TuningIntegerConverter))]
+    public int? AbrMinMbps { get; init; } = AbrMinMbpsRange.Default;
+
+    [JsonPropertyName("abr_recovery_delay_ms"), JsonConverter(typeof(TuningIntegerConverter))]
+    public int? AbrRecoveryDelayMs { get; init; } = AbrRecoveryDelayMsRange.Default;
+
+    [JsonPropertyName("nvenc_event_capture"), JsonConverter(typeof(TuningBooleanConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? NvencEventCapture { get; init; }
+
+    [JsonPropertyName("viiper_defer_release"), JsonConverter(typeof(TuningBooleanConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? ViiperDeferRelease { get; init; }
+
+    public ServiceSettings ClampTuning() => this with
+    {
+        KeyframeThrottleMs = KeyframeThrottleMsRange.Clamp(KeyframeThrottleMs),
+        UdpBurstPackets = UdpBurstPacketsRange.Clamp(UdpBurstPackets),
+        UdpPaceUs = UdpPaceUsRange.Clamp(UdpPaceUs),
+        UdpPaceThresholdShards = UdpPaceThresholdShardsRange.Clamp(UdpPaceThresholdShards),
+        MinButtonHoldMs = MinButtonHoldMsRange.Clamp(MinButtonHoldMs),
+        AbrMinMbps = AbrMinMbpsRange.Clamp(AbrMinMbps),
+        AbrRecoveryDelayMs = AbrRecoveryDelayMsRange.Clamp(AbrRecoveryDelayMs)
+    };
+
+    internal GamepadTiming ResolveGamepadTiming() => new(
+        MinButtonHoldMsRange.Clamp(MinButtonHoldMs),
+        ViiperDeferRelease ?? !string.Equals(Environment.GetEnvironmentVariable("POCKETFIT_VIIPER_DEFER_RELEASE"), "0", StringComparison.Ordinal));
+
+    public readonly record struct TuningRange(int Min, int Max, int Default)
+    {
+        public int Clamp(int? value) => Math.Clamp(value ?? Default, Min, Max);
+    }
+}
+
+internal readonly record struct GamepadTiming(int MinButtonHoldMs, bool DeferRelease);
+
+// A malformed tuning field should fall back independently of unrelated service settings.
+internal sealed class TuningIntegerConverter : JsonConverter<int?>
+{
+    public TuningIntegerConverter() { }
+
+    public override int? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.Number && reader.TryGetDouble(out double number) &&
+            number == Math.Truncate(number))
+            return (int)Math.Clamp(number, int.MinValue, int.MaxValue);
+
+        reader.Skip();
+        return null;
+    }
+
+    public override void Write(Utf8JsonWriter writer, int? value, JsonSerializerOptions options)
+    {
+        if (value is int number) writer.WriteNumberValue(number);
+        else writer.WriteNullValue();
+    }
+}
+
+internal sealed class TuningBooleanConverter : JsonConverter<bool?>
+{
+    public TuningBooleanConverter() { }
+    public override bool HandleNull => true;
+
+    public override bool? Read(ref Utf8JsonReader reader, Type type, JsonSerializerOptions options)
+    {
+        if (reader.TokenType == JsonTokenType.True) return true;
+        if (reader.TokenType == JsonTokenType.False) return false;
+
+        reader.Skip();
+        return null;
+    }
+
+    public override void Write(Utf8JsonWriter writer, bool? value, JsonSerializerOptions options)
+    {
+        if (value is bool enabled) writer.WriteBooleanValue(enabled);
+        else writer.WriteNullValue();
+    }
 }
 
 public sealed record ServiceMonitorInfo(string Id, string Label);

@@ -1,13 +1,136 @@
+using System.Globalization;
 using System.Net;
+using System.Numerics;
 using PocketFit.Hosting;
 
 namespace PocketFit.Tray;
 
 internal sealed partial class HostForm
 {
+    private volatile ServiceSettings localTuning = new();
+    private readonly TextBox keyframeThrottle = new() { Width = 96 };
+    private readonly TextBox udpBurst = new() { Width = 96 };
+    private readonly TextBox udpPace = new() { Width = 96 };
+    private readonly TextBox udpPaceThreshold = new() { Width = 96 };
+    private readonly TextBox minButtonHold = new() { Width = 96 };
+    private readonly TextBox abrMin = new() { Width = 96 };
+    private readonly TextBox abrRecoveryDelay = new() { Width = 96 };
+    private readonly CheckBox nvencEventCapture = new() { AutoSize = true, ThreeState = true };
+    private readonly CheckBox viiperDeferRelease = new() { AutoSize = true, ThreeState = true };
+    private readonly Button saveTuning = UiBuilder.NewButton("詳細調整を保存", ButtonTone.Primary);
+
+    private void AddTuningSettings(TableLayoutPanel page)
+    {
+        var panel = UiBuilder.CreatePanel(page, "詳細調整");
+        UiBuilder.AddWide(panel, new Label { AutoSize = true, Text = "変更は次回の接続から適用されます。" });
+        AddTuningField(panel, "キーフレーム要求スロットル (ms)", keyframeThrottle, ServiceSettings.KeyframeThrottleMsRange);
+        AddTuningField(panel, "UDP 送信バースト (パケット)", udpBurst, ServiceSettings.UdpBurstPacketsRange);
+        AddTuningField(panel, "UDP ペーシング (µs)", udpPace, ServiceSettings.UdpPaceUsRange);
+        AddTuningField(panel, "UDP ペーシングのしきい値 (シャード)", udpPaceThreshold, ServiceSettings.UdpPaceThresholdShardsRange);
+        AddTuningField(panel, "VIIPER 最小ボタン保持 (ms)", minButtonHold, ServiceSettings.MinButtonHoldMsRange);
+        AddTuningField(panel, "ABR 最小ビットレート (Mbps)", abrMin, ServiceSettings.AbrMinMbpsRange);
+        AddTuningField(panel, "ABR 復帰待ち (ms)", abrRecoveryDelay, ServiceSettings.AbrRecoveryDelayMsRange);
+        UiBuilder.AddField(panel, "NVENC イベントキャプチャ", nvencEventCapture);
+        UiBuilder.AddField(panel, "VIIPER ボタン解放の遅延処理", viiperDeferRelease);
+        UiBuilder.AddWide(panel, new Label { AutoSize = true, Text = "チェックなし＝無効、チェックあり＝有効、中間状態＝既定（イベントキャプチャOFF / ボタン解放遅延ON）" });
+        saveTuning.Click += async (_, _) => await SaveTuningAsync();
+        UiBuilder.AddWide(panel, saveTuning);
+    }
+
+    private static void AddTuningField(TableLayoutPanel panel, string label, TextBox field, ServiceSettings.TuningRange range)
+    {
+        UiBuilder.AddField(panel, $"{label} ／ 既定 {range.Default}", field);
+    }
+
+    private void ShowTuning(ServiceSettings settings)
+    {
+        keyframeThrottle.Text = ServiceSettings.KeyframeThrottleMsRange.Clamp(settings.KeyframeThrottleMs).ToString();
+        udpBurst.Text = ServiceSettings.UdpBurstPacketsRange.Clamp(settings.UdpBurstPackets).ToString();
+        udpPace.Text = ServiceSettings.UdpPaceUsRange.Clamp(settings.UdpPaceUs).ToString();
+        udpPaceThreshold.Text = ServiceSettings.UdpPaceThresholdShardsRange.Clamp(settings.UdpPaceThresholdShards).ToString();
+        minButtonHold.Text = ServiceSettings.MinButtonHoldMsRange.Clamp(settings.MinButtonHoldMs).ToString();
+        abrMin.Text = ServiceSettings.AbrMinMbpsRange.Clamp(settings.AbrMinMbps).ToString();
+        abrRecoveryDelay.Text = ServiceSettings.AbrRecoveryDelayMsRange.Clamp(settings.AbrRecoveryDelayMs).ToString();
+        nvencEventCapture.CheckState = TuningCheckState(settings.NvencEventCapture);
+        viiperDeferRelease.CheckState = TuningCheckState(settings.ViiperDeferRelease);
+    }
+
+    private ServiceSettings ReadTuning(ServiceSettings settings) => settings with
+    {
+        KeyframeThrottleMs = ReadTuningNumber(keyframeThrottle, ServiceSettings.KeyframeThrottleMsRange),
+        UdpBurstPackets = ReadTuningNumber(udpBurst, ServiceSettings.UdpBurstPacketsRange),
+        UdpPaceUs = ReadTuningNumber(udpPace, ServiceSettings.UdpPaceUsRange),
+        UdpPaceThresholdShards = ReadTuningNumber(udpPaceThreshold, ServiceSettings.UdpPaceThresholdShardsRange),
+        MinButtonHoldMs = ReadTuningNumber(minButtonHold, ServiceSettings.MinButtonHoldMsRange),
+        AbrMinMbps = ReadTuningNumber(abrMin, ServiceSettings.AbrMinMbpsRange),
+        AbrRecoveryDelayMs = ReadTuningNumber(abrRecoveryDelay, ServiceSettings.AbrRecoveryDelayMsRange),
+        NvencEventCapture = ReadTuningCheckState(nvencEventCapture),
+        ViiperDeferRelease = ReadTuningCheckState(viiperDeferRelease)
+    };
+
+    private static int ReadTuningNumber(TextBox field, ServiceSettings.TuningRange range) =>
+        BigInteger.TryParse(field.Text, NumberStyles.Integer, CultureInfo.CurrentCulture, out var value)
+            ? (int)BigInteger.Max(range.Min, BigInteger.Min(range.Max, value))
+            : range.Default;
+
+    private static CheckState TuningCheckState(bool? value) => value switch
+    {
+        true => CheckState.Checked,
+        false => CheckState.Unchecked,
+        null => CheckState.Indeterminate
+    };
+
+    private static bool? ReadTuningCheckState(CheckBox box) => box.CheckState switch
+    {
+        CheckState.Checked => true,
+        CheckState.Unchecked => false,
+        _ => null
+    };
+
+    private async Task SaveTuningAsync()
+    {
+        if (stopping || exiting || startingLocalHost || changingServiceHost || managingService) return;
+        if (serviceConnected && serviceSnapshot is { } snapshot)
+        {
+            var desired = ReadTuning(snapshot.Settings);
+            if (desired != snapshot.Settings)
+            {
+                changingServiceHost = true;
+                UpdateStatus();
+                try
+                {
+                    await SendPrivilegedServiceCommandAsync(
+                        new ServiceRequest(ServiceActions.UpdateSettings, Settings: desired),
+                        TrayIpcCli.UpdateSettings, "詳細調整を保存", timeoutMs: 5000);
+                }
+                finally
+                {
+                    changingServiceHost = false;
+                    UpdateStatus();
+                }
+            }
+            if (serviceSnapshot?.Settings is { } applied && applied == desired) ShowTuning(applied);
+            return;
+        }
+
+        try
+        {
+            var desired = ReadTuning(localTuning);
+            (TraySettings.Load(Log) with { Tuning = desired }).Save();
+            localTuning = desired;
+            ShowTuning(desired);
+        }
+        catch (Exception error) when (error is IOException or UnauthorizedAccessException)
+        {
+            Log($"詳細調整を保存できませんでした。{error.Message}");
+        }
+    }
+
     private void LoadSettings()
     {
         var settings = TraySettings.Load(Log);
+        localTuning = settings.Tuning?.ClampTuning() ?? new ServiceSettings();
+        ShowTuning(localTuning);
         PopulateAddresses(settings.Address, null);
         PopulateMonitors(settings.MonitorId, null);
         bluetooth.Checked = settings.Bluetooth;
@@ -26,6 +149,7 @@ internal sealed partial class HostForm
 
     private void SyncControlsFromService(ServiceSnapshot snapshot)
     {
+        ShowTuning(snapshot.Settings);
         bluetooth.Checked = snapshot.Settings.Bluetooth;
         video.Checked = snapshot.Settings.Video;
         auto1080pSingleMonitor.Checked = snapshot.Settings.Auto1080pSingleMonitor;
@@ -93,7 +217,7 @@ internal sealed partial class HostForm
             ?? primaryAuto;
     }
 
-    private ServiceSettings ReadServiceSettingsFromUi() => new()
+    private ServiceSettings ReadServiceSettingsFromUi() => ReadTuning(new ServiceSettings
     {
         Bluetooth = bluetooth.Checked,
         Video = video.Checked,
@@ -103,7 +227,7 @@ internal sealed partial class HostForm
         MutePcSpeaker = mutePcSpeaker.Checked,
         Auto1080pSingleMonitor = auto1080pSingleMonitor.Checked,
         AutoStart = serviceSnapshot?.Settings.AutoStart ?? true
-    };
+    });
 
     private void ChangeStartup()
     {

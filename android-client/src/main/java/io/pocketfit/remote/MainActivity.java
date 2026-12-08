@@ -4,7 +4,6 @@ import android.app.Activity;
 import android.app.AlertDialog;
 import android.content.Intent;
 import android.content.pm.PackageManager;
-import android.graphics.Typeface;
 import android.hardware.input.InputManager;
 import android.media.AudioManager;
 import android.net.wifi.WifiManager;
@@ -12,24 +11,11 @@ import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
-import android.text.Editable;
-import android.text.InputType;
-import android.text.TextWatcher;
-import android.view.Gravity;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
-import android.view.View;
-import android.view.WindowInsets;
 import android.view.WindowManager;
-import android.view.inputmethod.InputMethodManager;
-import android.widget.Button;
-import android.widget.EditText;
 import android.widget.FrameLayout;
-import android.widget.LinearLayout;
-import android.widget.RadioGroup;
-import android.widget.ScrollView;
-import android.widget.TextView;
 import android.widget.Toast;
 import android.window.OnBackInvokedDispatcher;
 
@@ -44,7 +30,9 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private PadInput pad;
     private HapticFeedback haptics;
     private BluetoothController bluetooth;
+    private HomeScreenController homeUi;
     private PlaybackOverlayController playbackUi;
+    private ControllerOnlyOverlay controllerOnlyUi;
     private VirtualKeyboardOverlay virtualKeyboard;
     private ControllerMenuNavigation menuNavigation;
     private WifiManager.WifiLock wifiLock;
@@ -53,15 +41,9 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private AlertDialog lanInputDialog;
     private boolean lanInputOffered;
     private StreamClient.Options pending;
-    private FrameLayout root;
-    private ScrollView controls;
-    private LinearLayout discoveredList, controllerOnly;
-    private TextView networkState, registrationState, discoveryState, wifiModeState, hidState;
-    private TextView modeState, controllerOnlyMode, controllerOnlyBt, inputSample, quality;
-    private Button modeNormalBtn, modeHotspotBtn, modeDualBtn;
-    private EditText address;
 
     private final Map<String, HostDiscovery.FoundHost> discoveredByIp = new HashMap<>();
+    private String selectedIp = "";
     private String selectedFingerprint = "", manualPin = "";
     private int effectiveWifiMode = RemotePrefs.WIFI_MODE_NORMAL;
     private int activeMonitorIndex, activeMonitorCount = 1;
@@ -70,8 +52,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private final Runnable showBluetooth = new Runnable() {
         @Override public void run() {
             String stateText = bluetooth.currentStateText();
-            hidState.setText(stateText);
-            if (controllerOnlyBt != null) controllerOnlyBt.setText(stateText);
+            homeUi.setHidState(stateText);
+            controllerOnlyUi.setBluetoothText(stateText);
             boolean usingLanInput = pad.usingLanInput();
             checkLanInputFallback(usingLanInput);
             playbackUi.setInputStateText(bluetooth.playbackInputText(stream, usingLanInput));
@@ -121,9 +103,12 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         pad = new PadInput(prefs.raw(), this::onModeChanged, () -> {
             if (inPlayback) showControls("配信を停止しました");
             else if (inControllerOnly) exitControllerOnly();
-        }, value -> inputSample.setText(value));
+        }, value -> { if (homeUi != null) homeUi.setInputSample(value); });
         pad.setForwardingEnabled(false);
         bluetooth = new BluetoothController(this, ui, prefs, handler, pad, haptics);
+
+        selectedIp = prefs.lastPc();
+        selectedFingerprint = prefs.fingerprintForHost(selectedIp);
 
         buildUi();
         if (Build.VERSION.SDK_INT >= 33) {
@@ -134,42 +119,34 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void buildUi() {
-        root = new FrameLayout(this);
+        var root = new FrameLayout(this);
         root.setBackgroundColor(UiKit.BG);
-        controls = new ScrollView(this);
-        controls.setFillViewport(true);
-        if (Build.VERSION.SDK_INT >= 30) {
-            controls.setOnApplyWindowInsetsListener((view, insets) -> {
-                var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
-                view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
-                return insets;
-            });
-        }
-        root.addView(controls, new FrameLayout.LayoutParams(-1, -1));
 
-        var form = ui.column();
-        form.setPadding(ui.dp(20), ui.dp(20), ui.dp(20), ui.dp(24));
-        controls.addView(form);
-
-        var titleRow = new LinearLayout(this);
-        titleRow.setOrientation(LinearLayout.HORIZONTAL);
-        titleRow.setGravity(Gravity.BOTTOM);
-        var title = ui.label("Pocket Fit Remote", 29, UiKit.TEXT);
-        title.setTypeface(Typeface.DEFAULT_BOLD);
-        titleRow.addView(title);
-        String ver = appVersionName();
-        if (!ver.isEmpty()) {
-            var versionView = ui.label("v" + ver, 14, UiKit.MUTED);
-            var versionParams = new LinearLayout.LayoutParams(-2, -2);
-            versionParams.leftMargin = ui.dp(10);
-            versionParams.bottomMargin = ui.dp(4);
-            titleRow.addView(versionView, versionParams);
-        }
-        form.addView(titleRow);
-
-        buildConnectionPanel(form);
-        buildBluetoothPanel(form);
-        buildControllerPanel(form);
+        homeUi = new HomeScreenController(this, ui, appVersionName(),
+                prefs.preferLanInput(), bluetooth.isRfcommInput(), bluetooth.currentStateText(),
+                new HomeScreenController.Callbacks() {
+                    @Override public void onConnectWifiMode(int mode) { connectWithMode(mode); }
+                    @Override public void onConnectUsb() { startPlayback(Wire.USB_LOOPBACK_HOST, "", "", RemotePrefs.WIFI_MODE_NORMAL); }
+                    @Override public void onScanHosts() { scanHosts(); }
+                    @Override public void onSelectDiscoveredHost(HostDiscovery.FoundHost host) { selectDiscoveredHost(host); }
+                    @Override public void onOpenQuality() { openQualityDialog(); }
+                    @Override public void onOpenTuning() { dialogs.showAdvancedTuning(); }
+                    @Override public void onOpenLogs() { dialogs.showSessionLogs(); }
+                    @Override public void onOpenConnectionTools() { openConnectionToolsDialog(); }
+                    @Override public void onSelectInputRoute(boolean useLan, boolean useRfcomm) {
+                        if (useLan) {
+                            bluetooth.setLanPreferred(true);
+                        } else {
+                            bluetooth.setRfcommInput(useRfcomm);
+                            bluetooth.setLanPreferred(false);
+                        }
+                    }
+                    @Override public void onToggleMode() { pad.toggle(); }
+                    @Override public void onOpenInputSettings() { dialogs.showInput(haptics, pad); }
+                    @Override public void onOpenMouseMapping() { openMouseMappingDialog(); }
+                    @Override public void onEnterControllerOnly() { enterControllerOnly(); }
+                });
+        root.addView(homeUi.view(), new FrameLayout.LayoutParams(-1, -1));
 
         playbackUi = new PlaybackOverlayController(this, ui, handler, pad, prefs.miniStats(),
                 new PlaybackOverlayController.Callbacks() {
@@ -183,12 +160,20 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     @Override public void onStopPlayback() { showControls("配信を停止しました"); }
                 });
         root.addView(playbackUi.view(), new FrameLayout.LayoutParams(-1, -1));
-        buildControllerOnlyUi();
+
+        controllerOnlyUi = new ControllerOnlyOverlay(this, ui, bluetooth.currentStateText(),
+                new ControllerOnlyOverlay.Callbacks() {
+                    @Override public void onToggleMode() { pad.toggle(); }
+                    @Override public void onOpenMapping() { openMouseMappingDialog(); }
+                    @Override public void onExit() { exitControllerOnly(); }
+                });
+        root.addView(controllerOnlyUi.view(), new FrameLayout.LayoutParams(-1, -1));
 
         virtualKeyboard = new VirtualKeyboardOverlay(this,
                 (mods, hid, vk) -> pad.sendKeyTap(mods, hid, vk),
                 () -> pad.setKeyboardOverlayActive(virtualKeyboard.isVisible()));
         root.addView(virtualKeyboard.view(), new FrameLayout.LayoutParams(-1, -1));
+
         pad.setKeyboardToggleListener(() -> {
             if (inPlayback || inControllerOnly) {
                 if (inPlayback && playbackUi.isHudVisible()) playbackUi.setHudVisible(false);
@@ -199,196 +184,68 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             if (inPlayback || inControllerOnly) toggleMouseProfile();
         });
         pad.setMouseLayerListener(playbackUi::setMouseLayer);
+
+        showQuality();
+        refreshSelectionAndWifiUi();
         refreshModeLabels();
         setContentView(root);
         focusDefaultConnectButton();
     }
 
-    private void buildConnectionPanel(LinearLayout form) {
-        var connection = ui.panel(form, "PC配信");
-        networkState = ui.label("未接続", 14, UiKit.MUTED);
-        connection.addView(networkState);
-
-        discoveryState = ui.label("同じLAN内のPCを自動検索します", 12, UiKit.MUTED);
-        var discoveryMargin = new LinearLayout.LayoutParams(-1, -2);
-        discoveryMargin.topMargin = ui.dp(6);
-        connection.addView(discoveryState, discoveryMargin);
-
-        discoveredList = ui.column();
-        connection.addView(discoveredList);
-
-        String last = prefs.lastPc();
-        selectedFingerprint = prefs.fingerprintForHost(last);
-        address = ui.field(connection, "PCのIPv4アドレス（または上のPCをタップ）", last,
-                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
-        address.addTextChangedListener(new TextWatcher() {
-            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) { }
-            @Override public void onTextChanged(CharSequence s, int start, int before, int count) { }
-            @Override public void afterTextChanged(Editable s) {
-                selectedFingerprint = prefs.fingerprintForHost(UiKit.normalized(address).trim());
-                manualPin = "";
-                refreshRegistrationState();
-                refreshWifiModeUi();
-            }
-        });
-
-        registrationState = ui.label("", 13, UiKit.ACCENT);
-        var regParams = new LinearLayout.LayoutParams(-1, -2);
-        regParams.bottomMargin = ui.dp(6);
-        connection.addView(registrationState, regParams);
-        refreshRegistrationState();
-
-        wifiModeState = ui.label("", 12, UiKit.MUTED);
-        var modeStateParams = new LinearLayout.LayoutParams(-1, -2);
-        modeStateParams.topMargin = ui.dp(2);
-        connection.addView(wifiModeState, modeStateParams);
-
-        var wifiModeRow = ui.actions(connection);
-        modeNormalBtn = ui.action(wifiModeRow, "通常Wi-Fi", () -> connectWithMode(RemotePrefs.WIFI_MODE_NORMAL), true);
-        modeNormalBtn.setId(View.generateViewId());
-        modeNormalBtn.setFocusedByDefault(true);
-        modeHotspotBtn = ui.action(wifiModeRow, "ホットスポット", () -> connectWithMode(RemotePrefs.WIFI_MODE_HOTSPOT_ONLY), false);
-        modeDualBtn = ui.action(wifiModeRow, "2回線 UDP×2", () -> connectWithMode(RemotePrefs.WIFI_MODE_DUAL), false);
-
-        address.setNextFocusDownId(modeNormalBtn.getId());
-        address.setOnKeyListener((v, keyCode, event) -> {
-            if (event.getAction() == KeyEvent.ACTION_DOWN && keyCode == KeyEvent.KEYCODE_DPAD_DOWN) {
-                focusDefaultConnectButton();
-                return true;
-            }
-            return false;
-        });
-
-        var primaryRow = ui.actions(connection);
-        ui.action(primaryRow, "PCを探す", this::scanHosts, false);
-        ui.action(primaryRow, "USB接続", () -> startPlayback(Wire.USB_LOOPBACK_HOST, "", "", RemotePrefs.WIFI_MODE_NORMAL), false);
-        ui.action(primaryRow, "配信ログ", dialogs::showSessionLogs, false);
-
-        var secondaryRow = ui.actions(connection);
-        ui.action(secondaryRow, "保存済みPC", () -> dialogs.showSavedHosts(host -> {
-            address.setText(host);
-            selectedFingerprint = prefs.fingerprintForHost(host);
-            manualPin = "";
-            refreshRegistrationState();
-            refreshWifiModeUi();
-        }), false);
-        ui.action(secondaryRow, "手動設定", () -> dialogs.showManualPair(selectedFingerprint, manualPin, (fp, pin) -> {
-            selectedFingerprint = fp;
-            manualPin = pin;
-            refreshRegistrationState();
-        }), false);
-        ui.action(secondaryRow, "HS設定", this::openHotspotConfigDialog, false);
-
-        quality = ui.label("", 13, UiKit.MUTED);
-        var qParams = new LinearLayout.LayoutParams(-1, -2);
-        qParams.topMargin = ui.dp(6);
-        connection.addView(quality, qParams);
-        ui.action(connection, "画質・音量・表示", () -> dialogs.showQuality(
-                playbackUi.isMiniStatsEnabled(), effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL, (miniEnabled, vol) -> {
-            playbackUi.setMiniStatsEnabled(miniEnabled);
-            if (stream != null) stream.volume(vol / 100f);
-            showQuality();
-            refreshWifiModeUi();
-        }), false);
-        showQuality();
-        refreshWifiModeUi();
+    private void selectDiscoveredHost(HostDiscovery.FoundHost host) {
+        prefs.raw().edit().putString("pin_for_" + host.address(), host.fingerprintId()).apply();
+        selectedIp = host.address();
+        selectedFingerprint = host.fingerprintId();
+        manualPin = "";
+        refreshSelectionAndWifiUi();
+        focusDefaultConnectButton();
     }
 
-    private void buildBluetoothPanel(LinearLayout form) {
-        var btPanel = ui.panel(form, "入力方式（Bluetooth / LAN）");
-        hidState = ui.label(bluetooth.currentStateText(), 14, UiKit.MUTED);
-        btPanel.addView(hidState);
-        var routes = new RadioGroup(this);
-        routes.setOrientation(RadioGroup.HORIZONTAL);
-        var rfcommOption = ui.addRoute(routes, "RFCOMM");
-        var hidOption = ui.addRoute(routes, "BT HID");
-        var lanOption = ui.addRoute(routes, "LAN (Wi-Fi)");
-        routes.check(prefs.preferLanInput() ? lanOption.getId()
-                : bluetooth.isRfcommInput() ? rfcommOption.getId() : hidOption.getId());
-        btPanel.addView(routes);
-        var bluetoothActions = ui.actions(btPanel);
-        ui.action(bluetoothActions, "OSペアリング", bluetooth::pairThroughSettings, false);
-        ui.action(bluetoothActions, "PCを選択・再接続", () -> {
-            if (prefs.preferLanInput()) routes.check(rfcommOption.getId());
-            bluetooth.chooseDevice(false);
-        }, true);
-        var disconnectActions = ui.actions(btPanel);
-        Button registerPc = ui.action(disconnectActions, "ペアリング済みPCを登録", () -> bluetooth.chooseDevice(true), false);
-        registerPc.setVisibility(!prefs.preferLanInput() && bluetooth.isRfcommInput() ? View.VISIBLE : View.GONE);
-        ui.action(disconnectActions, "Bluetooth切断", bluetooth::disconnect, false);
-        routes.setOnCheckedChangeListener((view, selected) -> {
-            boolean useLan = selected == lanOption.getId();
-            if (useLan) {
-                bluetooth.setLanPreferred(true);
-                registerPc.setVisibility(View.GONE);
-            } else {
-                boolean useRfcomm = selected == rfcommOption.getId();
-                bluetooth.setRfcommInput(useRfcomm);
-                bluetooth.setLanPreferred(false);
-                registerPc.setVisibility(useRfcomm ? View.VISIBLE : View.GONE);
+    private void applySelectedIp(String ip) {
+        selectedIp = ip == null ? "" : ip.trim();
+        selectedFingerprint = prefs.fingerprintForHost(selectedIp);
+        manualPin = "";
+        refreshSelectionAndWifiUi();
+    }
+
+    private void openQualityDialog() {
+        dialogs.showQuality(playbackUi.isMiniStatsEnabled(), effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL,
+                (miniEnabled, vol) -> {
+                    playbackUi.setMiniStatsEnabled(miniEnabled);
+                    if (stream != null) stream.volume(vol / 100f);
+                    showQuality();
+                    refreshWifiModeUi();
+                });
+    }
+
+    private void openConnectionToolsDialog() {
+        boolean showRegister = !prefs.preferLanInput() && bluetooth.isRfcommInput();
+        dialogs.showConnectionTools(selectedIp, showRegister, new SettingsDialogs.ConnectionToolsCallbacks() {
+            @Override public void onApplyIp(String ip) {
+                applySelectedIp(ip);
+                if (!selectedIp.isEmpty() && !Wire.validIp(selectedIp)) {
+                    homeUi.setNetworkState("IPv4アドレスの形式が正しくありません");
+                }
             }
+            @Override public void onOpenSavedHosts() {
+                dialogs.showSavedHosts(MainActivity.this::applySelectedIp);
+            }
+            @Override public void onOpenManualPair() {
+                dialogs.showManualPair(selectedFingerprint, manualPin, (fp, pin) -> {
+                    selectedFingerprint = fp;
+                    manualPin = pin;
+                    refreshRegistrationState();
+                });
+            }
+            @Override public void onOpenHotspotConfig() { openHotspotConfigDialog(); }
+            @Override public void onBluetoothOsPair() { bluetooth.pairThroughSettings(); }
+            @Override public void onBluetoothChoosePc() {
+                if (prefs.preferLanInput()) homeUi.selectRfcommRoute();
+                bluetooth.chooseDevice(false);
+            }
+            @Override public void onBluetoothRegisterPc() { bluetooth.chooseDevice(true); }
+            @Override public void onBluetoothDisconnect() { bluetooth.disconnect(); }
         });
-    }
-
-    private void buildControllerPanel(LinearLayout form) {
-        var input = ui.panel(form, "コントローラー");
-        modeState = ui.label("マウス(十字)", 15, UiKit.ACCENT);
-        input.addView(modeState);
-        inputSample = ui.label("入力待ち", 13, UiKit.MUTED);
-        inputSample.setTypeface(Typeface.MONOSPACE);
-        input.addView(inputSample);
-        var inputActions = ui.actions(input);
-        ui.action(inputActions, "モード切替", pad::toggle, false);
-        ui.action(inputActions, "入力設定", () -> dialogs.showInput(haptics, pad), false);
-        var inputExtra = ui.actions(input);
-        ui.action(inputExtra, "マウスボタン割当", this::openMouseMappingDialog, false);
-        ui.action(inputExtra, "映像なしでPC操作", this::enterControllerOnly, true);
-    }
-
-    private void buildControllerOnlyUi() {
-        controllerOnly = ui.column();
-        controllerOnly.setBackgroundColor(UiKit.BG);
-        controllerOnly.setGravity(Gravity.CENTER);
-        controllerOnly.setPadding(ui.dp(24), ui.dp(24), ui.dp(24), ui.dp(24));
-        controllerOnly.setVisibility(View.GONE);
-        root.addView(controllerOnly, new FrameLayout.LayoutParams(-1, -1));
-
-        var card = ui.column();
-        card.setPadding(ui.dp(20), ui.dp(18), ui.dp(20), ui.dp(18));
-        card.setBackground(ui.background(UiKit.PANEL, 16));
-        var cardParams = new LinearLayout.LayoutParams(-1, -2);
-        cardParams.gravity = Gravity.CENTER_HORIZONTAL;
-        controllerOnly.addView(card, cardParams);
-
-        var heading = ui.label("映像なしでPC操作（入力専用）", 20, UiKit.TEXT);
-        heading.setTypeface(Typeface.DEFAULT_BOLD);
-        card.addView(heading);
-
-        controllerOnlyMode = ui.label("マウス(十字)", 22, UiKit.ACCENT);
-        controllerOnlyMode.setTypeface(Typeface.DEFAULT_BOLD);
-        var modeParams = new LinearLayout.LayoutParams(-1, -2);
-        modeParams.topMargin = ui.dp(8);
-        card.addView(controllerOnlyMode, modeParams);
-
-        controllerOnlyBt = ui.label(bluetooth.currentStateText(), 14, UiKit.MUTED);
-        var btParams = new LinearLayout.LayoutParams(-1, -2);
-        btParams.topMargin = ui.dp(4);
-        card.addView(controllerOnlyBt, btParams);
-
-        var guide = ui.label(
-                "コントローラー入力をPCへ送信中です。\n"
-                        + "・START ＋ SELECT 同時押しでマウス ⇄ ゲームパッド切替\n"
-                        + "・RT ＋ START（初期設定）または 戻る：ホームへ戻る",
-                13, UiKit.MUTED);
-        var guideParams = new LinearLayout.LayoutParams(-1, -2);
-        guideParams.topMargin = ui.dp(12);
-        guideParams.bottomMargin = ui.dp(16);
-        card.addView(guide, guideParams);
-
-        var row = ui.actions(card);
-        ui.action(row, "モード切替", pad::toggle, false);
-        ui.action(row, "ボタン割当", this::openMouseMappingDialog, false);
-        ui.action(row, "ホームへ戻る", this::exitControllerOnly, true);
     }
 
     private void openMouseMappingDialog() {
@@ -402,13 +259,12 @@ public final class MainActivity extends Activity implements InputManager.InputDe
 
     private void enterControllerOnly() {
         menuNavigation.cancel();
-        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(address.getWindowToken(), 0);
-        controls.clearFocus();
+        homeUi.clearFocus();
         inControllerOnly = true;
         pad.setPlaybackActive(true);
         pad.setForwardingEnabled(true);
-        controls.setVisibility(View.GONE);
-        controllerOnly.setVisibility(View.VISIBLE);
+        homeUi.setVisible(false);
+        controllerOnlyUi.setVisible(true);
         bluetooth.reconnectIfNeededForSession(true);
     }
 
@@ -420,8 +276,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         pad.setPlaybackActive(false);
         pad.setForwardingEnabled(false);
         if (prefs.preferLanInput()) bluetooth.disconnect();
-        controllerOnly.setVisibility(View.GONE);
-        controls.setVisibility(View.VISIBLE);
+        controllerOnlyUi.setVisible(false);
+        homeUi.setVisible(true);
         focusDefaultConnectButton();
         if (resumed) scanHosts();
     }
@@ -429,65 +285,32 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void scanHosts() {
         if (scanningHosts) return;
         scanningHosts = true;
-        discoveryState.setText("LAN内のPCを検索中…");
+        homeUi.setDiscoveryState("LAN内のPCを検索中…");
         HostDiscovery.scanAsync(hosts -> handler.post(() -> {
             scanningHosts = false;
-            discoveredList.removeAllViews();
             discoveredByIp.clear();
-            if (hosts.isEmpty()) {
-                discoveryState.setText("自動検出なし（PC側で待ち受け開始後「PCを探す」を押すか、IPv4を手入力）");
-                refreshWifiModeUi();
-                return;
-            }
-            discoveryState.setText("見つかったPC（タップで対象PCを選択）");
             for (HostDiscovery.FoundHost host : hosts) {
                 discoveredByIp.put(host.address(), host);
                 if (!host.hotspotSsid().isEmpty() && prefs.hotspotSsid().isEmpty()) {
                     prefs.setHotspotSsid(host.hotspotSsid());
                 }
-                boolean isReg = prefs.isRegistered(host.fingerprintId());
-                String regTag = isReg ? "登録済み" : "初回はPCで承認";
-                String hsTag = host.onHotspotSelf() ? " · ホットスポット直結"
-                        : host.hotspotActive() ? " · ホットスポットON"
-                        : (host.supportsV2() ? " · ホットスポットOFF" : "");
-                var button = new Button(this);
-                button.setText(host.name() + " · " + host.address() + " (" + regTag + hsTag + ")");
-                button.setTextSize(13);
-                button.setAllCaps(false);
-                button.setTextColor(UiKit.TEXT);
-                button.setBackground(ui.focusableBackground(isReg ? 0xff244743 : 0xff2b3b4b, UiKit.ACCENT, 10));
-                button.setPadding(ui.dp(12), ui.dp(6), ui.dp(12), ui.dp(6));
-                button.setOnClickListener(v -> {
-                    prefs.raw().edit().putString("pin_for_" + host.address(), host.fingerprintId()).apply();
-                    address.setText(host.address());
-                    selectedFingerprint = host.fingerprintId();
-                    manualPin = "";
-                    refreshRegistrationState();
-                    refreshWifiModeUi();
-                    focusDefaultConnectButton();
-                });
-                var params = new LinearLayout.LayoutParams(-1, ui.dp(46));
-                params.topMargin = ui.dp(4);
-                discoveredList.addView(button, params);
             }
-            refreshWifiModeUi();
+            if (selectedIp.isEmpty() && !hosts.isEmpty()) {
+                var first = hosts.get(0);
+                selectedIp = first.address();
+                selectedFingerprint = first.fingerprintId();
+            }
+            homeUi.renderDiscoveredHosts(hosts, prefs);
+            refreshSelectionAndWifiUi();
         }));
     }
 
     private void focusDefaultConnectButton() {
-        Button target = effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL && modeDualBtn != null && modeDualBtn.isEnabled()
-                ? modeDualBtn
-                : effectiveWifiMode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY && modeHotspotBtn != null && modeHotspotBtn.isEnabled()
-                ? modeHotspotBtn
-                : modeNormalBtn != null && modeNormalBtn.isEnabled()
-                ? modeNormalBtn
-                : modeHotspotBtn;
-        if (target != null && target.isEnabled()) target.requestFocus();
+        homeUi.focusPreferredConnectButton(effectiveWifiMode);
     }
 
     private HostDiscovery.FoundHost currentDiscoveredHost() {
-        if (address == null) return null;
-        return discoveredByIp.get(UiKit.normalized(address).trim());
+        return selectedIp.isEmpty() ? null : discoveredByIp.get(selectedIp);
     }
 
     private String effectiveHotspotSsid(HostDiscovery.FoundHost host) {
@@ -500,8 +323,19 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         dialogs.showHotspotConfig(host == null ? "" : host.hotspotSsid(), this::refreshWifiModeUi);
     }
 
+    private void refreshSelectionAndWifiUi() {
+        refreshRegistrationState();
+        refreshWifiModeUi();
+    }
+
+    private void refreshRegistrationState() {
+        var host = currentDiscoveredHost();
+        String hostName = host != null ? host.name() : "";
+        boolean registered = prefs.isRegistered(selectedFingerprint);
+        homeUi.updateSelectedHostSummary(selectedIp, hostName, registered, manualPin);
+    }
+
     private void refreshWifiModeUi() {
-        if (wifiModeState == null || modeNormalBtn == null || modeHotspotBtn == null || modeDualBtn == null) return;
         var host = currentDiscoveredHost();
         boolean staConcurrency = SecondaryWifiLink.isSupported(this);
         boolean normalEnabled = host == null || !host.onHotspotSelf();
@@ -521,60 +355,43 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             effectiveWifiMode = RemotePrefs.WIFI_MODE_NORMAL;
         }
 
-        styleModeButton(modeNormalBtn, normalEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_NORMAL);
-        styleModeButton(modeHotspotBtn, hotspotEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY);
-        styleModeButton(modeDualBtn, dualEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL);
-
         String ssid = effectiveHotspotSsid(host);
+        String text;
+        boolean accent = false;
         if (host == null) {
-            wifiModeState.setText("配信に接続（タップで開始） · PC未検出（「PCを探す」でホットスポット状態を取得）");
-            wifiModeState.setTextColor(UiKit.MUTED);
+            text = "PC未検出（「PCを探す」でホットスポット状態を取得）";
         } else if (host.onHotspotSelf()) {
-            wifiModeState.setText("配信に接続（タップで開始） · PCホットスポット直結中（" + host.address() + "）");
-            wifiModeState.setTextColor(UiKit.ACCENT);
+            text = "PCホットスポット直結中（" + host.address() + "）";
+            accent = true;
         } else if (host.hotspotActive()) {
             String ssidText = ssid.isEmpty() ? host.hotspotIp() : ssid + " / " + host.hotspotIp();
             boolean canAutoSync = !selectedFingerprint.isEmpty() && prefs.isRegistered(selectedFingerprint);
             String passHint = prefs.hotspotPass().isEmpty()
                     ? (canAutoSync ? " · 自動同期可" : " · 初回パスワード未入力")
                     : "";
-            wifiModeState.setText("配信に接続（タップで開始） · PCホットスポットON（" + ssidText + "）" + passHint);
-            wifiModeState.setTextColor(UiKit.ACCENT);
+            text = "ホットスポットON（" + ssidText + "）" + passHint;
+            accent = true;
         } else if (host.supportsV2()) {
-            wifiModeState.setText("配信に接続（タップで開始） · PCホットスポットOFF（通常Wi-Fiのみ利用可）");
-            wifiModeState.setTextColor(UiKit.MUTED);
+            text = "ホットスポットOFF（通常Wi-Fiのみ利用可）";
         } else {
-            wifiModeState.setText("配信に接続（タップで開始） · 通常Wi-Fi（PCホストが旧版のためホットスポット状態不明）");
-            wifiModeState.setTextColor(UiKit.MUTED);
+            text = "通常Wi-Fi（PCホスト旧版のためホットスポット状態不明）";
         }
-    }
-
-    private void styleModeButton(Button btn, boolean enabled, boolean highlight) {
-        btn.setEnabled(enabled);
-        btn.setClickable(enabled);
-        btn.setFocusable(enabled);
-        btn.setAlpha(enabled ? 1.0f : 0.35f);
-        if (!enabled) {
-            btn.setTextColor(0xff7a8896);
-            btn.setBackground(ui.background(0xff1e2730, 10));
-        } else if (highlight) {
-            btn.setTextColor(0xff0b1318);
-            btn.setBackground(ui.focusableBackground(UiKit.ACCENT, 0xffffffff, 10));
-        } else {
-            btn.setTextColor(UiKit.TEXT);
-            btn.setBackground(ui.focusableBackground(0xff2c4658, UiKit.ACCENT, 10));
-        }
+        homeUi.updateWifiModeButtons(effectiveWifiMode, normalEnabled, hotspotEnabled, dualEnabled, text, accent);
     }
 
     private void connectWithMode(int mode) {
-        String ip = UiKit.normalized(address).trim();
-        if (!Wire.validIp(ip)) { address.setError("PCのIPv4アドレスを入力してください"); return; }
+        String ip = selectedIp.trim();
+        if (!Wire.validIp(ip)) {
+            homeUi.setNetworkState("接続先PCが未選択です（「PCを探す」または「接続詳細・IP入力」から設定）");
+            openConnectionToolsDialog();
+            return;
+        }
         if (!selectedFingerprint.isEmpty() && !selectedFingerprint.matches("[0-9a-f]{64}")) {
-            networkState.setText("SHA-256指紋の形式が正しくありません（手動設定を確認してください）");
+            homeUi.setNetworkState("SHA-256指紋の形式が正しくありません（手動設定を確認してください）");
             return;
         }
         if (!manualPin.isEmpty() && !manualPin.matches("[0-9]{6}")) {
-            networkState.setText("PINは6桁の数字で入力してください");
+            homeUi.setNetworkState("PINは6桁の数字で入力してください");
             return;
         }
         prefs.setWifiMode(mode);
@@ -595,7 +412,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         }
         if (needsHotspotCreds && !SecondaryWifiLink.hasPermission(this)) {
             SecondaryWifiLink.requestPermissionIfNeeded(this);
-            networkState.setText("付近のWi-Fiデバイス権限を許可してから再度接続してください");
+            homeUi.setNetworkState("付近のWi-Fiデバイス権限を許可してから再度接続してください");
             return;
         }
         startPlayback(ip, selectedFingerprint, manualPin, mode);
@@ -610,16 +427,15 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         String hotspotIp = host != null ? host.hotspotIp() : "";
         String hotspotSsid = effectiveHotspotSsid(host);
         pending = prefs.buildStreamOptions(ip, sha, code, mode, onHotspotSelf, hotspotIp, hotspotSsid);
-        getSystemService(InputMethodManager.class).hideSoftInputFromWindow(address.getWindowToken(), 0);
-        controls.clearFocus();
+        homeUi.clearFocus();
         inPlayback = true;
         streamReady = false;
         pad.setPlaybackActive(true);
         pad.setForwardingEnabled(true);
-        controls.setVisibility(View.GONE);
-        String initialStatus = Wire.USB_LOOPBACK_HOST.equals(ip) ? "USB-C で接続中…" : "接続中 · " + ip;
-        playbackUi.enterPlayback(pending.fps(), initialStatus);
-        if (!Wire.USB_LOOPBACK_HOST.equals(ip)) bluetooth.reconnectIfNeededForSession(false);
+        homeUi.setVisible(false);
+        String initialStatus = isUsb ? "USB-C で接続中…" : "接続中 · " + ip;
+        playbackUi.enterPlayback(pending.fps(), prefs.streamTuning().maxRefreshRate(), initialStatus);
+        if (!isUsb) bluetooth.reconnectIfNeededForSession(false);
         if (playbackUi.surfaceHolder().getSurface().isValid()) startStream(playbackUi.surfaceHolder());
     }
 
@@ -746,27 +562,14 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         pad.setStreamClient(null, false);
         if (stream != null) { stream.close(); stream = null; }
         playbackUi.exitPlayback();
-        controls.setVisibility(View.VISIBLE);
-        networkState.setText(status);
+        homeUi.setVisible(true);
+        homeUi.setNetworkState(status);
         focusDefaultConnectButton();
         if (resumed) scanHosts();
     }
 
-    private void refreshRegistrationState() {
-        if (!manualPin.isEmpty()) {
-            registrationState.setText("手動PIN設定済み（" + manualPin.length() + "桁）");
-            registrationState.setTextColor(UiKit.ACCENT);
-        } else if (prefs.isRegistered(selectedFingerprint)) {
-            registrationState.setText("登録済み · PIN不要でワンタップ接続");
-            registrationState.setTextColor(UiKit.ACCENT);
-        } else {
-            registrationState.setText("初回はPC側で「承認して登録」を押すだけ（PIN不要）");
-            registrationState.setTextColor(UiKit.MUTED);
-        }
-    }
-
     private void showQuality() {
-        quality.setText(prefs.formatQualitySummary());
+        homeUi.setQualitySummary(prefs.formatQualitySummary());
     }
 
     private void toggleMouseProfile() {
@@ -782,9 +585,9 @@ public final class MainActivity extends Activity implements InputManager.InputDe
 
     private void refreshModeLabels() {
         String shortText = pad.isMouseMode() ? pad.activeMouseProfile().shortLabel : "コントローラー";
-        if (modeState != null) modeState.setText(shortText);
+        if (homeUi != null) homeUi.setModeText(shortText);
         if (playbackUi != null) playbackUi.setModeText(shortText);
-        if (controllerOnlyMode != null) controllerOnlyMode.setText(shortText);
+        if (controllerOnlyUi != null) controllerOnlyUi.setModeText(shortText);
     }
 
     private void onModeChanged() {

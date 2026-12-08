@@ -133,7 +133,8 @@ internal sealed class ServiceWorker
                     {
                         if (!caller.IsElevatedAdmin)
                             return DenyUnprivileged("start (settings change)", caller);
-                        SaveSettings(sanitized);
+                        if (!SaveSettings(sanitized))
+                            return new ServiceResponse(false, "サービス設定を保存できませんでした。", BuildSnapshot(includeSecrets: true));
                     }
                 }
                 StartHostInternal();
@@ -185,7 +186,8 @@ internal sealed class ServiceWorker
             case ServiceActions.UpdateSettings:
                 if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
                 if (request.Settings == null) return new ServiceResponse(false, "設定が指定されていません。", BuildSnapshot(includeSecrets: true));
-                SaveSettings(SanitizeSettings(request.Settings));
+                if (!SaveSettings(SanitizeSettings(request.Settings)))
+                    return new ServiceResponse(false, "サービス設定を保存できませんでした。", BuildSnapshot(includeSecrets: true));
                 return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
 
             case ServiceActions.SetupFfmpeg:
@@ -295,7 +297,8 @@ internal sealed class ServiceWorker
                 EnableUsbAdb: false,
                 AllowSecureDesktop: true,
                 Auto1080pSingleMonitor: settings.Auto1080pSingleMonitor,
-                HotspotCredentialsProvider: MobileHotspot.TryGetCredentials);
+                HotspotCredentialsProvider: MobileHotspot.TryGetCredentials,
+                SessionSettingsProvider: ReadSessionSettings);
 
             var runtime = new HostRuntime(options, Log, trustedDevices: trustedDevices);
             host = runtime;
@@ -512,18 +515,29 @@ internal sealed class ServiceWorker
         }
     }
 
-    private ServiceSettings LoadSettings()
+    private ServiceSettings? ReadStoredSettings()
     {
         try
         {
-            if (File.Exists(HostStorage.MachineSettingsPath) &&
-                JsonSerializer.Deserialize<ServiceSettings>(File.ReadAllText(HostStorage.MachineSettingsPath)) is { } loaded)
-                return SanitizeSettings(loaded);
+            if (File.Exists(HostStorage.MachineSettingsPath))
+                return JsonSerializer.Deserialize<ServiceSettings>(File.ReadAllText(HostStorage.MachineSettingsPath));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or JsonException)
         {
             Log($"サービス設定を読み込めませんでした: {ex.Message}");
         }
+        return null;
+    }
+
+    private ServiceSettings ReadSessionSettings()
+    {
+        // Reload tuning at the connection boundary so direct JSON edits also apply to the next session.
+        lock (gate) return ReadStoredSettings() ?? new ServiceSettings();
+    }
+
+    private ServiceSettings LoadSettings()
+    {
+        if (ReadStoredSettings() is { } loaded) return SanitizeSettings(loaded);
 
         bool hasFfmpeg = HostStorage.FindTrustedFfmpeg() != null;
         string defaultEncoder = DxgiDisplay.BestAvailableEncoder();
@@ -540,16 +554,21 @@ internal sealed class ServiceWorker
         };
     }
 
-    private void SaveSettings(ServiceSettings updated)
+    private bool SaveSettings(ServiceSettings updated)
     {
-        lock (gate) settings = updated;
         try
         {
-            HostStorage.WriteJsonAtomic(HostStorage.MachineSettingsPath, updated, adminOnlyAcl: true);
+            lock (gate)
+            {
+                HostStorage.WriteJsonAtomic(HostStorage.MachineSettingsPath, updated, adminOnlyAcl: true);
+                settings = updated;
+            }
+            return true;
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             Log($"サービス設定を保存できませんでした: {ex.Message}");
+            return false;
         }
     }
 
@@ -566,7 +585,7 @@ internal sealed class ServiceWorker
         {
             address = parsed.ToString();
         }
-        return input with
+        return input.ClampTuning() with
         {
             Address = address,
             Encoder = encoder,

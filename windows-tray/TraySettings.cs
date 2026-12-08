@@ -5,7 +5,7 @@ using System.Text.Json;
 namespace PocketFit.Tray;
 
 internal sealed record TraySettings(bool Bluetooth, bool Video, string? Address, string Ffmpeg, string Encoder,
-    string? MonitorId = null, bool MutePcSpeaker = false, bool Auto1080pSingleMonitor = false)
+    string? MonitorId = null, bool MutePcSpeaker = false, bool Auto1080pSingleMonitor = false, ServiceSettings? Tuning = null)
 {
     private const string RunKey = @"Software\Microsoft\Windows\CurrentVersion\Run";
     private const string RunName = "PocketFitRemote";

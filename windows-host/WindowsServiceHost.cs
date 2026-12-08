@@ -1,5 +1,6 @@
 using System.Runtime.InteropServices;
 using System.Text;
+using static PocketFit.Hosting.ProcessInterop;
 
 namespace PocketFit.Hosting;
 
@@ -314,32 +315,6 @@ public static class WindowsServiceHost
         public uint ServiceSpecificExitCode;
         public uint CheckPoint;
         public uint WaitHint;
-    }
-
-    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
-    private struct StartupInfoW
-    {
-        public int Size;
-        public string? Reserved;
-        public string? Desktop;
-        public string? Title;
-        public int X, Y, XSize, YSize, XCountChars, YCountChars, FillAttribute;
-        public uint Flags;
-        public short ShowWindow;
-        public short Reserved2;
-        public IntPtr Reserved3;
-        public IntPtr StdInput;
-        public IntPtr StdOutput;
-        public IntPtr StdError;
-    }
-
-    [StructLayout(LayoutKind.Sequential)]
-    private struct ProcessInformation
-    {
-        public IntPtr ProcessHandle;
-        public IntPtr ThreadHandle;
-        public int ProcessId;
-        public int ThreadId;
     }
 
     [DllImport("advapi32.dll", SetLastError = true, CharSet = CharSet.Unicode)]

@@ -6,7 +6,7 @@ using System.Threading.Channels;
 using PocketFit.Hosting;
 
 internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, SharedVirtualGamepad sharedGamepad, Action<string> log,
-    bool allowSecureDesktop = false) : IDisposable
+    bool allowSecureDesktop, Func<ServiceSettings> getSessionSettings) : IDisposable
 {
     private readonly bool secureDesktopEnabled = allowSecureDesktop && WindowsInput.IsRunningAsSystem();
     private readonly object gate = new();
@@ -16,7 +16,7 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
     public string? ClientMode => clientMode;
     public bool Listening => listening;
 
-    public static RfcommHost? TryStart(SharedVirtualGamepad sharedGamepad, Action<string> log, bool allowSecureDesktop = false)
+    public static RfcommHost? TryStart(SharedVirtualGamepad sharedGamepad, Action<string> log, bool allowSecureDesktop, Func<ServiceSettings> getSessionSettings)
     {
         Socket? socket = null;
         try
@@ -30,7 +30,7 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
             var endpoint = (BluetoothEndpoint)socket.LocalEndPoint!;
             Advertise(endpoint, 0);
             log($"Bluetooth RFCOMM listening on channel {endpoint.Channel}");
-            return new RfcommHost(socket, endpoint, sharedGamepad, log, allowSecureDesktop);
+            return new RfcommHost(socket, endpoint, sharedGamepad, log, allowSecureDesktop, getSessionSettings);
         }
         catch (Exception error) when (error is SocketException or PlatformNotSupportedException or InvalidOperationException)
         {
@@ -78,6 +78,7 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
         if (hello != Wire.Hello || (!v1 && !v2 && !v3))
             throw new IOException("Unrecognized Pocket Fit Bluetooth client.");
 
+        var gamepadTiming = getSessionSettings().ResolveGamepadTiming();
         using var gamepadLease = sharedGamepad.Acquire();
         var gamepad = gamepadLease?.Gamepad;
         using var input = new WindowsInput(secureDesktopEnabled);
@@ -125,7 +126,7 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
         }
         try
         {
-            var router = new InputRouter(input, () => gamepadLease?.Gamepad, secureDesktopEnabled);
+            var router = new InputRouter(input, () => gamepadLease?.Gamepad, secureDesktopEnabled, gamepadTiming);
             using var deadline = new CancellationTokenSource();
             using var cancelRegistration = token.Register(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
             while (!token.IsCancellationRequested)

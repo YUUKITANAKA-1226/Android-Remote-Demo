@@ -33,22 +33,33 @@ internal sealed partial class HostForm : Form
     private readonly TextBox pin = UiBuilder.ReadOnlyField();
     private readonly TextBox fingerprint = UiBuilder.ReadOnlyField();
     private readonly string appVersion = TrayHelpers.AppVersion;
-    private readonly Label versionLabel = new() { AutoSize = true, ForeColor = Color.FromArgb(92, 110, 130) };
-    private readonly Label serviceStatus = new() { AutoSize = true, ForeColor = Color.FromArgb(72, 92, 114) };
-    private readonly Label connection = new() { AutoSize = true };
-    private readonly Label availability = new() { AutoSize = true };
-    private readonly Label gamepadStatus = new() { AutoSize = true, ForeColor = Color.FromArgb(72, 92, 114) };
-    private readonly Label encoderHint = new() { AutoSize = true, MaximumSize = new Size(590, 0), ForeColor = Color.FromArgb(72, 92, 114) };
+    private readonly Label versionLabel = new() { AutoSize = true, ForeColor = UiBuilder.InkMuted };
+    private readonly Label statusBadge = UiBuilder.CreateBadge("停止中");
+    private readonly Label headerSubtitle = new() { AutoSize = true, ForeColor = UiBuilder.InkMuted };
+    private readonly Label serviceStatus = new() { AutoSize = true, ForeColor = UiBuilder.InkMuted };
+    private readonly Label settingsLockHint = new()
+    {
+        AutoSize = true,
+        ForeColor = UiBuilder.InkMuted,
+        Text = "※ 配信設定を変更するときは上の「待ち受けを停止」を押してください。",
+        Visible = false
+    };
+    private readonly Label connection = new() { AutoSize = true, ForeColor = UiBuilder.InkPrimary };
+    private readonly Label availability = new() { AutoSize = true, ForeColor = UiBuilder.InkMuted };
+    private readonly Label gamepadStatus = new() { AutoSize = true, ForeColor = UiBuilder.InkMuted };
+    private readonly Label encoderHint = new() { AutoSize = true, MaximumSize = new Size(580, 0), ForeColor = UiBuilder.InkMuted };
     private readonly Label pairingHint = new()
     {
         AutoSize = true,
-        MaximumSize = new Size(590, 0),
-        ForeColor = Color.FromArgb(72, 92, 114),
-        Text = "Pocket Fitで「PCを探す」または接続を押すと、下の「承認して登録」だけで完了します（PIN不要・2回目以降は自動接続）。"
+        MaximumSize = new Size(580, 0),
+        ForeColor = UiBuilder.InkMuted,
+        Text = "Pocket Fitで「PCを探す」または接続を押すと、上部に確認コード付きの承認バーが出ます（PIN不要・2回目以降は自動接続）。"
     };
-    private readonly Label approvalText = new() { AutoSize = true, MaximumSize = new Size(590, 0), ForeColor = Color.FromArgb(16, 94, 156) };
+    private readonly Label approvalText = new() { AutoSize = true, MaximumSize = new Size(460, 0), ForeColor = UiBuilder.InfoFg };
+    private readonly Panel approvalBanner = new() { Dock = DockStyle.Top, AutoSize = true, AutoSizeMode = AutoSizeMode.GrowAndShrink, BackColor = UiBuilder.BannerBg, Padding = new Padding(16, 10, 16, 10), Visible = false };
     private readonly Button toggleService = UiBuilder.NewButton("サービスを有効化");
-    private readonly Button run = UiBuilder.NewButton("待ち受けを開始");
+    private readonly Button run = UiBuilder.NewButton("待ち受けを開始", ButtonTone.Primary);
+    private readonly Button disconnectBtn = UiBuilder.NewButton("切断");
     private readonly Button browse = UiBuilder.NewButton("参照…");
     private readonly Button setupFfmpeg = UiBuilder.NewButton("セットアップ");
     private readonly Button setupViiper = UiBuilder.NewButton("VIIPER取得");
@@ -58,8 +69,8 @@ internal sealed partial class HostForm : Form
     private readonly Button copyPin = UiBuilder.NewButton("コピー");
     private readonly Button copyIp = UiBuilder.NewButton("コピー");
     private readonly Button copyFingerprint = UiBuilder.NewButton("コピー");
-    private readonly Button approve = UiBuilder.NewButton("承認");
-    private readonly Button reject = UiBuilder.NewButton("拒否");
+    private readonly Button approve = UiBuilder.NewButton("承認して登録", ButtonTone.Primary);
+    private readonly Button reject = UiBuilder.NewButton("拒否", ButtonTone.Danger);
     private readonly List<Control> manualControls = [];
     private readonly TrustedDevices trustedDevices = new();
     private readonly bool isElevatedAdmin = ServiceIpcServer.IsCurrentProcessElevatedAdmin();
@@ -94,9 +105,9 @@ internal sealed partial class HostForm : Form
         Icon = Icon.ExtractAssociatedIcon(Application.ExecutablePath) ?? SystemIcons.Application;
         StartPosition = FormStartPosition.CenterScreen;
         AutoScaleMode = AutoScaleMode.Dpi;
-        ClientSize = new Size(720, 730);
-        MinimumSize = new Size(570, 620);
-        BackColor = Color.FromArgb(245, 247, 250);
+        ClientSize = new Size(700, 560);
+        MinimumSize = new Size(620, 500);
+        BackColor = UiBuilder.CanvasBg;
 
         trayMenu = new ContextMenuStrip();
         trayMenu.Items.Add("Pocket Fit Remoteを開く", null, (_, _) => ShowWindow());
@@ -128,6 +139,7 @@ internal sealed partial class HostForm : Form
     {
         toggleService.Click += async (_, _) => await ToggleServiceAsync();
         run.Click += async (_, _) => await ToggleAsync();
+        disconnectBtn.Click += async (_, _) => await DisconnectAsync();
         trayRun.Click += async (_, _) => await ToggleAsync();
         trayDisconnect.Click += async (_, _) => await DisconnectAsync();
         browse.Click += (_, _) => BrowseFfmpeg();
@@ -154,55 +166,119 @@ internal sealed partial class HostForm : Form
 
     private void BuildLayout()
     {
-        var page = new TableLayoutPanel { ColumnCount = 1, Dock = DockStyle.Top, AutoSize = true, Padding = new Padding(20, 14, 20, 14) };
-        page.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
-        var scroll = new Panel { Dock = DockStyle.Fill, AutoScroll = true };
-        scroll.Controls.Add(page);
-        Controls.Add(scroll);
+        var tabs = new TabControl
+        {
+            Dock = DockStyle.Fill,
+            Padding = new Point(14, 6)
+        };
+
+        // Tab 1: ホーム（接続・端末）
+        var homeTab = UiBuilder.CreateTabPage("ホーム", out var homePage);
+        var statusCard = UiBuilder.CreatePanel(homePage, "接続ステータス");
+        UiBuilder.AddField(statusCard, "待ち受け", availability);
+        UiBuilder.AddField(statusCard, "接続中", connection);
+        UiBuilder.AddField(statusCard, "配信先 IPv4", ip, UiBuilder.Row(copyIp, toggleManual));
+        AddManualField(statusCard, "SHA-256 指紋", fingerprint, copyFingerprint);
+        AddManualField(statusCard, "配信 PIN", pin, UiBuilder.Row(copyPin, renew));
+        SetManualVisible(false);
+        UiBuilder.AddWide(statusCard, pairingHint);
+
+        var toolsCard = UiBuilder.CreatePanel(homePage, "管理・診断");
+        var registeredBtn = UiBuilder.NewButton("登録済み端末");
+        registeredBtn.Click += (_, _) => ShowTrustedDevices();
+        var logBtn = UiBuilder.NewButton("ログを表示");
+        logBtn.Click += async (_, _) => await ShowLogAsync();
+        UiBuilder.AddWide(toolsCard, UiBuilder.Row(registeredBtn, logBtn));
+        tabs.TabPages.Add(homeTab);
+
+        // Tab 2: 配信・入力設定
+        var streamTab = UiBuilder.CreateTabPage("配信・入力設定", out var streamPage);
+        var streamCard = UiBuilder.CreatePanel(streamPage, "配信とエンコーダー");
+        UiBuilder.AddWide(streamCard, settingsLockHint);
+        UiBuilder.AddWide(streamCard, UiBuilder.Row(video, bluetooth));
+        UiBuilder.AddField(streamCard, "PCのIPv4", addresses);
+        UiBuilder.AddField(streamCard, "配信モニター", monitors);
+        UiBuilder.AddField(streamCard, "エンコーダー", encoders);
+        UiBuilder.AddWide(streamCard, encoderHint);
+        UiBuilder.AddWide(streamCard, auto1080pSingleMonitor);
+        UiBuilder.AddWide(streamCard, mutePcSpeaker);
+        UiBuilder.AddWide(streamCard, autoHotspot);
+        UiBuilder.AddWide(streamCard, startup);
+        tabs.TabPages.Add(streamTab);
+
+        // Tab 3: セットアップ（初回導入・常駐）
+        var setupTab = UiBuilder.CreateTabPage("セットアップ", out var setupPage);
+        var envCard = UiBuilder.CreatePanel(setupPage, "サービス・外部ツール");
+        UiBuilder.AddField(envCard, "UAC・ロック画面", serviceStatus, toggleService);
+        UiBuilder.AddField(envCard, "FFmpeg", ffmpeg, UiBuilder.Row(browse, setupFfmpeg));
+        UiBuilder.AddField(envCard, "仮想Xbox 360", gamepadStatus, UiBuilder.Row(setupViiper, openUsbIp));
+        tabs.TabPages.Add(setupTab);
+
+        // Tab 4: 詳細調整
+        var tuningTab = UiBuilder.CreateTabPage("詳細調整", out var tuningPage);
+        AddTuningSettings(tuningPage);
+        tabs.TabPages.Add(tuningTab);
+
+        // Approval banner (only visible when a device is waiting for approval)
+        approvalBanner.Paint += (_, e) =>
+        {
+            using var pen = new Pen(UiBuilder.BannerBorder);
+            e.Graphics.DrawLine(pen, 0, approvalBanner.Height - 1, approvalBanner.Width, approvalBanner.Height - 1);
+        };
+        approvalText.Font = new Font(Font, FontStyle.Bold);
+        var bannerLayout = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Top, AutoSize = true, BackColor = Color.Transparent, Margin = Padding.Empty };
+        bannerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        bannerLayout.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
+        bannerLayout.Controls.Add(approvalText, 0, 0);
+        bannerLayout.Controls.Add(UiBuilder.Row(approve, reject), 1, 0);
+        approvalBanner.Controls.Add(bannerLayout);
+
+        // Persistent top header bar
+        var header = new Panel
+        {
+            Dock = DockStyle.Top,
+            AutoSize = true,
+            AutoSizeMode = AutoSizeMode.GrowAndShrink,
+            BackColor = UiBuilder.HeaderBg,
+            Padding = new Padding(16, 12, 16, 10)
+        };
+        header.Paint += (_, e) =>
+        {
+            using var pen = new Pen(UiBuilder.CardBorder);
+            e.Graphics.DrawLine(pen, 0, header.Height - 1, header.Width, header.Height - 1);
+        };
+        var headerGrid = new TableLayoutPanel { ColumnCount = 2, Dock = DockStyle.Top, AutoSize = true, BackColor = Color.Transparent, Margin = Padding.Empty };
+        headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.Percent, 100));
+        headerGrid.ColumnStyles.Add(new ColumnStyle(SizeType.AutoSize));
 
         var title = new Label
         {
             Text = "Pocket Fit Remote",
             AutoSize = true,
-            Font = new Font(Font.FontFamily, 21f, FontStyle.Bold),
-            ForeColor = Color.FromArgb(27, 47, 70),
-            Margin = new Padding(0, 2, 10, 12)
+            Font = new Font(Font.FontFamily, 15f, FontStyle.Bold),
+            ForeColor = UiBuilder.InkPrimary,
+            Margin = new Padding(0, 0, 6, 0)
         };
         versionLabel.Text = $"v{appVersion}";
-        versionLabel.Margin = new Padding(0, 14, 0, 12);
-        page.Controls.Add(UiBuilder.Row(title, versionLabel));
+        versionLabel.Margin = new Padding(0, 6, 6, 0);
+        headerSubtitle.Margin = new Padding(2, 4, 0, 0);
 
-        var settings = UiBuilder.CreatePanel(page, "待ち受け設定");
-        UiBuilder.AddField(settings, "UAC・ロック画面", serviceStatus, toggleService);
-        UiBuilder.AddWide(settings, UiBuilder.Row(bluetooth, video));
-        UiBuilder.AddField(settings, "PCのIPv4", addresses);
-        UiBuilder.AddField(settings, "配信モニター", monitors);
-        UiBuilder.AddWide(settings, auto1080pSingleMonitor);
-        UiBuilder.AddWide(settings, autoHotspot);
-        UiBuilder.AddField(settings, "FFmpeg", ffmpeg, UiBuilder.Row(browse, setupFfmpeg));
-        UiBuilder.AddField(settings, "エンコーダー", encoders);
-        UiBuilder.AddWide(settings, encoderHint);
-        UiBuilder.AddWide(settings, mutePcSpeaker);
-        UiBuilder.AddField(settings, "仮想Xbox 360", gamepadStatus, UiBuilder.Row(setupViiper, openUsbIp));
-        UiBuilder.AddWide(settings, UiBuilder.Row(run, startup));
+        var titleStack = new TableLayoutPanel { ColumnCount = 1, AutoSize = true, Dock = DockStyle.Fill, Margin = Padding.Empty };
+        titleStack.Controls.Add(UiBuilder.Row(title, versionLabel, statusBadge), 0, 0);
+        titleStack.Controls.Add(headerSubtitle, 0, 1);
 
-        var clients = UiBuilder.CreatePanel(page, "Pocket Fitから接続");
-        approvalText.Font = new Font(Font, FontStyle.Bold);
-        UiBuilder.AddWide(clients, availability);
-        UiBuilder.AddWide(clients, pairingHint);
-        UiBuilder.AddField(clients, "配信先のIPv4", ip, UiBuilder.Row(copyIp, toggleManual));
-        AddManualField(clients, "SHA-256 指紋", fingerprint, copyFingerprint);
-        AddManualField(clients, "配信PIN", pin, UiBuilder.Row(copyPin, renew));
-        SetManualVisible(false);
-        UiBuilder.AddWide(clients, connection);
-        UiBuilder.AddWide(clients, approvalText);
-        var disconnect = UiBuilder.NewButton("接続を切断");
-        disconnect.Click += async (_, _) => await DisconnectAsync();
-        var log = UiBuilder.NewButton("ログを表示");
-        log.Click += async (_, _) => await ShowLogAsync();
-        var registered = UiBuilder.NewButton("登録済み端末");
-        registered.Click += (_, _) => ShowTrustedDevices();
-        UiBuilder.AddWide(clients, UiBuilder.Row(approve, reject, registered, disconnect, log));
+        var headerActions = UiBuilder.Row(run, disconnectBtn);
+        headerActions.Anchor = AnchorStyles.Right;
+        headerActions.Margin = new Padding(8, 6, 0, 0);
+
+        headerGrid.Controls.Add(titleStack, 0, 0);
+        headerGrid.Controls.Add(headerActions, 1, 0);
+        header.Controls.Add(headerGrid);
+
+        // Dock order: Fill first, then Top banners from bottom to top.
+        Controls.Add(tabs);
+        Controls.Add(approvalBanner);
+        Controls.Add(header);
     }
 
     private void AddManualField(TableLayoutPanel table, string text, Control field, Control action)

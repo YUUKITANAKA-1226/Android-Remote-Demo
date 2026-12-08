@@ -2,6 +2,7 @@ package io.pocketfit.remote;
 
 import android.media.AudioAttributes;
 import android.media.AudioFormat;
+import android.media.AudioTimestamp;
 import android.media.AudioTrack;
 import android.media.MediaCodec;
 import android.media.MediaFormat;
@@ -18,8 +19,10 @@ import java.util.ArrayDeque;
 import java.util.Arrays;
 
 final class StreamAudio implements AutoCloseable {
-    static final int MIN_BUFFER_MS = 20;
+    static final int MIN_BUFFER_MS = 5;
     static final int MAX_BUFFER_MS = 120;
+    static final int DEFAULT_ULTRA_LOW_MS = 18;
+    static final int DEFAULT_ACTION_MS = 25;
     static final int DEFAULT_VIDEO_PRIORITY_MS = 35;
     static final int DEFAULT_BALANCED_MS = 60;
     static final int DEFAULT_AUDIO_PRIORITY_MS = 100;
@@ -30,49 +33,65 @@ final class StreamAudio implements AutoCloseable {
     private static final int MAX_OPUS_PACKET_BYTES = 4096;
     private static final long IDLE_PAUSE_MS = 120L;
     private static final long UNDERRUN_REPRIME_COOLDOWN_MS = 500L;
-    private static final long RATE_ADJUST_INTERVAL_MS = 250L;
-    private static final long CATCHUP_SUSTAIN_MS = 350L;
-    private static final long CATCHUP_TRIM_INTERVAL_MS = 120L;
-    private static final long CATCHUP_EXCESS_MS = 45L;
-    private static final float QUEUE_EMA_DECAY = 0.92f;
-    private static final float QUEUE_EMA_ALPHA = 0.08f;
-    private static final float DRIFT_FAST_THRESHOLD = 6.0f;
-    private static final float DRIFT_MEDIUM_THRESHOLD = 3.0f;
-    private static final float DRIFT_NORMAL_THRESHOLD = 1.2f;
-    private static final float DRIFT_FAST_RATE = 1.015f;
-    private static final float DRIFT_MEDIUM_RATE = 1.005f;
+    private static final long CATCHUP_SUSTAIN_MS = 250L;
+    private static final long CATCHUP_TRIM_INTERVAL_MS = 100L;
+    private static final long LATENCY_SAMPLE_INTERVAL_MS = 200L;
+    private static final float LATENCY_EMA_DECAY = 0.85f;
+    private static final float LATENCY_EMA_ALPHA = 0.15f;
+    private static final double DRIFT_FAST_STEP = 1.020;   // +2.0% (~20 ms/s catch-up)
+    private static final double DRIFT_MEDIUM_STEP = 1.008; // +0.8% (~8 ms/s catch-up, inaudible)
     private static final long OPUS_DEQUEUE_IN_TIMEOUT_US = 5_000L;
     private static final long OPUS_DEQUEUE_OUT_TIMEOUT_US = 2_000L;
-    private static final long OPUS_FRAME_STEP_US = 10_000L;
-    private final AudioTrack track;
+
+    private volatile AudioTrack track;
+    private volatile NativeAudioOutput nativeOut;
+    private volatile String activeBackendLabel;
+    private volatile boolean fastTrack;
     private final MediaCodec opusDecoder;
     private final MediaCodec.BufferInfo opusInfo = new MediaCodec.BufferInfo();
+    private final AudioTimestamp audioTimestamp = new AudioTimestamp();
     private final ArrayDeque<byte[]> pending = new ArrayDeque<>();
+    private final AudioPacketOrder udpOrder;
     private final int maxPending;
+    private final int startFrames;
     private final int startBytes;
     private final int targetBufferMs;
     private final int baseSampleRate;
+    private final int packetDurationMs;
     private final boolean opus;
+    private final boolean udpPcm;
     private final Thread writer;
     private volatile float volume;
     private volatile boolean closed;
     private volatile boolean playing;
     private volatile int discarded;
+    private volatile long latestQueueLatencyMs = -1;
+    private volatile long latestHalLatencyMs = -1;
     private boolean loggedPlaybackStart;
     private int reprimed;
     private int rateAdjusts;
     private int catchupTrims;
-    private int currentSampleRate;
     private int lastUnderrunCount;
     private long lastUnderrunReprimeMs;
-    private long lastRateAdjustMs;
     private long highBufferSinceMs;
     private long lastTrimMs;
+    private long lastLatencySampleMs;
     private long totalFramesWritten;
-    private float smoothedQueueDepth;
+    private float smoothedLatencyMs;
+    private double resampleStep = 1.0;
+    private double resamplePhase;
+    private short prevLeft, prevRight;
+    private boolean hasPrevSample;
     private byte[] decodedScratch = new byte[4096];
+    private byte[] resampledScratch = new byte[4096];
     private long opusPtsUs;
     private int bytesToPrime;
+    private long queueLatencySumMs;
+    private long queueLatencySamples;
+    private long queueLatencyMaxMs;
+    private long halLatencySumMs;
+    private long halLatencySamples;
+    private long halLatencyMaxMs;
 
     static int clampBufferMs(int ms) {
         return Math.max(MIN_BUFFER_MS, Math.min(MAX_BUFFER_MS, ms));
@@ -82,40 +101,81 @@ final class StreamAudio implements AutoCloseable {
         return Build.VERSION.SDK_INT >= 29;
     }
 
-    static StreamAudio open(int rate, int requestedStartMs, boolean opus) {
+    static StreamAudio open(int rate, int requestedStartMs, boolean opus, boolean udpPcm, int packetDurationMs,
+                            RemotePrefs.StreamTuning tuning) {
         int startMs = clampBufferMs(requestedStartMs);
-        // Keep AudioTrack ring buffer roomy to absorb Wi-Fi jitter and OS scheduling hiccups;
-        // on API 31+ setStartThresholdInFrames preserves the requested startMs latency.
-        int capacityMs = Math.max(startMs + 80, startMs * 2);
-        int maxPendingBlocks = opus ? Math.max(20, (startMs / 10) + 14) : Math.max(10, (startMs / 10) + 6);
-        int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
-        if (min <= 0) return null;
-        int bufferFrames = Math.max((min + FRAME_BYTES - 1) / FRAME_BYTES, rate * capacityMs / 1_000);
-        AudioTrack track = null;
+        int pktMs = packetDurationMs == 5 ? 5 : (opus ? 10 : 5);
+        int maxPendingBlocks = Math.max(16, (startMs / pktMs) + 12);
+        String label = codecLabel(opus, udpPcm, pktMs);
+
         MediaCodec decoder = null;
+        NativeAudioOutput nativeAudio = null;
+        AudioTrack audioTrack = null;
         try {
             if (opus) decoder = openOpusDecoder(rate);
-            track = new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder()
-                    .setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
-                    .setAudioFormat(new AudioFormat.Builder().setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
-                            .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
-                    .setBufferSizeInBytes(bufferFrames * FRAME_BYTES)
-                    .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY).build();
-            int startFrames = track.getBufferSizeInFrames();
-            if (Build.VERSION.SDK_INT >= 31) {
-                int target = rate * startMs / 1_000;
-                startFrames = track.setStartThresholdInFrames(Math.min(startFrames, target));
+            if (tuning.useAAudio()) {
+                nativeAudio = NativeAudioOutput.open(rate);
             }
-            Log.i(TAG, "Audio configured: codec=" + (opus ? "Opus" : "PCM") + ", target=" + startMs
-                    + " ms, start=" + startFrames + " frames, capacity=" + track.getBufferSizeInFrames()
+            if (nativeAudio != null) {
+                int targetFrames = Math.max(1, rate * startMs / 1_000);
+                String backend = nativeAudio.backendLabel();
+                Log.i(TAG, "Audio configured: codec=" + label + ", backend=" + backend
+                        + ", exclusive=" + nativeAudio.isExclusive() + ", mmap=" + nativeAudio.isMMap()
+                        + ", burst=" + nativeAudio.framesPerBurst() + " frames ("
+                        + String.format(java.util.Locale.US, "%.2f", nativeAudio.framesPerBurst() * 1000.0 / rate) + " ms)"
+                        + ", hwBuf=" + nativeAudio.bufferSizeFrames() + "/" + nativeAudio.bufferCapacityFrames() + " frames"
+                        + ", target=" + startMs + " ms (" + targetFrames + " frames), queue=" + maxPendingBlocks);
+                return new StreamAudio(null, nativeAudio, backend, true, decoder, maxPendingBlocks,
+                        targetFrames, targetFrames * FRAME_BYTES, startMs, rate, pktMs, opus, udpPcm, tuning);
+            }
+
+            audioTrack = openAudioTrack(rate, startMs);
+            if (audioTrack == null) {
+                if (decoder != null) try { decoder.release(); } catch (RuntimeException ignored) { }
+                return null;
+            }
+            int actualBufferFrames = audioTrack.getBufferSizeInFrames();
+            int resolvedStartFrames = actualBufferFrames;
+            if (Build.VERSION.SDK_INT >= 31) {
+                int target = Math.max(1, rate * startMs / 1_000);
+                resolvedStartFrames = audioTrack.setStartThresholdInFrames(Math.min(actualBufferFrames, target));
+            }
+            boolean isFast = Build.VERSION.SDK_INT >= 29
+                    && audioTrack.getPerformanceMode() == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY;
+            String backend = isFast ? "Fast" : "Normal";
+            int minBytes = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+            int minFrames = minBytes > 0 ? (minBytes + FRAME_BYTES - 1) / FRAME_BYTES : 0;
+            Log.i(TAG, "Audio configured: codec=" + label + ", backend=AudioTrack(" + backend + ")"
+                    + ", fastTrack=" + isFast
+                    + ", target=" + startMs + " ms, start=" + resolvedStartFrames + " frames ("
+                    + (resolvedStartFrames * 1000L / rate) + " ms), capacity=" + actualBufferFrames
+                    + " frames (" + (actualBufferFrames * 1000L / rate) + " ms), min=" + minFrames
                     + " frames, queue=" + maxPendingBlocks);
-            return new StreamAudio(track, decoder, maxPendingBlocks, startFrames * FRAME_BYTES, startMs, rate, opus);
+            return new StreamAudio(audioTrack, null, backend, isFast, decoder, maxPendingBlocks,
+                    resolvedStartFrames, resolvedStartFrames * FRAME_BYTES, startMs, rate, pktMs, opus, udpPcm, tuning);
         } catch (IOException | RuntimeException error) {
             if (decoder != null) try { decoder.release(); } catch (RuntimeException ignored) { }
-            if (track != null) track.release();
+            if (nativeAudio != null) nativeAudio.close();
+            if (audioTrack != null) audioTrack.release();
             Log.w(TAG, "Audio output unavailable", error);
             return null;
         }
+    }
+
+    private static AudioTrack openAudioTrack(int rate, int startMs) {
+        int capacityMs = startMs <= 20
+                ? Math.max(startMs + 25, startMs * 2)
+                : Math.max(startMs + 50, startMs * 2);
+        int min = AudioTrack.getMinBufferSize(rate, AudioFormat.CHANNEL_OUT_STEREO, AudioFormat.ENCODING_PCM_16BIT);
+        if (min <= 0) return null;
+        int minFrames = (min + FRAME_BYTES - 1) / FRAME_BYTES;
+        int bufferFrames = Math.max(minFrames, rate * capacityMs / 1_000);
+        return new AudioTrack.Builder().setAudioAttributes(new AudioAttributes.Builder()
+                .setUsage(AudioAttributes.USAGE_GAME).setContentType(AudioAttributes.CONTENT_TYPE_MUSIC).build())
+                .setAudioFormat(new AudioFormat.Builder().setSampleRate(rate).setChannelMask(AudioFormat.CHANNEL_OUT_STEREO)
+                        .setEncoding(AudioFormat.ENCODING_PCM_16BIT).build())
+                .setBufferSizeInBytes(bufferFrames * FRAME_BYTES)
+                .setPerformanceMode(AudioTrack.PERFORMANCE_MODE_LOW_LATENCY).build();
     }
 
     private static MediaCodec openOpusDecoder(int rate) throws IOException {
@@ -141,29 +201,69 @@ final class StreamAudio implements AutoCloseable {
         return codec;
     }
 
-    private StreamAudio(AudioTrack track, MediaCodec opusDecoder, int maxPending, int startBytes, int targetBufferMs, int baseSampleRate, boolean opus) {
+    private static String codecLabel(boolean opus, boolean udpPcm, int packetDurationMs) {
+        if (opus) return packetDurationMs == 5 ? "Opus5" : "Opus";
+        return udpPcm ? "PCM5" : "PCM";
+    }
+
+    private StreamAudio(AudioTrack track, NativeAudioOutput nativeOut, String backendLabel, boolean fastTrack,
+                        MediaCodec opusDecoder, int maxPending, int startFrames, int startBytes,
+                        int targetBufferMs, int baseSampleRate, int packetDurationMs,
+                        boolean opus, boolean udpPcm, RemotePrefs.StreamTuning tuning) {
         this.track = track;
+        this.nativeOut = nativeOut;
+        this.activeBackendLabel = backendLabel;
+        this.fastTrack = fastTrack;
         this.opusDecoder = opusDecoder;
         this.maxPending = maxPending;
+        this.startFrames = startFrames;
         this.startBytes = startBytes;
         this.targetBufferMs = targetBufferMs;
         this.baseSampleRate = baseSampleRate;
-        this.currentSampleRate = baseSampleRate;
+        this.packetDurationMs = packetDurationMs;
         this.opus = opus;
+        this.udpPcm = udpPcm;
+        this.smoothedLatencyMs = targetBufferMs;
+        udpOrder = new AudioPacketOrder(this::addPending, tuning.audioMaxForwardPackets(), tuning.audioGapWaitMs());
         writer = new Thread(this::play, "PocketFit audio output");
         writer.start();
     }
 
     boolean isOpus() { return opus; }
+    boolean isFastTrack() { return fastTrack; }
+    String backendLabel() { return activeBackendLabel; }
+    String codecLabel() { return codecLabel(opus, udpPcm, packetDurationMs); }
     int targetBufferMs() { return targetBufferMs; }
+    long latestQueueLatencyMs() { return latestQueueLatencyMs; }
+    long latestHalLatencyMs() { return latestHalLatencyMs; }
+    long avgQueueLatencyMs() { return queueLatencySamples > 0 ? Math.round((double) queueLatencySumMs / queueLatencySamples) : -1; }
+    long maxQueueLatencyMs() { return queueLatencySamples > 0 ? queueLatencyMaxMs : -1; }
+    long avgHalLatencyMs() { return halLatencySamples > 0 ? Math.round((double) halLatencySumMs / halLatencySamples) : -1; }
+    long maxHalLatencyMs() { return halLatencySamples > 0 ? halLatencyMaxMs : -1; }
 
     int underrunCount() {
         if (closed || !playing) return 0;
-        try { return track.getUnderrunCount(); }
+        NativeAudioOutput n = nativeOut;
+        if (n != null) return n.underrunCount();
+        AudioTrack t = track;
+        if (t == null) return 0;
+        try { return t.getUnderrunCount(); }
         catch (IllegalStateException ignored) { return 0; }
     }
 
     int discardedCount() { return discarded; }
+
+    long audioGapWaits() {
+        synchronized (pending) {
+            return udpOrder.audioGapWaits();
+        }
+    }
+
+    long audioGapTimeouts() {
+        synchronized (pending) {
+            return udpOrder.audioGapTimeouts();
+        }
+    }
 
     void enqueue(byte[] packet, int length, float gain) throws IOException {
         if (opus) {
@@ -178,13 +278,37 @@ final class StreamAudio implements AutoCloseable {
         synchronized (pending) {
             if (closed) return;
             volume = gain;
-            if (pending.size() == maxPending) {
-                pending.removeFirst();
-                discarded++;
-            }
-            pending.addLast(copy);
+            udpOrder.resetForTcp();
+            addPending(copy);
             pending.notify();
         }
+    }
+
+    void enqueueUdp(int sequence, byte[] packet, int offset, int length, float gain) throws IOException {
+        if (opus) {
+            if (length <= 0 || length > MAX_OPUS_PACKET_BYTES) throw new IOException("不正なOpusパケットです");
+        } else if (udpPcm) {
+            if (length <= 0 || (length % FRAME_BYTES) != 0 || length > MAX_PCM_BLOCK_BYTES) {
+                throw new IOException("不正なUDP PCMパケットです");
+            }
+        } else {
+            throw new IOException("予期しないUDP音声パケットです");
+        }
+        byte[] copy = Arrays.copyOfRange(packet, offset, offset + length);
+        synchronized (pending) {
+            if (closed) return;
+            volume = gain;
+            udpOrder.offer(sequence, copy, SystemClock.elapsedRealtime());
+            pending.notify();
+        }
+    }
+
+    private void addPending(byte[] packet) {
+        if (pending.size() == maxPending) {
+            pending.removeFirst();
+            discarded++;
+        }
+        pending.addLast(packet);
     }
 
     private void play() {
@@ -198,7 +322,15 @@ final class StreamAudio implements AutoCloseable {
                 int queuedAfterTake = 0;
                 boolean timedOutWhilePlaying = false;
                 synchronized (pending) {
+                    udpOrder.expire(SystemClock.elapsedRealtime());
                     while (pending.isEmpty() && !closed) {
+                        long now = SystemClock.elapsedRealtime();
+                        long reorderWait = udpOrder.waitMs(now);
+                        if (reorderWait > 0) {
+                            pending.wait(reorderWait);
+                            udpOrder.expire(SystemClock.elapsedRealtime());
+                            continue;
+                        }
                         if (playing) {
                             long waitStart = SystemClock.elapsedRealtime();
                             pending.wait(IDLE_PAUSE_MS);
@@ -218,36 +350,46 @@ final class StreamAudio implements AutoCloseable {
                     }
                 }
                 if (timedOutWhilePlaying) {
-                    // WASAPI loopback stops sending during PC silence; pause and flush cleanly
-                    // so AudioTrack doesn't spin into underruns and properly re-primes on resume.
                     pauseForReprime();
                     continue;
+                }
+                if (nativeOut != null && nativeOut.isDisconnected()) {
+                    if (!recoverDisconnectedNative()) break;
+                    lastVolume = -1;
                 }
                 boolean skipWrite = false;
                 if (playing) {
                     int currentUnderruns = safeUnderrunCount();
                     if (currentUnderruns > lastUnderrunCount) {
+                        int delta = currentUnderruns - lastUnderrunCount;
                         lastUnderrunCount = currentUnderruns;
                         highBufferSinceMs = 0;
+                        resampleStep = 1.0;
                         long now = SystemClock.elapsedRealtime();
-                        if (queuedAfterTake <= 1 && now - lastUnderrunReprimeMs >= UNDERRUN_REPRIME_COOLDOWN_MS) {
+                        // For AAudio (3ms burst), avoid flushing the ring on a single 1-burst hiccup;
+                        // only reprime if multiple bursts starved consecutively.
+                        boolean severe = nativeOut == null || delta >= 3;
+                        if (severe && queuedAfterTake <= 1 && now - lastUnderrunReprimeMs >= UNDERRUN_REPRIME_COOLDOWN_MS) {
                             lastUnderrunReprimeMs = now;
                             pauseForReprime();
                         }
                     } else {
-                        adjustPlaybackRateForDrift(queuedAfterTake);
-                        skipWrite = shouldTrimForCatchup(queuedAfterTake);
+                        long totalQueuedMs = trackQueuedMs() + (long) queuedAfterTake * packetDurationMs;
+                        sampleLatencyMetrics(totalQueuedMs);
+                        updateSoftwareDriftControl(totalQueuedMs);
+                        skipWrite = shouldTrimForCatchup(totalQueuedMs);
                     }
                 }
                 float gain = volume;
                 if (gain != lastVolume) {
-                    track.setVolume(gain);
+                    if (nativeOut != null) nativeOut.setVolume(gain);
+                    else if (track != null) track.setVolume(gain);
                     lastVolume = gain;
                 }
                 if (opus && opusDecoder != null) {
                     decodeAndWriteOpus(packet, skipWrite);
                 } else if (!skipWrite) {
-                    writePcm(packet, packet.length);
+                    writePcmMaybeResampled(packet, packet.length);
                 }
             }
         } catch (InterruptedException ignored) {
@@ -264,74 +406,166 @@ final class StreamAudio implements AutoCloseable {
             } catch (RuntimeException ignored) { }
             try {
                 if (playing || reprimed > 0) {
-                    Log.i(TAG, "Audio stopped: underruns=" + safeUnderrunCount()
-                            + ", skipped blocks=" + discarded
+                    Log.i(TAG, "Audio stopped: codec=" + codecLabel() + ", backend=" + activeBackendLabel
+                            + ", underruns=" + safeUnderrunCount()
+                            + ", skipped=" + discarded
                             + ", reprimes=" + reprimed
-                            + ", rateAdjusts=" + rateAdjusts
-                            + ", catchupTrims=" + catchupTrims);
+                            + ", driftAdjusts=" + rateAdjusts
+                            + ", catchupTrims=" + catchupTrims
+                            + ", queueMs(avg/max)=" + avgQueueLatencyMs() + "/" + maxQueueLatencyMs()
+                            + ", halMs(avg/max)=" + avgHalLatencyMs() + "/" + maxHalLatencyMs());
                 }
-            } finally { track.release(); }
+            } finally {
+                NativeAudioOutput n = nativeOut;
+                nativeOut = null;
+                if (n != null) n.close();
+                AudioTrack t = track;
+                track = null;
+                if (t != null) t.release();
+            }
         }
     }
 
+    private boolean recoverDisconnectedNative() {
+        Log.i(TAG, "AAudio stream disconnected (audio route changed); reopening...");
+        NativeAudioOutput old = nativeOut;
+        nativeOut = null;
+        if (old != null) old.close();
+        playing = false;
+        bytesToPrime = startBytes;
+        totalFramesWritten = 0;
+        highBufferSinceMs = 0;
+        smoothedLatencyMs = targetBufferMs;
+        resampleStep = 1.0;
+        resamplePhase = 0.0;
+        hasPrevSample = false;
+        lastUnderrunCount = 0;
+
+        NativeAudioOutput reopened = NativeAudioOutput.open(baseSampleRate);
+        if (reopened != null) {
+            nativeOut = reopened;
+            activeBackendLabel = reopened.backendLabel();
+            fastTrack = true;
+            Log.i(TAG, "AAudio reopened: backend=" + activeBackendLabel
+                    + ", burst=" + reopened.framesPerBurst() + " frames");
+            return true;
+        }
+        AudioTrack fallback = openAudioTrack(baseSampleRate, targetBufferMs);
+        if (fallback == null) return false;
+        if (Build.VERSION.SDK_INT >= 31) {
+            int target = Math.max(1, baseSampleRate * targetBufferMs / 1_000);
+            fallback.setStartThresholdInFrames(Math.min(fallback.getBufferSizeInFrames(), target));
+        }
+        track = fallback;
+        fastTrack = Build.VERSION.SDK_INT >= 29
+                && fallback.getPerformanceMode() == AudioTrack.PERFORMANCE_MODE_LOW_LATENCY;
+        activeBackendLabel = fastTrack ? "Fast" : "Normal";
+        Log.i(TAG, "Audio recovered via AudioTrack(" + activeBackendLabel + ")");
+        return true;
+    }
+
+    private void sampleLatencyMetrics(long totalQueuedMs) {
+        long now = SystemClock.elapsedRealtime();
+        if (now - lastLatencySampleMs < LATENCY_SAMPLE_INTERVAL_MS) return;
+        lastLatencySampleMs = now;
+        latestQueueLatencyMs = totalQueuedMs;
+        queueLatencySumMs += totalQueuedMs;
+        queueLatencySamples++;
+        if (totalQueuedMs > queueLatencyMaxMs) queueLatencyMaxMs = totalQueuedMs;
+
+        NativeAudioOutput n = nativeOut;
+        if (n != null) {
+            int halMs = n.estimatedTotalLatencyMs();
+            if (halMs >= 0 && halMs <= 400) {
+                latestHalLatencyMs = halMs;
+                halLatencySumMs += halMs;
+                halLatencySamples++;
+                if (halMs > halLatencyMaxMs) halLatencyMaxMs = halMs;
+            }
+            return;
+        }
+        AudioTrack t = track;
+        if (t == null) return;
+        try {
+            if (t.getTimestamp(audioTimestamp) && audioTimestamp.framePosition > 0) {
+                long pendingFrames = totalFramesWritten - audioTimestamp.framePosition;
+                long ageMs = (System.nanoTime() - audioTimestamp.nanoTime) / 1_000_000L;
+                if (pendingFrames >= 0 && pendingFrames <= baseSampleRate && ageMs >= -50 && ageMs <= 250) {
+                    long halMs = Math.max(0L, pendingFrames * 1_000L / baseSampleRate - ageMs);
+                    if (halMs <= 400L) {
+                        latestHalLatencyMs = halMs;
+                        halLatencySumMs += halMs;
+                        halLatencySamples++;
+                        if (halMs > halLatencyMaxMs) halLatencyMaxMs = halMs;
+                    }
+                }
+            }
+        } catch (IllegalStateException ignored) { }
+    }
+
     private int safeUnderrunCount() {
-        try { return track.getUnderrunCount(); }
+        NativeAudioOutput n = nativeOut;
+        if (n != null) return n.underrunCount();
+        AudioTrack t = track;
+        if (t == null) return lastUnderrunCount;
+        try { return t.getUnderrunCount(); }
         catch (IllegalStateException ignored) { return lastUnderrunCount; }
     }
 
     private void pauseForReprime() {
         if (!playing) return;
-        try {
-            track.pause();
-            track.flush();
-        } catch (IllegalStateException ignored) { }
+        if (nativeOut != null) {
+            nativeOut.flush();
+        } else if (track != null) {
+            try {
+                track.pause();
+                track.flush();
+            } catch (IllegalStateException ignored) { }
+        }
         playing = false;
         bytesToPrime = startBytes;
         totalFramesWritten = 0;
         highBufferSinceMs = 0;
-        smoothedQueueDepth = 0f;
-        resetPlaybackRate();
+        smoothedLatencyMs = targetBufferMs;
+        resampleStep = 1.0;
+        resamplePhase = 0.0;
+        hasPrevSample = false;
         lastUnderrunCount = safeUnderrunCount();
         reprimed++;
     }
 
-    private void resetPlaybackRate() {
-        if (currentSampleRate == baseSampleRate) return;
-        try {
-            if (track.setPlaybackRate(baseSampleRate) == AudioTrack.SUCCESS) {
-                currentSampleRate = baseSampleRate;
-            }
-        } catch (RuntimeException ignored) { }
-    }
-
-    private void adjustPlaybackRateForDrift(int queuedBlocks) {
-        smoothedQueueDepth = smoothedQueueDepth * QUEUE_EMA_DECAY + queuedBlocks * QUEUE_EMA_ALPHA;
-        long now = SystemClock.elapsedRealtime();
-        if (now - lastRateAdjustMs < RATE_ADJUST_INTERVAL_MS) return;
-
-        int desired = currentSampleRate;
-        if (smoothedQueueDepth >= DRIFT_FAST_THRESHOLD) {
-            desired = Math.round(baseSampleRate * DRIFT_FAST_RATE);
-        } else if (smoothedQueueDepth >= DRIFT_MEDIUM_THRESHOLD) {
-            desired = Math.round(baseSampleRate * DRIFT_MEDIUM_RATE);
-        } else if (smoothedQueueDepth <= DRIFT_NORMAL_THRESHOLD) {
-            desired = baseSampleRate;
+    /**
+     * Adjusts playback drain speed in software (without calling AudioTrack.setPlaybackRate) so Android
+     * keeps native 48 kHz Fast Track / AAudio MMAP active while continuously pulling buffer buildup
+     * back down to targetBufferMs.
+     */
+    private void updateSoftwareDriftControl(long totalQueuedMs) {
+        smoothedLatencyMs = smoothedLatencyMs * LATENCY_EMA_DECAY + totalQueuedMs * LATENCY_EMA_ALPHA;
+        float excess = smoothedLatencyMs - targetBufferMs;
+        double desired = resampleStep;
+        if (excess >= 20f) {
+            desired = DRIFT_FAST_STEP;
+        } else if (excess >= 8f) {
+            desired = DRIFT_MEDIUM_STEP;
+        } else if (excess <= 3f) {
+            desired = 1.0;
         }
-        if (desired != currentSampleRate) {
-            try {
-                if (track.setPlaybackRate(desired) == AudioTrack.SUCCESS) {
-                    currentSampleRate = desired;
-                    lastRateAdjustMs = now;
-                    rateAdjusts++;
-                }
-            } catch (RuntimeException ignored) { }
+        if (desired != resampleStep) {
+            resampleStep = desired;
+            rateAdjusts++;
         }
     }
 
     private long trackQueuedMs() {
         if (!playing) return 0;
+        NativeAudioOutput n = nativeOut;
+        if (n != null) {
+            return (long) n.queuedFrames() * 1_000L / baseSampleRate;
+        }
+        AudioTrack t = track;
+        if (t == null) return 0;
         try {
-            long head = track.getPlaybackHeadPosition() & 0xFFFF_FFFFL;
+            long head = t.getPlaybackHeadPosition() & 0xFFFF_FFFFL;
             long diff = totalFramesWritten - head;
             if (diff <= 0 || diff > baseSampleRate * 2L) return 0;
             return diff * 1_000L / baseSampleRate;
@@ -340,17 +574,17 @@ final class StreamAudio implements AutoCloseable {
         }
     }
 
-    private boolean shouldTrimForCatchup(int queuedBlocks) {
-        long totalQueuedMs = trackQueuedMs() + (long) queuedBlocks * (opus ? 10L : 15L);
+    private boolean shouldTrimForCatchup(long totalQueuedMs) {
+        long excessThreshold = Math.max(25L, Math.min(45L, targetBufferMs + 15L));
         long now = SystemClock.elapsedRealtime();
-        if (totalQueuedMs >= targetBufferMs + CATCHUP_EXCESS_MS) {
+        if (totalQueuedMs >= targetBufferMs + excessThreshold) {
             if (highBufferSinceMs == 0) highBufferSinceMs = now;
             if (now - highBufferSinceMs >= CATCHUP_SUSTAIN_MS && now - lastTrimMs >= CATCHUP_TRIM_INTERVAL_MS) {
                 lastTrimMs = now;
                 catchupTrims++;
                 return true;
             }
-        } else if (totalQueuedMs <= targetBufferMs + 20L) {
+        } else if (totalQueuedMs <= targetBufferMs + 10L) {
             highBufferSinceMs = 0;
         }
         return false;
@@ -368,7 +602,7 @@ final class StreamAudio implements AutoCloseable {
                 inBuf.clear();
                 inBuf.put(packet);
                 opusDecoder.queueInputBuffer(inIndex, 0, packet.length, opusPtsUs, 0);
-                opusPtsUs += OPUS_FRAME_STEP_US;
+                opusPtsUs += packetDurationMs * 1_000L;
             }
         }
         drainOpusOutput(OPUS_DEQUEUE_OUT_TIMEOUT_US, skipWrite);
@@ -387,16 +621,91 @@ final class StreamAudio implements AutoCloseable {
                 if (decodedScratch.length < size) decodedScratch = new byte[size];
                 outBuf.position(opusInfo.offset);
                 outBuf.get(decodedScratch, 0, size);
-                writePcm(decodedScratch, size);
+                writePcmMaybeResampled(decodedScratch, size);
             }
             opusDecoder.releaseOutputBuffer(outIndex, false);
         }
     }
 
+    private void writePcmMaybeResampled(byte[] pcm, int totalLength) {
+        int inFrames = totalLength / FRAME_BYTES;
+        if (inFrames <= 0) return;
+        double step = playing ? resampleStep : 1.0;
+        if (step <= 1.0001) {
+            int lastBase = (inFrames - 1) * FRAME_BYTES;
+            prevLeft = readLe16(pcm, lastBase);
+            prevRight = readLe16(pcm, lastBase + 2);
+            hasPrevSample = true;
+            resamplePhase = 0.0;
+            writePcm(pcm, inFrames * FRAME_BYTES);
+            return;
+        }
+        int outLen = resampleCompress(pcm, inFrames, step);
+        if (outLen > 0) writePcm(resampledScratch, outLen);
+    }
+
+    private int resampleCompress(byte[] pcm, int inFrames, double step) {
+        if (resampledScratch.length < inFrames * FRAME_BYTES) {
+            resampledScratch = new byte[inFrames * FRAME_BYTES];
+        }
+        double pos = resamplePhase;
+        int outPos = 0;
+        while (pos < inFrames - 1) {
+            int idx = (int) Math.floor(pos);
+            double frac = pos - idx;
+            short l0, r0, l1, r1;
+            if (idx < 0 && hasPrevSample) {
+                l0 = prevLeft;
+                r0 = prevRight;
+                l1 = readLe16(pcm, 0);
+                r1 = readLe16(pcm, 2);
+            } else {
+                int base0 = Math.max(0, idx) * FRAME_BYTES;
+                int base1 = Math.min(inFrames - 1, base0 / FRAME_BYTES + 1) * FRAME_BYTES;
+                l0 = readLe16(pcm, base0);
+                r0 = readLe16(pcm, base0 + 2);
+                l1 = readLe16(pcm, base1);
+                r1 = readLe16(pcm, base1 + 2);
+            }
+            int l = (int) Math.round(l0 + (l1 - l0) * frac);
+            int r = (int) Math.round(r0 + (r1 - r0) * frac);
+            writeLe16(resampledScratch, outPos, clamp16(l));
+            writeLe16(resampledScratch, outPos + 2, clamp16(r));
+            outPos += FRAME_BYTES;
+            pos += step;
+        }
+        resamplePhase = pos - inFrames;
+        int lastBase = (inFrames - 1) * FRAME_BYTES;
+        prevLeft = readLe16(pcm, lastBase);
+        prevRight = readLe16(pcm, lastBase + 2);
+        hasPrevSample = true;
+        return outPos;
+    }
+
+    private static short readLe16(byte[] buf, int off) {
+        return (short) ((buf[off] & 0xFF) | (buf[off + 1] << 8));
+    }
+
+    private static void writeLe16(byte[] buf, int off, int value) {
+        buf[off] = (byte) (value & 0xFF);
+        buf[off + 1] = (byte) ((value >> 8) & 0xFF);
+    }
+
+    private static int clamp16(int v) {
+        return v > 32767 ? 32767 : (v < -32768 ? -32768 : v);
+    }
+
     private void writePcm(byte[] pcm, int totalLength) {
+        NativeAudioOutput n = nativeOut;
+        if (n != null) {
+            writePcmNative(n, pcm, totalLength);
+            return;
+        }
+        AudioTrack t = track;
+        if (t == null) return;
         for (int offset = 0; offset < totalLength && !closed;) {
             int length = playing ? totalLength - offset : Math.min(totalLength - offset, bytesToPrime);
-            int written = track.write(pcm, offset, length, playing ? AudioTrack.WRITE_BLOCKING : AudioTrack.WRITE_NON_BLOCKING);
+            int written = t.write(pcm, offset, length, playing ? AudioTrack.WRITE_BLOCKING : AudioTrack.WRITE_NON_BLOCKING);
             if (written < 0 || (playing && written == 0)) {
                 if (closed) break;
                 throw new IllegalStateException("AudioTrack write returned " + written);
@@ -407,13 +716,40 @@ final class StreamAudio implements AutoCloseable {
                 bytesToPrime -= written;
                 if (bytesToPrime <= 0 || written < length) {
                     if (closed) break;
-                    track.play();
+                    t.play();
                     playing = true;
                     lastUnderrunCount = safeUnderrunCount();
                     if (!loggedPlaybackStart) {
                         loggedPlaybackStart = true;
-                        Log.i(TAG, "Playback started: " + (opus ? "Opus -> stereo PCM" : "stereo PCM"));
+                        Log.i(TAG, "Playback started: " + codecLabel() + " (" + activeBackendLabel + ")");
                     }
+                }
+            }
+        }
+    }
+
+    private void writePcmNative(NativeAudioOutput n, byte[] pcm, int totalLength) {
+        for (int offset = 0; offset < totalLength && !closed;) {
+            int written = n.write(pcm, offset, totalLength - offset);
+            if (written < 0) {
+                if (closed) break;
+                throw new IllegalStateException("AAudio write failed");
+            }
+            if (written == 0) {
+                // Ring buffer full; drop excess oldest tail instead of stalling the receive/audio thread.
+                discarded++;
+                break;
+            }
+            offset += written;
+            totalFramesWritten += written / FRAME_BYTES;
+            if (!playing && n.queuedFrames() >= startFrames) {
+                if (closed) break;
+                n.setPrimed(true);
+                playing = true;
+                lastUnderrunCount = safeUnderrunCount();
+                if (!loggedPlaybackStart) {
+                    loggedPlaybackStart = true;
+                    Log.i(TAG, "Playback started: " + codecLabel() + " (" + activeBackendLabel + ")");
                 }
             }
         }
@@ -425,9 +761,11 @@ final class StreamAudio implements AutoCloseable {
             closed = true;
             pending.notify();
         }
-        // Pausing also unblocks a blocking write before the player releases the track.
-        try { track.pause(); }
-        catch (IllegalStateException ignored) { }
+        AudioTrack t = track;
+        if (t != null) {
+            try { t.pause(); }
+            catch (IllegalStateException ignored) { }
+        }
         writer.interrupt();
         try { writer.join(500); }
         catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }

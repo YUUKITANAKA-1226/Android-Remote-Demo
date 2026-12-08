@@ -16,6 +16,7 @@ internal sealed record RemoteSessionConfig(
     int Bitrate,
     bool MutePcSpeaker,
     bool EagerVirtualInput,
+    ServiceSettings Tuning,
     int MonitorCount = 1,
     int ActiveMonitorIndex = 0,
     bool AllowSecureDesktop = false,
@@ -23,7 +24,9 @@ internal sealed record RemoteSessionConfig(
     bool AdaptiveBitrate = false,
     bool OpusAudio = false,
     bool SupportsRumble = false,
-    bool PreferSubframes = false);
+    bool PreferSubframes = false,
+    bool UdpPcmAudio = false,
+    bool Opus5Ms = false);
 
 internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     SharedVirtualGamepad sharedGamepad, Action<string> log, UdpMediaSession? udpMedia = null) : IAsyncDisposable
@@ -36,7 +39,13 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         FullMode = BoundedChannelFullMode.DropOldest
     });
     private readonly Channel<bool> mediaReady = Channel.CreateBounded<bool>(1);
-    private readonly AdaptiveVideoRate? adaptiveRate = config.AdaptiveBitrate ? new(config.Bitrate) : null;
+    private readonly AdaptiveVideoRate? adaptiveRate = config.AdaptiveBitrate ? new(config.Bitrate,
+        ServiceSettings.AbrMinMbpsRange.Clamp(config.Tuning.AbrMinMbps),
+        ServiceSettings.AbrRecoveryDelayMsRange.Clamp(config.Tuning.AbrRecoveryDelayMs)) : null;
+    private readonly int keyframeThrottleMs = ServiceSettings.KeyframeThrottleMsRange.Clamp(config.Tuning.KeyframeThrottleMs);
+    private readonly bool nvencEventCapture = config.Tuning.NvencEventCapture ??
+        (Environment.GetEnvironmentVariable("POCKETFIT_NVENC_EVENT_CAPTURE") == "1");
+    private readonly GamepadTiming gamepadTiming = config.Tuning.ResolveGamepadTiming();
     private readonly string? subframeExecutable = config.PreferSubframes &&
         config.Encoder == "nvenc" && config.Monitor?.IsNvidia == true ? NvencSubframe.FindExecutable() : null;
     private readonly object captureGate = new();
@@ -50,9 +59,13 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private bool gpuScaleDisabled;
     private bool subframeFailed;
     private uint subframePicture;
+    private int subframeProcessId;
+    private long nextSubframeKeyframeRequest;
     private AudioRedirectSession? audioRedirect;
     private WasapiRecorder? capture;
     private OpusAudioEncoder? opusEncoder;
+    private PcmAudioFramer? pcmFramer;
+    private bool udpPcmActive;
     private VirtualGamepadLease? gamepadLease;
     private bool gamepadChecked;
     private long ffmpegFrames, sentFrames, droppedVideoFrames, sentVideoBytes, videoQueueWaits, videoWriteTicks;
@@ -99,7 +112,15 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         string mediaSettings = $"{size.Width}\n{size.Height}\n{audioRate}\n{channels}\n{fps}\n{monitorCount}\n{activeMonitorIndex}";
         var readyFeatures = new List<string>();
         if (adaptiveRate != null) readyFeatures.Add("abr");
-        if (opusAudio && opusEncoder != null) readyFeatures.Add("opus");
+        if (opusAudio && opusEncoder != null)
+        {
+            readyFeatures.Add("opus");
+            if (opusEncoder.FrameDurationMs == 5) readyFeatures.Add("opus5");
+        }
+        else if (udpPcmActive)
+        {
+            readyFeatures.Add("udppcm");
+        }
         if (supportsRumble) readyFeatures.Add("rumble");
         // This token permits fragments. Whole H.264 pictures can still follow if capture falls back to FFmpeg.
         if (subframeExecutable != null) readyFeatures.Add("subframe");
@@ -293,10 +314,15 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         string codecToken = videoCodec.ToWireToken();
         string[] arguments = [$"{target.AdapterIndex}", $"{target.OutputIndex}", $"{size.Width}", $"{size.Height}",
             $"{fps}", $"{targetRate}", codecToken];
+        bool eventCapture = adaptiveRate == null && nvencEventCapture;
+        if (eventCapture) arguments = [.. arguments, "--event-capture"];
+        int processId = 0;
         try
         {
             using var process = DesktopProcess.Start(executable, arguments,
                 desktopName == null ? null : $"winsta0\\{desktopName}", aboveNormalPriority: true, log);
+            processId = process.Id;
+            Volatile.Write(ref subframeProcessId, processId);
             using var frameCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             frameCts.CancelAfter(TimeSpan.FromSeconds(3));
             using var killRegistration = frameCts.Token.Register(process.Kill);
@@ -319,6 +345,10 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         catch (Exception ex) when (ex is IOException or OperationCanceledException or System.ComponentModel.Win32Exception)
         {
             if (!token.IsCancellationRequested) log($"NVENC subframe capture: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref subframeProcessId, 0, processId);
         }
     }
 
@@ -386,24 +416,39 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         try
         {
             if (mutePcSpeaker) audioRedirect = AudioRouting.TryMutePcSpeakers(log);
-            if (opusAudio) opusEncoder = new OpusAudioEncoder();
-            var builder = new WasapiRecorderBuilder().WithLoopbackCapture()
-                .WithFormat(new WaveFormat(48000, 16, 2))
-                .WithBufferLength(opusAudio ? 10 : 15);
-            if (audioRedirect != null) builder = builder.WithDevice(audioRedirect.SinkDevice);
-            capture = builder.Build();
+            bool useOpus5 = opusAudio && config.Opus5Ms;
+            udpPcmActive = !opusAudio && config.UdpPcmAudio && udpMedia != null;
+            if (opusAudio)
+            {
+                opusEncoder = new OpusAudioEncoder(useOpus5 ? 5 : 10);
+            }
+            else
+            {
+                pcmFramer = new PcmAudioFramer();
+            }
+            int bufferMs = (udpPcmActive || useOpus5 || !opusAudio) ? 5 : 10;
+            capture = BuildAudioCapture(bufferMs);
             capture.DataAvailable += (buffer, _, _, _) =>
             {
                 if (buffer.IsEmpty) return;
                 if (opusEncoder is { } enc)
                 {
-                    // Opus 128 kbps (~160 B / 10 ms) rides UDP (and UDP×2 dual-path) when active
-                    // so primary Wi-Fi TCP stalls cannot cause audio underruns, falling back to TLS/TCP otherwise.
-                    enc.EncodePcm(buffer, packet => SendAudioOrControl(Wire.Audio, packet));
+                    // Opus (~80 B / 5 ms or ~160 B / 10 ms) rides UDP (and UDP×2 dual-path) directly from the
+                    // capture callback so video frame pacing cannot stall audio; falls back to TLS/TCP otherwise.
+                    enc.EncodePcm(buffer, packet =>
+                    {
+                        if (udpMedia?.IsClientReady == true && udpMedia.TrySendAudioPacket(packet)) return;
+                        SendAudioOrControl(Wire.Audio, packet);
+                    });
                 }
-                else
+                else if (pcmFramer is { } framer)
                 {
-                    SendAudioOrControl(Wire.Audio, buffer.ToArray());
+                    // Slice 48 kHz stereo PCM into 5 ms (960 B) packets for low-latency UDP×2 or USB/TCP delivery.
+                    framer.Slice(buffer, slice =>
+                    {
+                        if (udpPcmActive && udpMedia?.IsClientReady == true && udpMedia.TrySendAudioPacket(slice)) return;
+                        SendAudioOrControl(Wire.Audio, slice.ToArray());
+                    });
                 }
             };
             capture.RecordingStopped += (_, e) =>
@@ -419,10 +464,35 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             capture = null;
             opusEncoder?.Dispose();
             opusEncoder = null;
+            pcmFramer = null;
+            udpPcmActive = false;
             audioRedirect?.Dispose();
             audioRedirect = null;
             log($"Audio unavailable: {ex.Message}");
             return (0, 0);
+        }
+    }
+
+    private WasapiRecorder BuildAudioCapture(int bufferMs)
+    {
+        try
+        {
+            var builder = new WasapiRecorderBuilder().WithLoopbackCapture()
+                .WithEventSync()
+                .WithMmcssThreadPriority("Pro Audio")
+                .WithFormat(new WaveFormat(48000, 16, 2))
+                .WithBufferLength(bufferMs);
+            if (audioRedirect != null) builder = builder.WithDevice(audioRedirect.SinkDevice);
+            return builder.Build();
+        }
+        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or NotSupportedException)
+        {
+            log($"Low-latency WASAPI capture fallback ({ex.Message}); retrying default loopback.");
+            var fallback = new WasapiRecorderBuilder().WithLoopbackCapture()
+                .WithFormat(new WaveFormat(48000, 16, 2))
+                .WithBufferLength(Math.Max(10, bufferMs));
+            if (audioRedirect != null) fallback = fallback.WithDevice(audioRedirect.SinkDevice);
+            return fallback.Build();
         }
     }
 
@@ -501,6 +571,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
 
     private async Task WriteMedia(CancellationToken token)
     {
+        Func<ValueTask<bool>> writePriority = () => WriteAudioOrControl(token);
         while (await mediaReady.Reader.WaitToReadAsync(token))
         {
             mediaReady.Reader.TryRead(out _);
@@ -513,27 +584,11 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                     BinaryPrimitives.WriteInt32BigEndian(notice, rate);
                     await WritePacket(Wire.VideoRate, notice, token);
                 }
-                // Drain up to a few queued audio/control packets first so video framing never stalls 10 ms audio packets,
-                // while still giving video a turn every iteration.
-                bool hasAudioOrControl = false;
-                for (int i = 0; i < 4 && outgoingAudioAndControl.Reader.TryRead(out var packet); i++)
-                {
-                    hasAudioOrControl = true;
-                    if (packet.Kind == Wire.Audio && opusAudio && udpMedia?.IsClientReady == true
-                        && udpMedia.TrySendAudioPacket(packet.Data))
-                    {
-                        continue;
-                    }
-                    await WritePacket(packet.Kind, packet.Data, token);
-                }
+                bool hasAudioOrControl = await writePriority();
                 if (outgoingVideo.Reader.TryRead(out var frame))
                 {
                     long started = Stopwatch.GetTimestamp();
-                    if (udpMedia?.IsClientReady == true && udpMedia.TrySendVideoFrame(frame))
-                    {
-                        // Sent over encrypted UDP with XOR FEC (zero TCP Head-of-Line blocking).
-                    }
-                    else
+                    if (udpMedia?.IsClientReady != true || !await udpMedia.TrySendVideoFrameAsync(frame, writePriority, token))
                     {
                         await WritePacket(Wire.Video, frame, token);
                     }
@@ -549,6 +604,22 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 else if (!hasAudioOrControl) break;
             }
         }
+    }
+
+    private async ValueTask<bool> WriteAudioOrControl(CancellationToken token)
+    {
+        bool hasAudioOrControl = false;
+        for (int i = 0; i < 4 && outgoingAudioAndControl.Reader.TryRead(out var packet); i++)
+        {
+            hasAudioOrControl = true;
+            if (packet.Kind == Wire.Audio && (opusAudio || udpPcmActive) && udpMedia?.IsClientReady == true
+                && udpMedia.TrySendAudioPacket(packet.Data))
+            {
+                continue;
+            }
+            await WritePacket(packet.Kind, packet.Data, token);
+        }
+        return hasAudioOrControl;
     }
 
     private async Task WatchVideoThroughput(CancellationToken token)
@@ -686,7 +757,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
 
     private async Task ReadInput(CancellationToken token)
     {
-        var router = new InputRouter(input, EnsureVirtualGamepad, secureDesktopEnabled);
+        var router = new InputRouter(input, EnsureVirtualGamepad, secureDesktopEnabled, gamepadTiming);
         using var deadline = new CancellationTokenSource();
         using var cancelRegistration = token.Register(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
         while (!token.IsCancellationRequested)
@@ -710,7 +781,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             }
             if (kind == Wire.KeyframeRequest && data.Length == 0)
             {
-                // Accepted for wire compatibility; fixed-GOP FFmpeg emits keyframes every 1 s automatically.
+                RequestSubframeKeyframe();
                 continue;
             }
             if (router.IsBlockedByLockScreen()) continue;
@@ -724,6 +795,23 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             {
                 throw new IOException("Invalid control message.");
             }
+        }
+    }
+
+    private void RequestSubframeKeyframe()
+    {
+        int pid = Volatile.Read(ref subframeProcessId);
+        long now = Environment.TickCount64;
+        if (pid == 0 || now < nextSubframeKeyframeRequest) return;
+        nextSubframeKeyframeRequest = now + keyframeThrottleMs;
+        try
+        {
+            if (!EventWaitHandle.TryOpenExisting($@"Local\PocketFitNvencKeyframe.{pid}", out var keyframe)) return;
+            using (keyframe) keyframe.Set();
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // The periodic keyframe also handles helpers that do not share the host's event namespace.
         }
     }
 

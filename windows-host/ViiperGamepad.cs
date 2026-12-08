@@ -1,7 +1,9 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
+using System.Runtime.InteropServices;
 using Microsoft.Win32;
+using Microsoft.Win32.SafeHandles;
 using Viiper.Client;
 using Viiper.Client.Devices.Keyboard;
 using Viiper.Client.Devices.Mouse;
@@ -64,7 +66,12 @@ internal sealed class ViiperGamepad : IVirtualGamepad
 {
     private const int SendTimeoutMs = 2000;
     private const long RecoveryCooldownMs = 2500;
-    private const long MinButtonHoldMs = 20;
+    private const int MinButtonReleaseMs = 8;
+    private const int MinHidHoldMs = 12;
+    private const byte TriggerActiveThreshold = 30;
+    private const int PadTransitionBits = 18; // 0..15 = Buttons, 16 = LT, 17 = RT
+    private const uint LtMask = 1u << 16;
+    private const uint RtMask = 1u << 17;
     private readonly Process server;
     private readonly Action<string> log;
     private readonly CancellationTokenSource lifetime = new();
@@ -85,8 +92,18 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     private uint busId;
     private byte lastKeyModifiers;
     private byte[] lastHidKeys = [];
-    private ushort lastPadButtons;
-    private readonly long[] padButtonPressedAtMs = new long[16];
+    private long lastKeyboardPressAt;
+    private byte lastMouseButtons;
+    private readonly long[] mouseButtonTransitionAt = new long[5];
+    private uint lastPadMask;
+    private byte heldLtValue;
+    private byte heldRtValue;
+    private byte pendingLtReleaseValue;
+    private byte pendingRtReleaseValue;
+    private readonly long[] padTransitionAt = new long[PadTransitionBits];
+    private uint pendingPadReleases;
+    private int padReleaseGeneration;
+    private bool padReleaseWorkerRunning;
     private long lastGamepadUpdate;
     private bool needsGamepadRelease;
 
@@ -243,7 +260,10 @@ internal sealed class ViiperGamepad : IVirtualGamepad
         if (type == "xbox360") TriggerGamepadRecovery();
     }
 
-    public async ValueTask UpdateAsync(byte[] report, CancellationToken token)
+    private static uint BuildPadMask(ushort buttons, byte lt, byte rt) =>
+        buttons | (lt >= TriggerActiveThreshold ? LtMask : 0u) | (rt >= TriggerActiveThreshold ? RtMask : 0u);
+
+    public async ValueTask UpdateAsync(byte[] report, GamepadTiming timing, CancellationToken token)
     {
         var dev = gamepadDevice;
         if (dev == null)
@@ -257,71 +277,256 @@ internal sealed class ViiperGamepad : IVirtualGamepad
         {
             dev = gamepadDevice;
             if (dev == null) return;
-            long now = Environment.TickCount64;
-            ushort released = (ushort)(lastPadButtons & ~state.Buttons);
-            if (released != 0)
+            uint desiredMask = BuildPadMask(state.Buttons, state.Lt, state.Rt);
+            // An up must reach the device before another down for the same button or trigger.
+            uint repeated = pendingPadReleases & desiredMask;
+            if (repeated != 0)
             {
-                long waitMs = 0;
-                for (int bit = 0; bit < 16; bit++)
-                {
-                    if ((released & (1 << bit)) != 0)
-                    {
-                        long remaining = MinButtonHoldMs - (now - padButtonPressedAtMs[bit]);
-                        if (remaining > waitMs) waitMs = remaining;
-                    }
-                }
-                if (waitMs > 0)
-                {
-                    await Task.Delay((int)Math.Min(waitMs, MinButtonHoldMs), token);
-                    now = Environment.TickCount64;
-                    dev = gamepadDevice;
-                    if (dev == null) return;
-                }
+                await WaitForPadTransitionsAsync(repeated, token);
+                if (!ReferenceEquals(gamepadDevice, dev)) return;
+                await SendDuePadReleasesLockedAsync(dev, Stopwatch.GetTimestamp());
             }
-            ushort pressed = (ushort)(state.Buttons & ~lastPadButtons);
-            if (pressed != 0)
+
+            uint released = lastPadMask & ~desiredMask;
+            uint pressed = desiredMask & ~lastPadMask;
+            uint effectiveMask = desiredMask;
+            byte effectiveLt = state.Lt;
+            byte effectiveRt = state.Rt;
+            if (timing.DeferRelease)
             {
-                for (int bit = 0; bit < 16; bit++)
+                pendingPadReleases = HeldPadBits(released, Stopwatch.GetTimestamp());
+                effectiveMask |= pendingPadReleases;
+                if ((pendingPadReleases & LtMask) != 0)
                 {
-                    if ((pressed & (1 << bit)) != 0) padButtonPressedAtMs[bit] = now;
+                    pendingLtReleaseValue = state.Lt;
+                    effectiveLt = heldLtValue >= TriggerActiveThreshold ? heldLtValue : (byte)255;
                 }
+                if ((pendingPadReleases & RtMask) != 0)
+                {
+                    pendingRtReleaseValue = state.Rt;
+                    effectiveRt = heldRtValue >= TriggerActiveThreshold ? heldRtValue : (byte)255;
+                }
+                await WaitForPadTransitionsAsync(pressed, token);
             }
-            lastPadButtons = state.Buttons;
-            padBuffer.Buttons = state.Buttons;
-            padBuffer.Lt = state.Lt;
-            padBuffer.Rt = state.Rt;
+            else
+            {
+                await WaitForPadTransitionsAsync(released | pressed, token);
+                pendingPadReleases = 0;
+            }
+            if (!ReferenceEquals(gamepadDevice, dev)) return;
+            if ((effectiveMask & LtMask) != 0 && effectiveLt >= TriggerActiveThreshold)
+                heldLtValue = (lastPadMask & LtMask) == 0 ? effectiveLt : Math.Max(heldLtValue, effectiveLt);
+            else if ((effectiveMask & LtMask) == 0)
+                heldLtValue = 0;
+            if ((effectiveMask & RtMask) != 0 && effectiveRt >= TriggerActiveThreshold)
+                heldRtValue = (lastPadMask & RtMask) == 0 ? effectiveRt : Math.Max(heldRtValue, effectiveRt);
+            else if ((effectiveMask & RtMask) == 0)
+                heldRtValue = 0;
+
+            padBuffer.Buttons = (ushort)(effectiveMask & 0xFFFF);
+            padBuffer.Lt = effectiveLt;
+            padBuffer.Rt = effectiveRt;
             padBuffer.Lx = state.Lx;
             padBuffer.Ly = state.Ly;
             padBuffer.Rx = state.Rx;
             padBuffer.Ry = state.Ry;
-            using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
-            sendCts.CancelAfter(SendTimeoutMs);
-            await dev.SendAsync(padBuffer, sendCts.Token);
+            await SendPadReportAsync(dev, timing.MinButtonHoldMs);
             consecutiveGamepadFailures = 0;
-            lastGamepadUpdate = now;
+            lastGamepadUpdate = Environment.TickCount64;
             needsGamepadRelease = true;
+            if (pendingPadReleases != 0 && !padReleaseWorkerRunning)
+            {
+                padReleaseWorkerRunning = true;
+                _ = RunPadReleaseWorkerAsync(dev, padReleaseGeneration, lifetime.Token);
+            }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OutOfMemoryException)
         {
-            log($"VIIPER Xbox 360 send failed ({ex.GetType().Name}: {ex.Message}); recovering gamepad.");
-            if (ReferenceEquals(gamepadDevice, dev)) gamepadDevice = null;
-            _ = SafeDisposeAsync(dev);
-            TriggerGamepadRecovery();
+            HandlePadSendFailure(dev, ex);
         }
         finally { gate.Release(); }
+    }
+
+    private long TransitionRemaining(int bit, long now) =>
+        Math.Max(0, padTransitionAt[bit] - now);
+
+    private async ValueTask WaitForPadTransitionsAsync(uint mask, CancellationToken token)
+    {
+        if (mask == 0) return;
+        while (true)
+        {
+            long now = Stopwatch.GetTimestamp();
+            long remaining = 0;
+            for (int bit = 0; bit < PadTransitionBits; bit++)
+                if ((mask & (1u << bit)) != 0) remaining = Math.Max(remaining, TransitionRemaining(bit, now));
+            if (remaining == 0) return;
+            await DelayPadTransitionAsync(remaining, token);
+        }
+    }
+
+    private static Task DelayPadTransitionAsync(long ticks, CancellationToken token) =>
+        PadTransitionTimer.DelayAsync(Stopwatch.GetElapsedTime(0, ticks), token);
+
+    private sealed class PadTransitionTimer : WaitHandle
+    {
+        private const uint HighResolution = 0x00000002;
+        private const uint ModifyStateAndSynchronize = 0x00100002;
+
+        public static async Task DelayAsync(TimeSpan delay, CancellationToken token)
+        {
+            token.ThrowIfCancellationRequested();
+            using var timer = new PadTransitionTimer
+            {
+                SafeWaitHandle = CreateWaitableTimerExW(IntPtr.Zero, IntPtr.Zero, HighResolution, ModifyStateAndSynchronize)
+            };
+            long due = -Math.Max(1, delay.Ticks);
+            if (timer.SafeWaitHandle.IsInvalid ||
+                !SetWaitableTimer(timer.SafeWaitHandle, in due, 0, IntPtr.Zero, IntPtr.Zero, 0))
+            {
+                await Task.Delay(Math.Max(1, (int)Math.Ceiling(delay.TotalMilliseconds)), token);
+                return;
+            }
+
+            var elapsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
+            var wait = ThreadPool.RegisterWaitForSingleObject(timer,
+                static (state, _) => ((TaskCompletionSource)state!).TrySetResult(),
+                elapsed, Timeout.Infinite, executeOnlyOnce: true);
+            try { await elapsed.Task.WaitAsync(token); }
+            finally { wait.Unregister(null); }
+        }
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        private static extern SafeWaitHandle CreateWaitableTimerExW(IntPtr attributes, IntPtr name, uint flags, uint access);
+
+        [DllImport("kernel32.dll", ExactSpelling = true)]
+        [return: MarshalAs(UnmanagedType.Bool)]
+        private static extern bool SetWaitableTimer(SafeWaitHandle timer, in long dueTime, int period,
+            IntPtr completion, IntPtr argument, int resume);
+    }
+
+    private uint HeldPadBits(uint mask, long now)
+    {
+        uint held = 0;
+        for (int bit = 0; bit < PadTransitionBits && mask != 0; bit++)
+            if ((mask & (1u << bit)) != 0 && TransitionRemaining(bit, now) > 0) held |= 1u << bit;
+        return held;
+    }
+
+    private async Task SendPadReportAsync(ViiperDevice dev, int minButtonHoldMs)
+    {
+        using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
+        sendCts.CancelAfter(SendTimeoutMs);
+        await dev.SendAsync(padBuffer, sendCts.Token);
+        uint mask = BuildPadMask((ushort)padBuffer.Buttons, padBuffer.Lt, padBuffer.Rt);
+        uint changed = lastPadMask ^ mask;
+        lastPadMask = mask;
+        if (changed == 0) return;
+
+        // VIIPER exposes the latest report to USB polling. Leave time for each
+        // press/release (including LT/RT triggers) to be observed before the opposite edge.
+        long sentAt = Stopwatch.GetTimestamp();
+        for (int bit = 0; bit < PadTransitionBits; bit++)
+        {
+            if ((changed & (1u << bit)) == 0) continue;
+            int durationMs = (mask & (1u << bit)) != 0 ? minButtonHoldMs : MinButtonReleaseMs;
+            padTransitionAt[bit] = sentAt + durationMs * Stopwatch.Frequency / 1000;
+        }
+    }
+
+    private async Task SendDuePadReleasesLockedAsync(ViiperDevice dev, long now)
+    {
+        uint held = HeldPadBits(pendingPadReleases, now);
+        uint due = pendingPadReleases & ~held;
+        if (due == 0) return;
+        pendingPadReleases = held;
+        padBuffer.Buttons = (ushort)((lastPadMask & ~due) & 0xFFFF);
+        if ((due & LtMask) != 0) { padBuffer.Lt = pendingLtReleaseValue; heldLtValue = 0; }
+        if ((due & RtMask) != 0) { padBuffer.Rt = pendingRtReleaseValue; heldRtValue = 0; }
+        await SendPadReportAsync(dev, minButtonHoldMs: 0);
+    }
+
+    private async Task RunPadReleaseWorkerAsync(ViiperDevice dev, int generation, CancellationToken token)
+    {
+        try
+        {
+            while (true)
+            {
+                await gate.WaitAsync(token);
+                long delay;
+                try
+                {
+                    if (generation != padReleaseGeneration) return;
+                    if (!ReferenceEquals(gamepadDevice, dev))
+                    {
+                        ClearPadReleaseState();
+                        return;
+                    }
+                    long now = Stopwatch.GetTimestamp();
+                    await SendDuePadReleasesLockedAsync(dev, now);
+                    if (pendingPadReleases == 0)
+                    {
+                        padReleaseWorkerRunning = false;
+                        return;
+                    }
+                    delay = long.MaxValue;
+                    for (int bit = 0; bit < PadTransitionBits; bit++)
+                        if ((pendingPadReleases & (1u << bit)) != 0) delay = Math.Min(delay, TransitionRemaining(bit, now));
+                }
+                catch (Exception ex) when (!token.IsCancellationRequested && ex is not OutOfMemoryException)
+                {
+                    HandlePadSendFailure(dev, ex);
+                    return;
+                }
+                finally { gate.Release(); }
+
+                await DelayPadTransitionAsync(delay, token);
+            }
+        }
+        catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+        catch (ObjectDisposedException) when (token.IsCancellationRequested) { }
+    }
+
+    private void HandlePadSendFailure(ViiperDevice? dev, Exception error)
+    {
+        log($"VIIPER Xbox 360 send failed ({error.GetType().Name}: {error.Message}); recovering gamepad.");
+        ClearPadReleaseState();
+        if (ReferenceEquals(gamepadDevice, dev)) gamepadDevice = null;
+        if (dev != null) _ = SafeDisposeAsync(dev);
+        TriggerGamepadRecovery();
+    }
+
+    private void ClearPadReleaseState()
+    {
+        pendingPadReleases = 0;
+        padReleaseGeneration++;
+        padReleaseWorkerRunning = false;
     }
 
     public async ValueTask UpdatePointerAsync(byte buttons, short dx, short dy, short wheel, CancellationToken token)
     {
         var dev = mouseDevice;
         if (dev == null) return;
+        byte maskedButtons = (byte)(buttons & 0x1F);
         await gate.WaitAsync(token);
         try
         {
             dev = mouseDevice;
             if (dev == null) return;
-            mouseBuffer.Buttons = (byte)(buttons & 0x1F);
+            byte changed = (byte)(lastMouseButtons ^ maskedButtons);
+            if (changed != 0)
+            {
+                long now = Stopwatch.GetTimestamp();
+                long remaining = 0;
+                for (int bit = 0; bit < 5; bit++)
+                    if ((changed & (1 << bit)) != 0) remaining = Math.Max(remaining, Math.Max(0, mouseButtonTransitionAt[bit] - now));
+                if (remaining > 0)
+                {
+                    await DelayPadTransitionAsync(remaining, token);
+                    if (!ReferenceEquals(mouseDevice, dev)) return;
+                }
+            }
+            mouseBuffer.Buttons = maskedButtons;
             mouseBuffer.Dx = dx;
             mouseBuffer.Dy = dy;
             mouseBuffer.Wheel = (short)Math.Clamp((int)wheel, -12, 12);
@@ -329,6 +534,17 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             sendCts.CancelAfter(SendTimeoutMs);
             await dev.SendAsync(mouseBuffer, sendCts.Token);
+            if (changed != 0)
+            {
+                long sentAt = Stopwatch.GetTimestamp();
+                for (int bit = 0; bit < 5; bit++)
+                {
+                    if ((changed & (1 << bit)) == 0) continue;
+                    int holdMs = (maskedButtons & (1 << bit)) != 0 ? MinHidHoldMs : MinButtonReleaseMs;
+                    mouseButtonTransitionAt[bit] = sentAt + holdMs * Stopwatch.Frequency / 1000;
+                }
+                lastMouseButtons = maskedButtons;
+            }
         }
         catch (OperationCanceledException) when (lifetime.IsCancellationRequested) { }
         catch (Exception ex) when (ex is not OutOfMemoryException)
@@ -354,6 +570,22 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             if (dev == null) return;
             if (maskedMods == lastKeyModifiers && hidKeys.AsSpan().SequenceEqual(lastHidKeys)) return;
 
+            bool anyKeyReleased = false;
+            foreach (byte prev in lastHidKeys)
+            {
+                if (Array.IndexOf(hidKeys, prev) < 0) { anyKeyReleased = true; break; }
+            }
+            if (!anyKeyReleased && (lastKeyModifiers & ~maskedMods) != 0) anyKeyReleased = true;
+            if (anyKeyReleased && lastKeyboardPressAt > 0)
+            {
+                long remaining = lastKeyboardPressAt + MinHidHoldMs * Stopwatch.Frequency / 1000 - Stopwatch.GetTimestamp();
+                if (remaining > 0)
+                {
+                    await DelayPadTransitionAsync(remaining, token);
+                    if (!ReferenceEquals(keyboardDevice, dev)) return;
+                }
+            }
+
             using var sendCts = CancellationTokenSource.CreateLinkedTokenSource(lifetime.Token);
             sendCts.CancelAfter(SendTimeoutMs);
             bool hadKeys = lastHidKeys.Length > 0;
@@ -361,13 +593,26 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             if (!hadKeys && hasKeys && maskedMods != 0 && maskedMods != lastKeyModifiers)
             {
                 await dev.SendAsync(new KeyboardInput { Modifiers = maskedMods, Count = 0, Keys = [] }, sendCts.Token);
+                await DelayPadTransitionAsync(MinButtonReleaseMs * Stopwatch.Frequency / 1000, token);
+                if (!ReferenceEquals(keyboardDevice, dev)) return;
             }
             else if (hadKeys && !hasKeys && lastKeyModifiers != 0 && maskedMods == 0)
             {
                 await dev.SendAsync(new KeyboardInput { Modifiers = lastKeyModifiers, Count = 0, Keys = [] }, sendCts.Token);
+                await DelayPadTransitionAsync(MinButtonReleaseMs * Stopwatch.Frequency / 1000, token);
+                if (!ReferenceEquals(keyboardDevice, dev)) return;
             }
 
             await dev.SendAsync(new KeyboardInput { Modifiers = maskedMods, Count = (byte)hidKeys.Length, Keys = hidKeys }, sendCts.Token);
+            bool anyKeyPressed = (maskedMods & ~lastKeyModifiers) != 0;
+            if (!anyKeyPressed)
+            {
+                foreach (byte cur in hidKeys)
+                {
+                    if (Array.IndexOf(lastHidKeys, cur) < 0) { anyKeyPressed = true; break; }
+                }
+            }
+            if (anyKeyPressed) lastKeyboardPressAt = Stopwatch.GetTimestamp();
             lastKeyModifiers = maskedMods;
             lastHidKeys = hidKeys;
         }
@@ -386,6 +631,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
         await gate.WaitAsync(token);
         try
         {
+            if (gamepadDevice == null && initialized) TriggerGamepadRecovery();
             // Only release stale Xbox 360 gamepad state (which streams heartbeats every ~200 ms).
             // USB keyboard keys (e.g. holding W in WASD mode) and mouse buttons only send packets on state change,
             // so they must never be auto-released during an active connection's periodic ping.
@@ -475,9 +721,24 @@ internal sealed class ViiperGamepad : IVirtualGamepad
             if (fresh != null)
             {
                 gamepadDevId = freshId;
-                gamepadDevice = fresh;
-                consecutiveGamepadFailures = 0;
-                await SendPadNeutralAsync(fresh, timeout.Token);
+                bool ready = false;
+                try
+                {
+                    await gate.WaitAsync(timeout.Token);
+                    try
+                    {
+                        await SendPadNeutralLockedAsync(fresh, timeout.Token);
+                        needsGamepadRelease = false;
+                        gamepadDevice = fresh;
+                        consecutiveGamepadFailures = 0;
+                        ready = true;
+                    }
+                    finally { gate.Release(); }
+                }
+                finally
+                {
+                    if (!ready) await SafeDisposeAsync(fresh);
+                }
                 log("VIIPER Xbox 360 controller recovered automatically.");
             }
             else if (++consecutiveGamepadFailures >= 2)
@@ -521,8 +782,13 @@ internal sealed class ViiperGamepad : IVirtualGamepad
 
     private Task SendPadNeutralLockedAsync(ViiperDevice dev, CancellationToken token)
     {
-        lastPadButtons = 0;
-        Array.Clear(padButtonPressedAtMs);
+        ClearPadReleaseState();
+        lastPadMask = 0;
+        heldLtValue = 0;
+        heldRtValue = 0;
+        pendingLtReleaseValue = 0;
+        pendingRtReleaseValue = 0;
+        Array.Clear(padTransitionAt);
         padBuffer.Buttons = 0; padBuffer.Lt = 0; padBuffer.Rt = 0;
         padBuffer.Lx = 0; padBuffer.Ly = 0; padBuffer.Rx = 0; padBuffer.Ry = 0;
         return dev.SendAsync(padBuffer, token);
@@ -530,13 +796,15 @@ internal sealed class ViiperGamepad : IVirtualGamepad
 
     private Task SendMouseNeutralLockedAsync(ViiperDevice dev, CancellationToken token)
     {
+        lastMouseButtons = 0;
+        Array.Clear(mouseButtonTransitionAt);
         mouseBuffer.Buttons = 0; mouseBuffer.Dx = 0; mouseBuffer.Dy = 0; mouseBuffer.Wheel = 0; mouseBuffer.Pan = 0;
         return dev.SendAsync(mouseBuffer, token);
     }
 
     private Task SendKeyboardNeutralLockedAsync(ViiperDevice dev, CancellationToken token)
     {
-        lastKeyModifiers = 0; lastHidKeys = [];
+        lastKeyModifiers = 0; lastHidKeys = []; lastKeyboardPressAt = 0;
         return dev.SendAsync(new KeyboardInput { Modifiers = 0, Count = 0, Keys = [] }, token);
     }
 

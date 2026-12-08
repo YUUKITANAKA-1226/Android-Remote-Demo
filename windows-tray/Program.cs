@@ -137,7 +137,8 @@ internal static class Program
                 TrayIpcCli.SetupFfmpeg => RunElevatedSimple(new ServiceRequest(ServiceActions.SetupFfmpeg), "FFmpegのセットアップ", 5000),
                 TrayIpcCli.SetupViiper => RunElevatedSimple(new ServiceRequest(ServiceActions.SetupViiper), "VIIPERのセットアップ", 5000),
                 TrayIpcCli.NewPin => RunElevatedNewPin(),
-                TrayIpcCli.Start => RunElevatedStart(GetArgValue(args, "--settings-b64")),
+                TrayIpcCli.Start => RunElevatedSettingsCommand(ServiceActions.Start, GetArgValue(args, "--settings-b64"), "待ち受けの開始"),
+                TrayIpcCli.UpdateSettings => RunElevatedSettingsCommand(ServiceActions.UpdateSettings, GetArgValue(args, "--settings-b64"), "詳細調整を保存"),
                 _ => 1
             };
         }
@@ -201,7 +202,7 @@ internal static class Program
         return 0;
     }
 
-    private static int RunElevatedStart(string? settingsB64)
+    private static int RunElevatedSettingsCommand(string action, string? settingsB64, string title)
     {
         ServiceSettings? parsed = null;
         if (!string.IsNullOrWhiteSpace(settingsB64))
@@ -209,7 +210,7 @@ internal static class Program
             byte[] json = Convert.FromBase64String(settingsB64);
             parsed = JsonSerializer.Deserialize<ServiceSettings>(json);
         }
-        return RunElevatedSimple(new ServiceRequest(ServiceActions.Start, Settings: parsed), "待ち受けの開始", 5000);
+        return RunElevatedSimple(new ServiceRequest(action, Settings: parsed), title, 5000);
     }
 
     private static int RunElevatedSimple(ServiceRequest request, string title, int timeoutMs)

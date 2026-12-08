@@ -12,9 +12,7 @@ import android.os.Handler;
 import android.provider.Settings;
 
 import java.util.ArrayList;
-import java.util.Collections;
 import java.util.Comparator;
-import java.util.HashSet;
 import java.util.List;
 
 final class BluetoothController {
@@ -230,7 +228,7 @@ final class BluetoothController {
                 && activity.checkSelfPermission(Manifest.permission.BLUETOOTH_CONNECT) != PackageManager.PERMISSION_GRANTED) {
             return;
         }
-        String lastAddr = prefs.raw().getString("rfcomm_last_pc", "");
+        String lastAddr = prefs.lastRfcommPc();
         if (lastAddr.isEmpty()) return;
         var manager = activity.getSystemService(BluetoothManager.class);
         var adapter = manager == null ? null : manager.getAdapter();
@@ -283,8 +281,10 @@ final class BluetoothController {
                     .setNegativeButton("閉じる", null).show();
             return;
         }
-        var registered = new HashSet<>(prefs.raw().getStringSet("rfcomm_pcs", Collections.emptySet()));
-        if (rfcommInput && !register) devices.removeIf(device -> !registered.contains(device.getAddress()));
+        if (rfcommInput && !register) {
+            var registered = prefs.savedRfcommPcs();
+            devices.removeIf(device -> !registered.contains(device.getAddress()));
+        }
         if (devices.isEmpty()) {
             ui.menuDialog().setMessage("ペアリング済みのPCをアプリに登録してください")
                     .setPositiveButton("PCを登録", (d, w) -> chooseBluetooth(true))
@@ -292,7 +292,7 @@ final class BluetoothController {
             return;
         }
         String[] names = new String[devices.size()];
-        String last = prefs.raw().getString(rfcommInput ? "rfcomm_last_pc" : RemotePrefs.KEY_BLUETOOTH_PC, "");
+        String last = rfcommInput ? prefs.lastRfcommPc() : prefs.bluetoothPc();
         for (int i = 0; i < devices.size(); i++) {
             var device = devices.get(i);
             names[i] = HidService.name(device) + " · " + device.getAddress() + (device.getAddress().equals(last) ? " (前回)" : "");
@@ -301,9 +301,7 @@ final class BluetoothController {
                 (dialog, index) -> {
                     var device = devices.get(index);
                     if (rfcommInput) {
-                        registered.add(device.getAddress());
-                        prefs.raw().edit().putStringSet("rfcomm_pcs", registered)
-                                .putString("rfcomm_last_pc", device.getAddress()).apply();
+                        prefs.rememberRfcommPc(device.getAddress());
                         connectRfcomm(device);
                     } else {
                         hidCommand(HidService.CONNECT, device.getAddress(), true);

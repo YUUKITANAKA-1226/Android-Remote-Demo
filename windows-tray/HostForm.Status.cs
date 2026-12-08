@@ -12,64 +12,66 @@ internal sealed partial class HostForm
 
         if (serviceConnected && serviceSnapshot is { } snap)
         {
-            if (!uiVisible)
-            {
-                bool serviceRunning = snap.Running;
-                bool serviceBusy = snap.Stopping || snap.InstallingTool || changingServiceHost || exiting || managingService;
-                trayRun.Text = snap.Stopping ? "停止中…" : serviceRunning ? "待ち受けを停止" : "待ち受けを開始";
-                trayRun.Enabled = !serviceBusy && (serviceRunning || bluetooth.Checked || video.Checked);
-                trayDisconnect.Enabled = serviceRunning;
-                UpdateApprovalUi(snap.Approval);
-                return;
-            }
-            UpdateServiceModeUi(snap);
+            bool serviceRunning = snap.Running;
+            bool serviceBusy = snap.Stopping || snap.InstallingTool || changingServiceHost || exiting || managingService;
+            string runLabel = snap.Stopping ? "停止中…" : serviceRunning ? "待ち受けを停止" : "待ち受けを開始";
+            bool canToggle = !serviceBusy && (serviceRunning || bluetooth.Checked || video.Checked);
+            trayRun.Text = runLabel;
+            trayRun.Enabled = canToggle;
+            trayDisconnect.Enabled = serviceRunning;
+            UpdateApprovalUi(snap.Approval);
+            if (!uiVisible) return;
+
+            UpdateServiceModeUi(snap, runLabel, canToggle, serviceBusy);
             return;
         }
 
-        if (!uiVisible)
-        {
-            var localStatus = host?.Status;
-            bool localRunning = runTask != null;
-            trayRun.Text = startingLocalHost ? "開始中…" : stopping ? "停止中…" : localRunning ? "待ち受けを停止" : "待ち受けを開始";
-            trayRun.Enabled = !startingLocalHost && !stopping && !exiting && !managingService && download == null && (localRunning || bluetooth.Checked || video.Checked);
-            trayDisconnect.Enabled = localRunning;
-            UpdateApprovalUi(localStatus?.Approval);
-            return;
-        }
+        var localStatus = host?.Status;
+        bool localRunning = runTask != null;
+        string localRunLabel = startingLocalHost ? "開始中…" : stopping ? "停止中…" : localRunning ? "待ち受けを停止" : "待ち受けを開始";
+        bool canLocalToggle = !startingLocalHost && !stopping && !exiting && !managingService && download == null && (localRunning || bluetooth.Checked || video.Checked);
+        trayRun.Text = localRunLabel;
+        trayRun.Enabled = canLocalToggle;
+        trayDisconnect.Enabled = localRunning;
+        UpdateApprovalUi(localStatus?.Approval);
+        if (!uiVisible) return;
 
+        UpdateLocalModeUi(localStatus, localRunning, localRunLabel, canLocalToggle);
+    }
+
+    private void UpdateLocalModeUi(HostStatus? status, bool running, string runLabel, bool canToggle)
+    {
         UiBuilder.SetText(versionLabel, $"v{appVersion}");
         bool installed = ServiceInstaller.IsServiceInstalled();
         UiBuilder.SetText(serviceStatus, installed
             ? "サービス導入済み（停止中・再接続待機）"
             : "一般ユーザーモード（UAC画面の操作にはサービス有効化が必要）");
-        serviceStatus.ForeColor = Color.FromArgb(72, 92, 114);
+        serviceStatus.ForeColor = UiBuilder.InkMuted;
         toggleService.Text = managingService ? "処理中…" : "サービスを有効化";
         toggleService.Enabled = !managingService && !startingLocalHost && !exiting && download == null;
 
-        var status = host?.Status;
-        bool running = runTask != null;
-        run.Text = trayRun.Text = startingLocalHost ? "開始中…" : stopping ? "停止中…" : running ? "待ち受けを停止" : "待ち受けを開始";
-        run.Enabled = trayRun.Enabled = !startingLocalHost && !stopping && !exiting && !managingService && download == null && (running || bluetooth.Checked || video.Checked);
-        bool idle = !running && !startingLocalHost && !stopping && download == null;
-        bluetooth.Enabled = video.Enabled = idle;
-        addresses.Enabled = monitors.Enabled = encoders.Enabled = ffmpeg.Enabled = browse.Enabled = mutePcSpeaker.Enabled = idle && video.Checked;
-        auto1080pSingleMonitor.Enabled = idle && video.Checked;
-        autoHotspot.Enabled = !startingLocalHost && !stopping && download == null && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null;
+        bool busy = startingLocalHost || stopping || exiting || managingService || download != null;
+        bool idle = !running && !busy;
+        ApplyRunControls(running, runLabel, canToggle, idle, busy);
         ffmpeg.ReadOnly = false;
+        ffmpeg.Enabled = idle && video.Checked;
+        browse.Enabled = idle && video.Checked;
         setupFfmpeg.Enabled = idle;
         setupFfmpeg.Text = download == null ? "セットアップ" : "取得中…";
+
         RefreshLocalViiperCache(force: false);
         UiBuilder.SetText(gamepadStatus, cachedLocalViiperStatus);
         setupViiper.Enabled = download == null && !cachedLocalHasViiper;
         setupViiper.Text = download != null ? "取得中…" : cachedLocalHasViiper ? "VIIPER導入済み" : "VIIPER取得";
         openUsbIp.Visible = !cachedLocalHasUsbIp;
-        UpdateListenerFields(running, status?.Video?.Address.ToString(), status?.Video?.Fingerprint, status?.Pin);
-        UpdateAvailability(status?.Video?.Port, status?.BluetoothListening == true, status?.UsbDevices ?? 0);
-        UpdateConnections(status?.StreamingClient, status?.BluetoothClient, running ? null : messages.LastOrDefault());
-        UpdateApprovalUi(status?.Approval);
+
+        ApplyConnectionSummary(running, status?.Video?.Address.ToString(), status?.Video?.Port,
+            status?.Video?.Fingerprint, status?.Pin, status?.BluetoothListening == true,
+            status?.UsbDevices ?? 0, status?.StreamingClient, status?.BluetoothClient,
+            running ? null : messages.LastOrDefault(), status?.Approval != null);
     }
 
-    private void UpdateServiceModeUi(ServiceSnapshot snap)
+    private void UpdateServiceModeUi(ServiceSnapshot snap, string runLabel, bool canToggle, bool busy)
     {
         string versionText = !string.IsNullOrWhiteSpace(snap.WorkerVersion) &&
             !string.Equals(snap.WorkerVersion, appVersion, StringComparison.OrdinalIgnoreCase)
@@ -80,19 +82,13 @@ internal sealed partial class HostForm
         UiBuilder.SetText(serviceStatus, snap.SecureDesktopCapable
             ? $"サービス稼働中（UAC・ロック画面対応 / プライベートLAN限定）{desktopNote}"
             : $"サービス接続中（権限不足: SYSTEM未取得）{desktopNote}");
-        serviceStatus.ForeColor = snap.SecureDesktopCapable ? Color.FromArgb(20, 118, 60) : Color.FromArgb(168, 92, 0);
+        serviceStatus.ForeColor = snap.SecureDesktopCapable ? UiBuilder.SuccessFg : UiBuilder.WarningFg;
         toggleService.Text = managingService ? "処理中…" : "サービスを解除";
         toggleService.Enabled = !managingService && !changingServiceHost && !exiting && !snap.InstallingTool;
 
         bool running = snap.Running;
-        bool busy = snap.Stopping || snap.InstallingTool || changingServiceHost || exiting || managingService;
-        run.Text = trayRun.Text = snap.Stopping ? "停止中…" : running ? "待ち受けを停止" : "待ち受けを開始";
-        run.Enabled = trayRun.Enabled = !busy && (running || bluetooth.Checked || video.Checked);
         bool idle = !running && !busy;
-        bluetooth.Enabled = video.Enabled = idle;
-        addresses.Enabled = monitors.Enabled = encoders.Enabled = mutePcSpeaker.Enabled = idle && video.Checked;
-        auto1080pSingleMonitor.Enabled = idle && video.Checked;
-        autoHotspot.Enabled = !busy && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null;
+        ApplyRunControls(running, runLabel, canToggle, idle, busy);
         ffmpeg.ReadOnly = true;
         ffmpeg.Enabled = false;
         browse.Enabled = false;
@@ -105,16 +101,31 @@ internal sealed partial class HostForm
         setupViiper.Text = snap.InstallingTool && snap.InstallingLabel == ServiceToolLabels.Viiper ? "取得中…" : snap.ViiperReady ? "VIIPER導入済み" : "VIIPER取得";
         openUsbIp.Visible = !snap.UsbIpDriverInstalled;
 
-        UpdateListenerFields(running, snap.VideoAddress, snap.Fingerprint, snap.Pin);
-        UpdateAvailability(snap.VideoAddress == null ? null : snap.VideoPort,
-            snap.BluetoothListening, serviceUsbBridge?.ConnectedCount ?? 0);
-        UpdateConnections(snap.StreamingClient, snap.BluetoothClient, !running && snap.Logs.Count > 0 ? snap.Logs[^1] : null);
-        UpdateApprovalUi(snap.Approval);
+        ApplyConnectionSummary(running, snap.VideoAddress, snap.VideoAddress == null ? null : snap.VideoPort,
+            snap.Fingerprint, snap.Pin, snap.BluetoothListening, serviceUsbBridge?.ConnectedCount ?? 0,
+            snap.StreamingClient, snap.BluetoothClient,
+            !running && snap.Logs.Count > 0 ? snap.Logs[^1] : null, snap.Approval != null);
     }
 
-    private void UpdateListenerFields(bool running, string? address, string? certFingerprint, string? currentPin)
+    private void ApplyRunControls(bool running, string runLabel, bool canToggle, bool idle, bool busy)
     {
-        trayDisconnect.Enabled = running;
+        UiBuilder.SetText(run, runLabel);
+        run.Enabled = canToggle;
+        UiBuilder.ApplyTone(run, running ? ButtonTone.Danger : ButtonTone.Primary);
+        disconnectBtn.Enabled = running;
+        settingsLockHint.Visible = running;
+
+        saveTuning.Enabled = !busy;
+        bluetooth.Enabled = video.Enabled = idle;
+        addresses.Enabled = monitors.Enabled = encoders.Enabled = mutePcSpeaker.Enabled = idle && video.Checked;
+        auto1080pSingleMonitor.Enabled = idle && video.Checked;
+        autoHotspot.Enabled = !busy && video.Checked && (addresses.SelectedItem as AddressChoice)?.Address == null;
+    }
+
+    private void ApplyConnectionSummary(bool running, string? address, int? videoPort,
+        string? certFingerprint, string? currentPin, bool bluetoothListening, int usbCount,
+        string? streamingClient, string? bluetoothClient, string? stoppedMessage, bool hasApproval)
+    {
         UiBuilder.SetText(ip, address);
         UiBuilder.SetText(fingerprint, certFingerprint);
         string? displayPin = currentPin ?? (serviceConnected && !isElevatedAdmin && address != null
@@ -123,27 +134,45 @@ internal sealed partial class HostForm
         UiBuilder.SetText(pin, displayPin);
         copyIp.Enabled = copyFingerprint.Enabled = renew.Enabled = address != null;
         copyPin.Enabled = currentPin != null;
-    }
 
-    private void UpdateAvailability(int? videoPort, bool bluetoothListening, int usbCount)
-    {
-        string videoState = videoPort == null ? "配信 停止中" : $"配信 待ち受け中（TCP {videoPort}）";
+        string videoState = videoPort == null ? "配信 停止中" : $"配信 待ち受け中 (TCP {videoPort})";
         string bluetoothState = bluetoothListening ? "RFCOMM 待ち受け中" : "RFCOMM 停止中";
-        string usbState = usbCount > 0 ? $"    USB-C 準備完了（{usbCount}台）" : "";
-        UiBuilder.SetText(availability, $"{videoState}    {bluetoothState}{usbState}");
-    }
+        string usbState = usbCount > 0 ? $" · USB-C 準備完了 ({usbCount}台)" : "";
+        UiBuilder.SetText(availability, $"{videoState} · {bluetoothState}{usbState}");
 
-    private void UpdateConnections(string? streamingClient, string? bluetoothClient, string? stoppedMessage)
-    {
         if (stoppedMessage != null)
         {
             UiBuilder.SetText(connection, stoppedMessage);
-            return;
         }
-        var connections = new List<string>();
-        if (streamingClient != null) connections.Add($"配信接続済み  {streamingClient}");
-        if (bluetoothClient != null) connections.Add($"RFCOMM 接続済み（{bluetoothClient}）");
-        UiBuilder.SetText(connection, connections.Count > 0 ? string.Join("    ", connections) : "接続先からの要求を待っています");
+        else
+        {
+            var connections = new List<string>();
+            if (streamingClient != null) connections.Add($"配信中: {streamingClient}");
+            if (bluetoothClient != null) connections.Add($"RFCOMM: {bluetoothClient}");
+            UiBuilder.SetText(connection, connections.Count > 0 ? string.Join("  /  ", connections) : "接続要求を待っています");
+        }
+
+        if (hasApproval)
+        {
+            UiBuilder.SetBadge(statusBadge, "承認待ち", UiBuilder.WarningBg, UiBuilder.WarningFg);
+            UiBuilder.SetText(headerSubtitle, "確認コードを照合して上のバーから承認してください");
+        }
+        else if (streamingClient != null)
+        {
+            UiBuilder.SetBadge(statusBadge, "配信中", UiBuilder.InfoBg, UiBuilder.InfoFg);
+            UiBuilder.SetText(headerSubtitle, $"接続中: {streamingClient}" + (usbCount > 0 ? $" · USB-C {usbCount}台" : ""));
+        }
+        else if (running)
+        {
+            UiBuilder.SetBadge(statusBadge, "待ち受け中", UiBuilder.SuccessBg, UiBuilder.SuccessFg);
+            string addrPart = address != null ? $"IPv4 {address}" : "Bluetooth待機";
+            UiBuilder.SetText(headerSubtitle, addrPart + (usbCount > 0 ? $" · USB-C 準備完了 ({usbCount}台)" : ""));
+        }
+        else
+        {
+            UiBuilder.SetBadge(statusBadge, "停止中", UiBuilder.NeutralBg, UiBuilder.NeutralFg);
+            UiBuilder.SetText(headerSubtitle, serviceConnected ? "サービス待機中（「待ち受けを開始」で接続可能）" : "「待ち受けを開始」を押すと接続できます");
+        }
     }
 
     private void UpdateApprovalUi(HostApproval? approval)
@@ -153,7 +182,7 @@ internal sealed partial class HostForm
             string key = request.Id != Guid.Empty
                 ? request.Id.ToString("N")
                 : $"{request.Device}|{request.RegistersDevice}|{request.ConfirmationCode}";
-            string codeHint = request.ConfirmationCode is { Length: > 0 } code ? $" · 確認コード: {code}" : "";
+            string codeHint = request.ConfirmationCode is { Length: > 0 } code ? $"   確認コード: {code}" : "";
             UiBuilder.SetText(approvalText, $"{request.Device} が配信の承認を待っています{codeHint}");
             UiBuilder.SetText(approve, request.RegistersDevice ? "承認して登録" : "承認");
             if (visibleApprovalKey != key && (!Visible || WindowState == FormWindowState.Minimized || !ContainsFocus))
@@ -173,7 +202,9 @@ internal sealed partial class HostForm
             UiBuilder.SetText(approvalText, "");
             UiBuilder.SetText(approve, "承認");
         }
-        approve.Enabled = reject.Enabled = visibleApprovalKey != null;
+        bool pending = visibleApprovalKey != null;
+        approve.Enabled = reject.Enabled = pending;
+        if (approvalBanner.Visible != pending) approvalBanner.Visible = pending;
     }
 
     private void RefreshLocalViiperCache(bool force)

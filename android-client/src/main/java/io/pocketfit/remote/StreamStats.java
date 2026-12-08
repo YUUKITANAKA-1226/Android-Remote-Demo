@@ -31,6 +31,9 @@ final class StreamStats {
     private final AtomicLong abrStallCount = new AtomicLong();
     private final AtomicLong abrStallTotalMs = new AtomicLong();
     private final AtomicLong abrStallMaxMs = new AtomicLong();
+    private final AtomicLong decodeRetries = new AtomicLong();
+    private final AtomicLong decodeRetrySaved = new AtomicLong();
+    private final AtomicLong keyframeRequests = new AtomicLong();
     private volatile long lossStartedMs;
     private volatile long abrNoticeAtMs;
     private long lastInputMs;
@@ -58,6 +61,12 @@ final class StreamStats {
     void recordDropped() {
         dropped.incrementAndGet();
     }
+
+    void recordDecodeRetry() { decodeRetries.incrementAndGet(); }
+
+    void recordDecodeRetrySaved() { decodeRetrySaved.incrementAndGet(); }
+
+    void recordKeyframeRequested() { keyframeRequests.incrementAndGet(); }
 
     void recordLossStarted(boolean alreadyWaitingForKey) {
         if (!alreadyWaitingForKey) {
@@ -113,21 +122,50 @@ final class StreamStats {
         long rendered = frames.getAndSet(0);
         long decodeTime = decodeUs.getAndSet(0);
         double fpsValue = rendered * 1000.0 / elapsed;
-        String audioCodec = audio == null ? "" : (audio.isOpus() ? "Opus" : "PCM");
-        String audioStat = audio == null ? ""
-                : String.format(Locale.US, "   %s %dms(切%d)", audioCodec, audio.targetBufferMs(), audio.underrunCount() + audio.discardedCount());
+        String audioStat = "";
+        String compactAudio = "";
+        if (audio != null) {
+            int glitches = audio.underrunCount() + audio.discardedCount();
+            long qMs = audio.latestQueueLatencyMs();
+            long halMs = audio.latestHalLatencyMs();
+            String trackTag = audio.backendLabel();
+            String measured = qMs >= 0
+                    ? (halMs >= 0 ? String.format(Locale.US, " 実%d/HAL%dms %s", qMs, halMs, trackTag)
+                            : String.format(Locale.US, " 実%dms %s", qMs, trackTag))
+                    : (" " + trackTag);
+            audioStat = String.format(Locale.US, "   %s %dms(%s 切%d)",
+                    audio.codecLabel(), audio.targetBufferMs(), measured.trim(), glitches);
+            String compactLat = halMs >= 0 ? " · 音" + halMs + "ms" : (qMs >= 0 ? " · 音" + qMs + "ms" : "");
+            compactAudio = compactLat + " · 切" + glitches;
+        }
         String codecLabel = StreamMedia.codecName(codec);
         String udpBase = dualUdpActive ? "UDP×2" : "UDP";
         String transportLabel = udpActive ? (fecRecovered > 0 ? udpBase + "(FEC" + fecRecovered + ")" : udpBase) : "TCP";
         String full = String.format(Locale.US, "%.0f FPS   %.1f Mbps   RTT %s   デコード %.1f ms   欠落 %d%s   %s/%s",
                 fpsValue, bytes * 0.008 / elapsed, rtt < 0 ? "–" : rtt + " ms",
                 rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), dropped.get(), audioStat, codecLabel, transportLabel);
-        String compactAudio = audio == null ? "" : " · 切" + (audio.underrunCount() + audio.discardedCount());
         long dropTotal = dropped.get();
         String compactDrop = dropTotal > 0 ? " · 欠" + dropTotal : "";
         String compact = String.format(Locale.US, "%.0f FPS · %s · 復%.1fms%s%s · %s/%s",
                 fpsValue, rtt < 0 ? "–" : rtt + "ms",
                 rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), compactDrop, compactAudio, codecLabel, udpActive ? udpBase : "TCP");
+        long saved = decodeRetrySaved.get();
+        long retries = decodeRetries.get();
+        long kf = keyframeRequests.get();
+        long timeouts = audio == null ? 0 : audio.audioGapTimeouts();
+        long waits = audio == null ? 0 : audio.audioGapWaits();
+        if (retries > 0) {
+            full += "   再試 " + retries + "(成 " + saved + ")";
+            compact += " · 再試 " + retries + "/" + saved;
+        }
+        if (kf > 0) {
+            full += "   KF要求 " + kf;
+            compact += " · KF " + kf;
+        }
+        if (waits > 0) {
+            full += "   音待 " + waits + "(切 " + timeouts + ")";
+            compact += " · 音待 " + waits + "/" + timeouts;
+        }
         return new String[] {full, compact};
     }
 
@@ -164,6 +202,18 @@ final class StreamStats {
                 : "ABR 0回";
 
         int audioGlitches = audio == null ? 0 : (audio.underrunCount() + audio.discardedCount());
+        String audioLine = "";
+        if (audio != null) {
+            long avgQ = audio.avgQueueLatencyMs();
+            long maxQ = audio.maxQueueLatencyMs();
+            long avgHal = audio.avgHalLatencyMs();
+            long maxHal = audio.maxHalLatencyMs();
+            String qText = avgQ >= 0 ? String.format(Locale.US, "滞留 avg %dms max %dms", avgQ, maxQ) : "滞留 –";
+            String halText = avgHal >= 0 ? String.format(Locale.US, " / HAL推定 avg %dms max %dms", avgHal, maxHal) : "";
+            audioLine = String.format(Locale.US, "\n  音声 %s(%s) 目標%dms / %s%s",
+                    audio.codecLabel(), audio.backendLabel(),
+                    audio.targetBufferMs(), qText, halText);
+        }
         String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
         boolean usedDual = secondaryWins > 0;
         String transport = !udpActive ? "TCP" : (usedDual ? "UDP×2" : "UDP");
@@ -175,16 +225,22 @@ final class StreamStats {
         }
         String mode = StreamMedia.codecName(codec) + "/" + transport
                 + " " + configuredBitrate + "M" + (adaptive ? "(ABR)" : "(固定)");
+        long saved = decodeRetrySaved.get();
+        long retries = decodeRetries.get();
+        long timeouts = audio == null ? 0 : audio.audioGapTimeouts();
+        long waits = audio == null ? 0 : audio.audioGapWaits();
         return String.format(Locale.US,
                 "%s (%s) %dx%d@%d %s\n"
                         + "  FPS %.1f(受信%.1f) / RTT %s / 復 %.1fms(max %.1fms)\n"
                         + "  欠落 %d(復帰%d回 avg %dms max %dms) / FEC %d%s / %s\n"
-                        + "  停止50ms+ %d回(100ms+ %d回, max %dms / 受信50ms+ %d回 max %dms) / 音切 %d",
+                        + "  停止50ms+ %d回(100ms+ %d回, max %dms / 受信50ms+ %d回 max %dms) / 音切 %d\n"
+                        + "  再試行 %d回(成功 %d回) / KF要求 %d回 / 音待 %d回(タイムアウト %d回)%s",
                 stamp, dur, width, height, fps, mode,
                 avgFps, recvFps, rttText, avgDecodeMs, maxDecodeMs,
                 dropped.get(), recovered, recAvg, recMax, fecRecovered, dualRatio, abrText,
                 gapOver50Count.get(), gapOver100Count.get(), maxGapMs.get(),
-                inputGapOver50Count.get(), inputMaxGapMs.get(), audioGlitches);
+                inputGapOver50Count.get(), inputMaxGapMs.get(), audioGlitches,
+                retries, saved, keyframeRequests.get(), waits, timeouts, audioLine);
     }
 
     private static void updateMax(AtomicLong target, long candidate) {

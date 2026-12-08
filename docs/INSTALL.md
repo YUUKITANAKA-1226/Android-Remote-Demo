@@ -2,13 +2,15 @@
 
 対象は Windows 11 x64 と KONKR Pocket Fit（または一般的な Android 9 以降のスマートフォン／タブレット＋Bluetooth／USB-C コントローラー）です。GitHub Releases などで用意した `PocketFitRemote-x64.msi`（または `PocketFitRemote.exe`）と `android-client-debug.apk` をそのまま持ち込んでインストールできます。配布ファイルが手元にない場合は [ソースからビルド](#ソースからビルド) を参照してください。
 
-このブランチのソースは **Windows 1.3.19** と **Android 0.31** です。更新する場合も、Windows は MSI、Pocket Fit は APK を上書きインストールできます（APK は同じ署名が必要です）。
+このブランチのソースは **Windows 1.3.22** と **Android 0.36** です。更新する場合も、Windows は MSI、Pocket Fit は APK を上書きインストールできます（APK は同じ署名が必要です）。
+
+詳細調整は使用するビルドに応じて表示されます。Windows ホストと Android アプリを更新したら、[詳細調整](USER_GUIDE.md#詳細調整) と [配信ログと診断](USER_GUIDE.md#配信ログと診断) を参照してください。
 
 ## 1. Windows アプリを入れる
 
-1. `PocketFitRemote-x64.msi` を実行し、スタートメニューから **Pocket Fit Remote** を開きます。MSI インストーラーは `Program Files\PocketFitRemote` へ配置し、UAC 確認画面・ロック画面の映像配信と操作に対応した Windows サービス（`PocketFitRemoteService`、`LocalSystem`）およびプライベートネットワークの同一サブネット限定のファイアウォール規則（TCP 47990・UDP 47991・UDP 47992）を自動構成します。ポータブルで使う場合は `PocketFitRemote.exe` を直接起動し、画面の **UAC・ロック画面 → サービスを有効化** からサービス導入することもできます。どちらの配布版にも .NET ランタイムが含まれます。
-2. **待ち受けを停止** と表示されている場合は、先に押します。画面と音声を使う場合は **FFmpeg → セットアップ** で FFmpeg を導入し、**画面と音声の配信** をオンにします。サービスを有効にせずポータブル版を使う場合は、配信をオンにしてから **参照…** で既存の `ffmpeg.exe` も選べます。既存の FFmpeg には `gdigrab` と選択する H.264 エンコーダーが必要です。 [FFmpeg の Windows ビルド](https://ffmpeg.org/download.html#build-windows)
-3. **PCのIPv4** で **自動（同じLANのIPv4）** を選び、**待ち受けを開始** を押します。**配信 待ち受け中** が表示されれば準備完了です。配信に Bluetooth 入力を組み合わせる場合は、RFCOMM を使う PC で **Bluetooth入力（RFCOMM）** もオンにしてから待ち受けを開始します。
+1. `PocketFitRemote-x64.msi` を実行し、スタートメニューから **Pocket Fit Remote** を開きます。MSI インストーラーは `Program Files\PocketFitRemote` へ配置し、UAC 確認画面・ロック画面の映像配信と操作に対応した Windows サービス（`PocketFitRemoteService`、`LocalSystem`）およびプライベートネットワークの同一サブネット限定のファイアウォール規則（TCP 47990・UDP 47991・UDP 47992）を自動構成します。ポータブルで使う場合は `PocketFitRemote.exe` を直接起動し、**セットアップ** タブの **UAC・ロック画面 → サービスを有効化** からサービス導入することもできます。どちらの配布版にも .NET ランタイムが含まれます。
+2. 上部ヘッダーが **待ち受けを停止** になっている場合は先に停止し、**セットアップ** タブの **FFmpeg → セットアップ** で FFmpeg を導入します。続いて **配信・入力設定** タブで **画面と音声の配信** をオンにします。サービスを有効にせずポータブル版を使う場合は、**セットアップ** タブの **参照…** で既存の `ffmpeg.exe` も選べます。既存の FFmpeg には `gdigrab` と選択する H.264 エンコーダーが必要です。 [FFmpeg の Windows ビルド](https://ffmpeg.org/download.html#build-windows)
+3. **配信・入力設定** タブの **PCのIPv4** で **自動（同じLANのIPv4）** を選び、上部ヘッダーの **待ち受けを開始** を押します。ステータスが **待ち受け中** になれば準備完了です。配信に Bluetooth 入力を組み合わせる場合は、RFCOMM を使う PC で **Bluetooth入力（RFCOMM）** もオンにしてから待ち受けを開始します。
 
 AV1 や HEVC を使う場合は、Windows の **エンコーダー** で **NVIDIA NVENC** を選び、Pocket Fit 側で **映像コーデック**（既定は AV1 優先、非対応時は HEVC → H.264 へ自動フォールバック）を設定します。Opus 音声圧縮・Wi-Fi UDP 転送（FEC 補正）・自動ビットレート・コントローラー振動も Pocket Fit 側で設定できます。 [画質設定の手順](USER_GUIDE.md#配信の画質を設定する)
 
@@ -59,7 +61,7 @@ Windows サービス（`PocketFitRemoteService`）による配信待ち受け中
 
 USB-C 直接接続、LAN 配信経由の入力、RFCOMM で Windows に仮想 Xbox 360 や仮想 USB マウス・キーボードを作る場合に使います。
 
-1. Windows の **仮想Xbox 360 → VIIPER取得** を押します。ホストが VIIPER v0.9.0 をダウンロードし、SHA-256 を検証して配置します。
+1. Windows の **セットアップ** タブにある **仮想Xbox 360 → VIIPER取得** を押します。ホストが VIIPER v0.9.0 をダウンロードし、SHA-256 を検証して配置します。
 2. **usbip-win2入手** で配布ページを開き、署名済みの `USBip-0.9.8.1-x64.exe` を実行します。コンポーネント選択では **Main Files** と **Client** を入れます。インストール後は Windows を再起動します。 [usbip-win2 の公式リリース](https://github.com/vadimgrn/usbip-win2/releases)
 3. Windows アプリの **準備完了（VIIPER + usbip-win2）** を確認し、Pocket Fit から接続します。Windows の `joy.cpl` で仮想 Xbox 360 コントローラーを確認できます。
 

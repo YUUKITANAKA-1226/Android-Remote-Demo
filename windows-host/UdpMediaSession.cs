@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Buffers.Binary;
 using System.Diagnostics;
 using System.Net;
@@ -29,10 +30,12 @@ internal sealed class UdpMediaSession : IDisposable
     private readonly IPAddress expectedPeerAddress;
     private readonly HotspotNetwork? altHotspot;
     private readonly Action<string> log;
+    private readonly int burstPackets;
+    private readonly long paceTicks;
+    private readonly int paceThresholdShards;
     private readonly object sendGate = new();
     private readonly byte[] encryptPlain = new byte[15 + ShardPayloadBytes];
     private readonly byte[] encryptPacket = new byte[HeaderBytes + 15 + ShardPayloadBytes + TagBytes];
-    private byte[] fecScratch = new byte[ShardPayloadBytes * 8];
     private readonly byte[] nonceBuffer = new byte[12];
     private volatile IPEndPoint? clientEndpoint;
     private volatile IPEndPoint? secondaryEndpoint;
@@ -51,7 +54,7 @@ internal sealed class UdpMediaSession : IDisposable
     public bool IsClientReady => clientEndpoint != null || secondaryEndpoint != null;
 
     private UdpMediaSession(UdpClient udp, int localPort, byte[] sessionId, byte[] key,
-        IPAddress expectedPeerAddress, HotspotNetwork? altHotspot, Action<string> log)
+        IPAddress expectedPeerAddress, HotspotNetwork? altHotspot, Action<string> log, ServiceSettings tuning)
     {
         this.udp = udp;
         LocalPort = localPort;
@@ -62,12 +65,16 @@ internal sealed class UdpMediaSession : IDisposable
         this.expectedPeerAddress = expectedPeerAddress;
         this.altHotspot = altHotspot;
         this.log = log;
+        burstPackets = ServiceSettings.UdpBurstPacketsRange.Clamp(tuning.UdpBurstPackets);
+        int paceUs = ServiceSettings.UdpPaceUsRange.Clamp(tuning.UdpPaceUs);
+        paceTicks = Stopwatch.Frequency * paceUs / 1_000_000L;
+        paceThresholdShards = ServiceSettings.UdpPaceThresholdShardsRange.Clamp(tuning.UdpPaceThresholdShards);
         aes = new AesGcm(key, TagBytes);
         udp.Client.SendBufferSize = 1024 * 1024;
         udp.Client.ReceiveBufferSize = 256 * 1024;
     }
 
-    public static UdpMediaSession? TryCreate(IPAddress expectedPeerAddress, Action<string> log, HotspotNetwork? altHotspot = null)
+    public static UdpMediaSession? TryCreate(IPAddress expectedPeerAddress, Action<string> log, HotspotNetwork? altHotspot, ServiceSettings tuning)
     {
         if (IPAddress.IsLoopback(expectedPeerAddress) || !HostNetwork.IsLocal(expectedPeerAddress)) return null;
         if (altHotspot != null && IsInSubnet(expectedPeerAddress, altHotspot.SubnetCidr))
@@ -79,7 +86,7 @@ internal sealed class UdpMediaSession : IDisposable
             udp = new UdpClient(new IPEndPoint(IPAddress.Any, Port));
             byte[] sid = RandomNumberGenerator.GetBytes(8);
             byte[] key = RandomNumberGenerator.GetBytes(32);
-            return new UdpMediaSession(udp, Port, sid, key, expectedPeerAddress, altHotspot, log);
+            return new UdpMediaSession(udp, Port, sid, key, expectedPeerAddress, altHotspot, log, tuning);
         }
         catch (SocketException ex)
         {
@@ -196,7 +203,9 @@ internal sealed class UdpMediaSession : IDisposable
         }
     }
 
-    public bool TrySendVideoFrame(ReadOnlySpan<byte> frame)
+    // The session's media writer sends one video unit at a time. Audio can use sendGate between bursts.
+    public async ValueTask<bool> TrySendVideoFrameAsync(ReadOnlyMemory<byte> frame, Func<ValueTask<bool>> writePriority,
+        CancellationToken token)
     {
         var primary = clientEndpoint;
         var secondary = GetFreshSecondaryEndpoint();
@@ -204,63 +213,70 @@ internal sealed class UdpMediaSession : IDisposable
         int totalShards = (frame.Length + ShardPayloadBytes - 1) / ShardPayloadBytes;
         if (totalShards > ushort.MaxValue) return false;
 
+        uint frameId;
         lock (sendGate)
         {
             if (Volatile.Read(ref disposed) != 0) return false;
-            uint frameId = ++videoFrameId;
-            int numGroups = (totalShards + FecGroupSize - 1) / FecGroupSize;
-            int fecTotalBytes = numGroups * ShardPayloadBytes;
-            if (fecScratch.Length < fecTotalBytes) fecScratch = new byte[fecTotalBytes];
-            Array.Clear(fecScratch, 0, fecTotalBytes);
-
-            // Interleaved XOR FEC: shard s belongs to group (s % numGroups), so losing up to `numGroups`
-            // consecutive packets in a Wi-Fi burst still leaves at most 1 missing shard per group (100% recoverable).
-            bool pace = totalShards > 12;
-            int sentInBurst = 0;
-
-            for (int shard = 0; shard < totalShards; shard++)
+            frameId = ++videoFrameId;
+        }
+        // Shard s belongs to group (s % numGroups) so a burst loss can leave only one missing shard per group.
+        int numGroups = (totalShards + FecGroupSize - 1) / FecGroupSize;
+        int totalPackets = totalShards + numGroups;
+        int fecTotalBytes = numGroups * ShardPayloadBytes;
+        byte[] fec = ArrayPool<byte>.Shared.Rent(fecTotalBytes);
+        Array.Clear(fec, 0, fecTotalBytes);
+        bool useBursts = totalShards > paceThresholdShards;
+        int burstSize = useBursts ? burstPackets : totalPackets;
+        try
+        {
+            for (int start = 0; start < totalPackets; start += burstSize)
             {
-                int offset = shard * ShardPayloadBytes;
-                int len = Math.Min(ShardPayloadBytes, frame.Length - offset);
-                var slice = frame.Slice(offset, len);
-
-                encryptPlain[0] = KindVideoData;
-                BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(1, 4), frameId);
-                BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(5, 2), (ushort)shard);
-                BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(7, 2), (ushort)totalShards);
-                BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(9, 2), (ushort)FecGroupSize);
-                BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(11, 4), (uint)frame.Length);
-                slice.CopyTo(encryptPlain.AsSpan(15));
-                if (!SendEncryptedLocked(primary, secondary, 15 + len)) return false;
-
-                int groupOffset = (shard % numGroups) * ShardPayloadBytes;
-                for (int i = 0; i < len; i++) fecScratch[groupOffset + i] ^= slice[i];
-
-                if (pace && ++sentInBurst >= 8)
+                token.ThrowIfCancellationRequested();
+                int end = Math.Min(totalPackets, start + burstSize);
+                lock (sendGate)
                 {
-                    sentInBurst = 0;
-                    MicroPace(80);
+                    if (Volatile.Read(ref disposed) != 0) return false;
+                    BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(1, 4), frameId);
+                    BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(7, 2), (ushort)totalShards);
+                    BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(9, 2), (ushort)FecGroupSize);
+                    BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(11, 4), (uint)frame.Length);
+                    for (int packet = start; packet < end; packet++)
+                    {
+                        if (packet < totalShards)
+                        {
+                            int offset = packet * ShardPayloadBytes;
+                            int len = Math.Min(ShardPayloadBytes, frame.Length - offset);
+                            var slice = frame.Span.Slice(offset, len);
+                            encryptPlain[0] = KindVideoData;
+                            BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(5, 2), (ushort)packet);
+                            slice.CopyTo(encryptPlain.AsSpan(15));
+                            if (!SendEncryptedLocked(primary, secondary, 15 + len)) return false;
+                            int groupOffset = (packet % numGroups) * ShardPayloadBytes;
+                            for (int i = 0; i < len; i++) fec[groupOffset + i] ^= slice[i];
+                        }
+                        else
+                        {
+                            int group = packet - totalShards;
+                            encryptPlain[0] = KindVideoFec;
+                            BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(5, 2), (ushort)group);
+                            fec.AsSpan(group * ShardPayloadBytes, ShardPayloadBytes).CopyTo(encryptPlain.AsSpan(15));
+                            if (!SendEncryptedLocked(primary, secondary, 15 + ShardPayloadBytes)) return false;
+                        }
+                    }
                 }
-            }
 
-            for (int groupIdx = 0; groupIdx < numGroups; groupIdx++)
-            {
-                encryptPlain[0] = KindVideoFec;
-                BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(1, 4), frameId);
-                BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(5, 2), (ushort)groupIdx);
-                BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(7, 2), (ushort)totalShards);
-                BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(9, 2), (ushort)FecGroupSize);
-                BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(11, 4), (uint)frame.Length);
-                fecScratch.AsSpan(groupIdx * ShardPayloadBytes, ShardPayloadBytes).CopyTo(encryptPlain.AsSpan(15));
-                if (!SendEncryptedLocked(primary, secondary, 15 + ShardPayloadBytes)) return false;
-
-                if (pace && ++sentInBurst >= 8)
+                if (useBursts && end - start == burstSize)
                 {
-                    sentInBurst = 0;
-                    MicroPace(80);
+                    long resumeAt = Stopwatch.GetTimestamp() + paceTicks;
+                    await writePriority();
+                    while (paceTicks > 0 && Stopwatch.GetTimestamp() < resumeAt) Thread.SpinWait(16);
                 }
             }
             return true;
+        }
+        finally
+        {
+            ArrayPool<byte>.Shared.Return(fec);
         }
     }
 
@@ -275,12 +291,6 @@ internal sealed class UdpMediaSession : IDisposable
             return null;
         }
         return secondary;
-    }
-
-    private static void MicroPace(int microseconds)
-    {
-        long target = Stopwatch.GetTimestamp() + Stopwatch.Frequency * microseconds / 1_000_000L;
-        while (Stopwatch.GetTimestamp() < target) Thread.SpinWait(16);
     }
 
     private bool SendEncryptedLocked(IPEndPoint? primary, IPEndPoint? secondary, int plainLen)

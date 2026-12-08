@@ -1,18 +1,21 @@
 internal sealed class AdaptiveVideoRate
 {
-    private const int Minimum = 6;
-    private const int RecoveryDelayMs = 10_000;
+    private readonly int minimum;
+    private readonly int recoveryDelayMs;
     private readonly int maximum;
     private int target;
     private int baselineRtt = int.MaxValue;
     private int congestedSamples, healthySamples;
     private long nextChange;
     private long nextProbe, lastIncrease = -1;
-    private int probeDelayMs = RecoveryDelayMs;
+    private int probeDelayMs;
 
-    public AdaptiveVideoRate(int maximum)
+    public AdaptiveVideoRate(int maximum, int minimum, int recoveryDelayMs)
     {
         this.maximum = maximum;
+        this.minimum = Math.Min(minimum, maximum);
+        this.recoveryDelayMs = recoveryDelayMs;
+        probeDelayMs = recoveryDelayMs;
         target = maximum;
     }
 
@@ -40,7 +43,7 @@ internal sealed class AdaptiveVideoRate
             // Sustained write backpressure makes completed video writes an estimate of
             // the bandwidth left after audio. Leave headroom for bursts and TCP/TLS.
             if (sendBlocked && sentMbps > 0) next = Math.Min(next, (int)(sentMbps * 0.9));
-            next = Math.Max(Minimum, next);
+            next = Math.Max(minimum, next);
         }
         else if (healthySamples >= 5 && now >= nextProbe)
             next = Math.Min(maximum, target + (target < 10 ? 1 : 2));
@@ -49,9 +52,9 @@ internal sealed class AdaptiveVideoRate
         if (next < target)
         {
             // An increase followed quickly by congestion probably exceeded available bandwidth.
-            probeDelayMs = lastIncrease >= 0 && now - lastIncrease <= RecoveryDelayMs
+            probeDelayMs = lastIncrease >= 0 && now - lastIncrease <= recoveryDelayMs
                 ? Math.Min(probeDelayMs * 2, 60_000)
-                : RecoveryDelayMs;
+                : recoveryDelayMs;
             nextProbe = now + probeDelayMs;
             lastIncrease = -1;
         }
