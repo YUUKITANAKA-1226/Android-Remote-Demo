@@ -31,10 +31,15 @@ final class PadInput {
     private static final long DEFERRED_TAP_RELEASE_MS = 55;
     private static final long LT_TAP_MAX_NS = 250_000_000L;
     private static final long LT_TAP_PULSE_NS = 55_000_000L;
+    private static final int[][] HATS = {{7, 0, 1}, {6, 8, 2}, {5, 4, 3}};
+    private static final MouseMapping.Button[] MOUSE_BUTTONS = MouseMapping.Button.values();
 
     private final Handler handler = new Handler(Looper.getMainLooper());
+    // Keep snapshots and their output in order without holding stateLock during transport calls.
+    private final Object outputLock = new Object();
     private final Object stateLock = new Object();
     private final InputTransport transport = new InputTransport();
+    private final MouseEval mouseEval = new MouseEval();
     private final Runnable modeChanged;
     private final Runnable exitRequested;
     private final Consumer<String> sample;
@@ -61,9 +66,9 @@ final class PadInput {
     private boolean ltChordUsed;
     private int activeWheelDir;
     private long nextWheelRepeatNs;
-    private final long[] buttonPressedAtNs = new long[MouseMapping.Button.values().length];
-    private final MouseMapping.Action[] buttonActions = new MouseMapping.Action[MouseMapping.Button.values().length];
-    private final boolean[] uiActionLatched = new boolean[MouseMapping.Button.values().length];
+    private final long[] buttonPressedAtNs = new long[MOUSE_BUTTONS.length];
+    private final MouseMapping.Action[] buttonActions = new MouseMapping.Action[MOUSE_BUTTONS.length];
+    private final boolean[] uiActionLatched = new boolean[MOUSE_BUTTONS.length];
     private volatile boolean resumed, samplingEnabled = true, forwardingEnabled, keyboardOverlayActive;
     private Runnable keyboardToggleRequested;
     private Runnable mouseProfileToggleRequested;
@@ -176,20 +181,28 @@ final class PadInput {
     void deviceRemoved(int id) { if (id == deviceId) { release(); deviceId = -1; } }
 
     void setRfcommMode(boolean enabled) {
-        if (transport.setRfcommMode(enabled)) release();
+        synchronized (outputLock) {
+            if (transport.setRfcommMode(enabled)) releaseInputs();
+        }
     }
 
     void setRfcommClient(RfcommClient client) {
-        if (transport.hasRfcommClient()) release();
-        transport.setRfcommClient(client);
+        synchronized (outputLock) {
+            if (transport.hasRfcommClient()) releaseInputs();
+            transport.setRfcommClient(client);
+        }
     }
 
     void setStreamClient(StreamClient client, boolean prefer) {
-        if (transport.hasStreamClient()) release();
-        transport.setStreamClient(client, prefer);
+        synchronized (outputLock) {
+            if (transport.hasStreamClient()) releaseInputs();
+            transport.setStreamClient(client, prefer);
+        }
     }
 
-    void allowLanInput(StreamClient client) { transport.allowLanInput(client); }
+    void allowLanInput(StreamClient client) {
+        synchronized (outputLock) { transport.allowLanInput(client); }
+    }
 
     boolean usingLanInput() { return transport.usingLanInput(); }
 
@@ -530,6 +543,10 @@ final class PadInput {
     }
 
     private void publish() {
+        synchronized (outputLock) { publishState(); }
+    }
+
+    private void publishState() {
         boolean isMouse;
         boolean isTouch;
         byte mButtons = 0;
@@ -544,8 +561,7 @@ final class PadInput {
             report[1] = (byte) (buttons >> 8);
             int x = hatX == 0 ? ((dpadKeys >> 1) & 1) - ((dpadKeys >> 3) & 1) : hatX;
             int y = hatY == 0 ? ((dpadKeys >> 2) & 1) - (dpadKeys & 1) : hatY;
-            int[][] hats = {{7, 0, 1}, {6, 8, 2}, {5, 4, 3}};
-            report[2] = (byte) hats[y + 1][x + 1];
+            report[2] = (byte) HATS[y + 1][x + 1];
             report[3] = (byte) Math.round(leftX * 127);
             report[4] = (byte) Math.round(leftY * 127);
             report[5] = (byte) Math.round(rightX * 127);
@@ -556,7 +572,7 @@ final class PadInput {
             report[8] = gamepadRtValue(rightTrigger, digitalRight, hasRightTriggerAxis, binaryRt && !isMouse, rtThreshold);
             isTouch = touch;
             if (!isMouse) {
-                gamepadSnapshot = report.clone();
+                gamepadSnapshot = report;
             } else if (!isTouch) {
                 var eval = evaluateMouseStateLocked(SystemClock.elapsedRealtimeNanos());
                 mButtons = eval.mouseButtons;
@@ -583,9 +599,9 @@ final class PadInput {
     }
 
     void toggle() {
-        release();
-        synchronized (stateLock) {
-            mouse = !mouse;
+        synchronized (outputLock) {
+            releaseInputs();
+            synchronized (stateLock) { mouse = !mouse; }
         }
         modeChanged.run();
     }
@@ -605,6 +621,10 @@ final class PadInput {
     }
 
     void release() {
+        synchronized (outputLock) { releaseInputs(); }
+    }
+
+    private void releaseInputs() {
         cancelDeferredModeKey();
         cancelDeferredTap();
         if (pendingVirtualKeyRelease != null) {
@@ -650,6 +670,14 @@ final class PadInput {
         final byte[] winKeys = new byte[6];
         int keyCount;
 
+        void reset() {
+            mouseButtons = keyModifiers = 0;
+            speedUp = speedDown = 0f;
+            immediateWheel = keyCount = 0;
+            Arrays.fill(hidKeys, (byte) 0);
+            Arrays.fill(winKeys, (byte) 0);
+        }
+
         void pressKey(MouseMapping.Action action) {
             keyModifiers |= (byte) action.modifiers();
             addKey(action);
@@ -666,7 +694,8 @@ final class PadInput {
     }
 
     private MouseEval evaluateMouseStateLocked(long nowNs) {
-        var eval = new MouseEval();
+        var eval = mouseEval;
+        eval.reset();
         float ltAnalog = triggerAmount(leftTrigger, digitalLeft);
         float rtAnalog = triggerAmount(rightTrigger, digitalRight);
         boolean wasd = mapping.activeProfile().isWasd();
@@ -688,7 +717,7 @@ final class PadInput {
         }
 
         int wheelDir = 0;
-        for (MouseMapping.Button button : MouseMapping.Button.values()) {
+        for (MouseMapping.Button button : MOUSE_BUTTONS) {
             if (layer == Layer.LT && button == MouseMapping.Button.LT) continue;
             boolean triggerChord = wasd && layer.isTriggerChord(button);
             boolean pressed = (button != MouseMapping.Button.RT || triggerChord) && isButtonPressedLocked(button);
@@ -810,6 +839,10 @@ final class PadInput {
     }
 
     private void step(long nowNs, float dtSec, int ticks) {
+        synchronized (outputLock) { sendTick(nowNs, dtSec, ticks); }
+    }
+
+    private void sendTick(long nowNs, float dtSec, int ticks) {
         boolean isMouse;
         boolean isTouch;
         byte mButtons = 0;
@@ -870,7 +903,7 @@ final class PadInput {
                 winKeys = eval.winKeys;
                 sendMove = true;
             } else if (forwardingEnabled && !keyboardOverlayActive && !isMouse && (ticks & 1) == 0) {
-                gamepadSnapshot = report.clone();
+                gamepadSnapshot = report;
             }
             if (samplingEnabled && ticks % 16 == 0) sampleText = "入力 " + Arrays.toString(report);
         }
