@@ -11,6 +11,7 @@ import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
 import java.net.SocketTimeoutException;
+import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.TreeMap;
@@ -40,6 +41,8 @@ final class UdpMediaReceiver implements AutoCloseable {
     private static final int KIND_AUDIO = 2;
     private static final int KIND_VIDEO_DATA = 3;
     private static final int KIND_VIDEO_FEC = 4;
+    private static final int MAX_FREE_VIDEO_BUFFERS = 4;
+    private static final int MAX_FREE_VIDEO_BYTES = 2 * 1024 * 1024;
     private static final long MAX_REORDER_GRACE_MS = 18;
     private static final long MIN_REORDER_GRACE_MS = 5;
     private static final long KEEPALIVE_MS = 2_000;
@@ -89,6 +92,8 @@ final class UdpMediaReceiver implements AutoCloseable {
     private long lastReportedFecRecovered;
     private final long[] seenHostCounters = new long[REPLAY_WINDOW];
     private final TreeMap<Long, VideoFrame> activeFrames = new TreeMap<>();
+    private final ArrayDeque<byte[]> freeVideoBuffers = new ArrayDeque<>();
+    private int freeVideoBytes;
     private final byte[] audioScratch = new byte[4096];
     private volatile DatagramSocket socket;
     private volatile DatagramSocket secondarySocket;
@@ -103,7 +108,6 @@ final class UdpMediaReceiver implements AutoCloseable {
     private long maxHostCounter;
     private long lastAudioSeq = -1;
     private long lastDeliveredFrameId = 0;
-    private byte[] assembledFrame = new byte[256 * 1024];
 
     UdpMediaReceiver(Network primaryNetwork, String hostIp, Config config, int fps, boolean subframes, StreamMedia media,
                      Supplier<Float> volumeSupplier, Runnable onPacketLoss,
@@ -366,24 +370,26 @@ final class UdpMediaReceiver implements AutoCloseable {
             return;
         }
 
+        int numGroups = (totalShards + fecGroupSize - 1) / fecGroupSize;
+        if (kind == KIND_VIDEO_DATA) {
+            if (index >= totalShards || payloadLen != shardLength(frameTotalLen, index)) return;
+        } else if (index >= numGroups || payloadLen != SHARD_PAYLOAD_BYTES) {
+            return;
+        }
+
         VideoFrame frame = activeFrames.get(frameId);
         if (frame == null) {
-            frame = new VideoFrame(frameId, totalShards, fecGroupSize, frameTotalLen, now);
+            frame = new VideoFrame(frameId, totalShards, fecGroupSize, frameTotalLen, now, borrowVideoBuffer(frameTotalLen));
             activeFrames.put(frameId, frame);
         } else if (frame.totalShards != totalShards || frame.fecGroupSize != fecGroupSize || frame.totalLen != frameTotalLen) {
             return;
         }
 
-        int numGroups = (totalShards + fecGroupSize - 1) / fecGroupSize;
         if (kind == KIND_VIDEO_DATA) {
-            if (index >= totalShards) return;
-            int expectedLen = Math.min(SHARD_PAYLOAD_BYTES, frameTotalLen - index * SHARD_PAYLOAD_BYTES);
-            if (payloadLen != expectedLen) return;
             if (frame.putData(index, plain, VIDEO_HEADER_BYTES, payloadLen)) {
                 tryRecoverGroup(frame, index % numGroups, numGroups);
             }
         } else {
-            if (index >= numGroups || payloadLen != SHARD_PAYLOAD_BYTES) return;
             if (frame.putParity(index, plain, VIDEO_HEADER_BYTES, payloadLen)) {
                 tryRecoverGroup(frame, index, numGroups);
             }
@@ -397,24 +403,25 @@ final class UdpMediaReceiver implements AutoCloseable {
         if (parity == null) return;
         int missing = -1;
         for (int s = groupIdx; s < frame.totalShards; s += numGroups) {
-            if (frame.shards[s] == null) {
+            if (!frame.present[s]) {
                 if (missing >= 0) return; // More than 1 missing shard in this interleaved group.
                 missing = s;
             }
         }
         if (missing < 0) return;
 
-        int expectedLen = Math.min(SHARD_PAYLOAD_BYTES, frame.totalLen - missing * SHARD_PAYLOAD_BYTES);
-        byte[] recovered = Arrays.copyOf(parity, expectedLen);
+        int expectedLen = shardLength(frame.totalLen, missing);
+        int missingOffset = missing * SHARD_PAYLOAD_BYTES;
+        System.arraycopy(parity, 0, frame.data, missingOffset, expectedLen);
         for (int s = groupIdx; s < frame.totalShards; s += numGroups) {
             if (s == missing) continue;
-            byte[] present = frame.shards[s];
-            int limit = Math.min(expectedLen, present.length);
+            int presentOffset = s * SHARD_PAYLOAD_BYTES;
+            int limit = Math.min(expectedLen, shardLength(frame.totalLen, s));
             for (int i = 0; i < limit; i++) {
-                recovered[i] ^= present[i];
+                frame.data[missingOffset + i] ^= frame.data[presentOffset + i];
             }
         }
-        frame.shards[missing] = recovered;
+        frame.present[missing] = true;
         frame.receivedShards++;
         fecRecovered.incrementAndGet();
     }
@@ -452,6 +459,7 @@ final class UdpMediaReceiver implements AutoCloseable {
             if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
                     now + ",incomplete_frame," + first.frameId + "," + (first.totalShards - first.receivedShards));
             activeFrames.pollFirstEntry();
+            recycleVideoBuffer(first.data);
             lastDeliveredFrameId = first.frameId;
             notifyPacketLoss();
         }
@@ -463,15 +471,41 @@ final class UdpMediaReceiver implements AutoCloseable {
     }
 
     private void deliverFrame(VideoFrame frame) throws IOException {
-        if (assembledFrame.length < frame.totalLen) {
-            assembledFrame = new byte[Math.min(Wire.MAX_FRAME_BYTES, Math.max(frame.totalLen, assembledFrame.length * 2))];
-        }
-        for (int s = 0; s < frame.totalShards; s++) {
-            byte[] shard = frame.shards[s];
-            System.arraycopy(shard, 0, assembledFrame, s * SHARD_PAYLOAD_BYTES, shard.length);
-        }
         lastDeliveredFrameId = frame.frameId;
-        if (media.video(assembledFrame, frame.totalLen)) receivedFrames.incrementAndGet();
+        try {
+            if (media.video(frame.data, frame.totalLen)) receivedFrames.incrementAndGet();
+        } finally {
+            // StreamMedia copies the bytes into its own queue or subframe buffer before returning.
+            recycleVideoBuffer(frame.data);
+        }
+    }
+
+    private byte[] borrowVideoBuffer(int length) {
+        int capacity = Math.max(4096, Integer.highestOneBit(length - 1) << 1);
+        byte[] best = null;
+        for (byte[] buffer : freeVideoBuffers) {
+            if (buffer.length < capacity) continue;
+            if (best == null || buffer.length < best.length) best = buffer;
+            if (buffer.length == capacity) break;
+        }
+        if (best == null) return new byte[capacity];
+        freeVideoBuffers.remove(best);
+        freeVideoBytes -= best.length;
+        return best;
+    }
+
+    private void recycleVideoBuffer(byte[] buffer) {
+        if (buffer.length > MAX_FREE_VIDEO_BYTES) return;
+        while (freeVideoBuffers.size() >= MAX_FREE_VIDEO_BUFFERS
+                || freeVideoBytes + buffer.length > MAX_FREE_VIDEO_BYTES) {
+            freeVideoBytes -= freeVideoBuffers.removeFirst().length;
+        }
+        freeVideoBuffers.addLast(buffer);
+        freeVideoBytes += buffer.length;
+    }
+
+    private static int shardLength(int totalLen, int index) {
+        return Math.min(SHARD_PAYLOAD_BYTES, totalLen - index * SHARD_PAYLOAD_BYTES);
     }
 
     private boolean matchesSessionId(byte[] buf) {
@@ -512,35 +546,33 @@ final class UdpMediaReceiver implements AutoCloseable {
         final int fecGroupSize;
         final int totalLen;
         final long createdAtMs;
-        final byte[][] shards;
+        final byte[] data;
+        final boolean[] present;
         final byte[][] parity;
         int receivedShards;
 
-        VideoFrame(long frameId, int totalShards, int fecGroupSize, int totalLen, long createdAtMs) {
+        VideoFrame(long frameId, int totalShards, int fecGroupSize, int totalLen, long createdAtMs, byte[] data) {
             this.frameId = frameId;
             this.totalShards = totalShards;
             this.fecGroupSize = fecGroupSize;
             this.totalLen = totalLen;
             this.createdAtMs = createdAtMs;
-            this.shards = new byte[totalShards][];
+            this.data = data;
+            this.present = new boolean[totalShards];
             this.parity = new byte[(totalShards + fecGroupSize - 1) / fecGroupSize][];
         }
 
         boolean putData(int shardIdx, byte[] src, int off, int len) {
-            if (!putSlot(shards, shardIdx, src, off, len)) return false;
+            if (present[shardIdx]) return false;
+            System.arraycopy(src, off, data, shardIdx * SHARD_PAYLOAD_BYTES, len);
+            present[shardIdx] = true;
             receivedShards++;
             return true;
         }
 
         boolean putParity(int groupIdx, byte[] src, int off, int len) {
-            return putSlot(parity, groupIdx, src, off, len);
-        }
-
-        private static boolean putSlot(byte[][] slots, int idx, byte[] src, int off, int len) {
-            if (slots[idx] != null) return false;
-            byte[] copy = new byte[len];
-            System.arraycopy(src, off, copy, 0, len);
-            slots[idx] = copy;
+            if (parity[groupIdx] != null) return false;
+            parity[groupIdx] = Arrays.copyOfRange(src, off, off + len);
             return true;
         }
 
