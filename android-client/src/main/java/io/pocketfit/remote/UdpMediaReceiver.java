@@ -99,6 +99,7 @@ final class UdpMediaReceiver implements AutoCloseable {
     private volatile boolean closed;
     private volatile boolean secondaryClosed;
     private volatile boolean active;
+    private volatile long lastPrimaryPacketMs;
     private volatile long lastSecondaryPacketMs;
     private Thread thread;
     private Thread secondaryThread;
@@ -132,9 +133,12 @@ final class UdpMediaReceiver implements AutoCloseable {
     }
 
     boolean isActive() { return active; }
-    boolean isDualActive() {
+    boolean isDualActive(boolean fecSplit) {
+        long now = SystemClock.elapsedRealtime();
         long lastAlt = lastSecondaryPacketMs;
-        return lastAlt > 0 && (SystemClock.elapsedRealtime() - lastAlt) <= DUAL_ACTIVE_WINDOW_MS;
+        long lastPrimary = lastPrimaryPacketMs;
+        return lastAlt > 0 && now - lastAlt <= DUAL_ACTIVE_WINDOW_MS
+                && (!fecSplit || (lastPrimary > 0 && now - lastPrimary <= DUAL_ACTIVE_WINDOW_MS));
     }
     long drainBytes() { return receivedBytes.getAndSet(0); }
     long drainFrames() { return receivedFrames.getAndSet(0); }
@@ -267,6 +271,7 @@ final class UdpMediaReceiver implements AutoCloseable {
                         secondaryWins.incrementAndGet();
                         noteSecondaryActive(arrivedAt, targetHost, loggedSecondaryActive);
                     } else {
+                        lastPrimaryPacketMs = arrivedAt;
                         primaryWins.incrementAndGet();
                     }
                     receivedBytes.addAndGet(packetLen);

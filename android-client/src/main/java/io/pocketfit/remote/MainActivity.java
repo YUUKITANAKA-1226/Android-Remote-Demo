@@ -209,7 +209,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void openQualityDialog() {
-        dialogs.showQuality(playbackUi.isMiniStatsEnabled(), effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL,
+        dialogs.showQuality(playbackUi.isMiniStatsEnabled(), RemotePrefs.isDualWifiMode(effectiveWifiMode),
                 (miniEnabled, vol) -> {
                     playbackUi.setMiniStatsEnabled(miniEnabled);
                     if (stream != null) stream.volume(vol / 100f);
@@ -343,8 +343,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         boolean dualEnabled = host != null && host.hotspotActive() && !host.onHotspotSelf() && staConcurrency;
 
         int preferred = prefs.wifiMode();
-        if (preferred == RemotePrefs.WIFI_MODE_DUAL && dualEnabled) {
-            effectiveWifiMode = RemotePrefs.WIFI_MODE_DUAL;
+        if (RemotePrefs.isDualWifiMode(preferred) && dualEnabled) {
+            effectiveWifiMode = preferred;
         } else if (preferred == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY && hotspotEnabled) {
             effectiveWifiMode = RemotePrefs.WIFI_MODE_HOTSPOT_ONLY;
         } else if (normalEnabled) {
@@ -398,7 +398,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         refreshWifiModeUi();
         var host = currentDiscoveredHost();
         boolean needsHotspotCreds = (mode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY
-                || mode == RemotePrefs.WIFI_MODE_DUAL)
+                || RemotePrefs.isDualWifiMode(mode))
                 && (host == null || !host.onHotspotSelf());
         boolean canAutoSync = !selectedFingerprint.isEmpty() && prefs.isRegistered(selectedFingerprint);
         if (needsHotspotCreds && !canAutoSync && (effectiveHotspotSsid(host).isEmpty() || prefs.hotspotPass().isEmpty())) {

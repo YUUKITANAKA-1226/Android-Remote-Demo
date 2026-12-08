@@ -46,6 +46,11 @@ final class RemotePrefs {
     static final int WIFI_MODE_NORMAL = 0;
     static final int WIFI_MODE_HOTSPOT_ONLY = 1;
     static final int WIFI_MODE_DUAL = 2;
+    static final int WIFI_MODE_FEC_SPLIT = 3;
+
+    static boolean isDualWifiMode(int mode) {
+        return mode == WIFI_MODE_DUAL || mode == WIFI_MODE_FEC_SPLIT;
+    }
     static final String KEY_AUDIO_BUFFER_MS = "audio_buffer_ms";
     static final String KEY_PREFER_AUDIO_LEGACY = "prefer_audio";
     static final String KEY_RUMBLE = "rumble";
@@ -277,7 +282,7 @@ final class RemotePrefs {
     }
 
     QualityProfile profileForMode(int wifiMode) {
-        return wifiMode == WIFI_MODE_DUAL ? dualProfile() : singleProfile();
+        return isDualWifiMode(wifiMode) ? dualProfile() : singleProfile();
     }
 
     void saveQualitySettings(QualityProfile single, QualityProfile dual, int monitor, int volume, boolean miniStats,
@@ -318,7 +323,7 @@ final class RemotePrefs {
     int wifiMode() {
         if (prefs.contains(KEY_WIFI_MODE)) {
             int saved = prefs.getInt(KEY_WIFI_MODE, WIFI_MODE_NORMAL);
-            if (saved == WIFI_MODE_NORMAL || saved == WIFI_MODE_HOTSPOT_ONLY || saved == WIFI_MODE_DUAL) return saved;
+            if (saved == WIFI_MODE_NORMAL || saved == WIFI_MODE_HOTSPOT_ONLY || isDualWifiMode(saved)) return saved;
         }
         return prefs.getBoolean(KEY_DUAL_WIFI_LEGACY, false) ? WIFI_MODE_DUAL : WIFI_MODE_NORMAL;
     }
@@ -363,7 +368,7 @@ final class RemotePrefs {
     private static String formatProfileLine(String label, QualityProfile p, boolean dual) {
         String codec = StreamMedia.codecName(p.videoCodec()) + (p.videoCodec() == StreamMedia.CODEC_H264 ? "" : "優先");
         String audioTag = p.preferOpus() ? "Opus" : "PCM";
-        String udpTag = dual ? "/UDP×2" : (p.preferUdp() ? "/UDP" : "");
+        String udpTag = dual || p.preferUdp() ? "/UDP" : "";
         String abrTag = p.adaptiveBitrate() ? " ABR" : "";
         return label + ": " + p.height() + "p / " + p.fps() + " FPS / " + p.bitrate() + " Mbps"
                 + " · " + codec + " · " + audioTag + udpTag + abrTag + " " + p.audioBufferMs() + "ms";

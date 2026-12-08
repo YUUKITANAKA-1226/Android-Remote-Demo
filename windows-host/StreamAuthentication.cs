@@ -27,7 +27,7 @@ internal static class VideoCodecExtensions
 internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, string PublicKey, int Height, int Fps, int Bitrate,
     int MonitorIndex = -1, VideoCodec RequestedCodec = VideoCodec.H264, bool AdaptiveBitrate = false,
     bool PreferOpus = false, bool PreferUdp = false, bool SupportsRumble = false, bool PreferDualUdp = false,
-    bool PreferSubframes = false, bool PreferUdpPcm = false, bool PreferOpus5 = false)
+    bool PreferSubframes = false, bool PreferUdpPcm = false, bool PreferOpus5 = false, bool PreferFecSplit = false)
 {
     public bool PreferHevc => RequestedCodec == VideoCodec.Hevc;
     public bool PreferAv1 => RequestedCodec == VideoCodec.Av1;
@@ -51,6 +51,7 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
         bool preferSubframes = false;
         bool preferUdpPcm = false;
         bool preferOpus5 = false;
+        bool preferFecSplit = false;
         bool hasFeatureField = false;
 
         if (fields is ["PFR2", _, _, _, _, _, _, _, _, _])
@@ -70,11 +71,13 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
                     case "udppcm": preferUdpPcm = true; break;
                     case "udp": preferUdp = true; break;
                     case "dualudp": preferDualUdp = true; break;
+                    case "fecsplit": preferFecSplit = true; break;
                     case "subframe": preferSubframes = true; break;
                     case "rumble": supportsRumble = true; break;
                     default: return null;
                 }
             }
+            if (preferFecSplit && (!preferUdp || !preferDualUdp)) return null;
             hasFeatureField = true;
         }
 
@@ -101,7 +104,7 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
         return new StreamHello(fields[1], method.Value, fields[method == LoginMethod.LegacyPin ? 2 : 3],
             method == LoginMethod.LegacyPin ? "" : fields[4], height, fps, bitrate, monitorIndex,
             codec, adaptiveBitrate, preferOpus, preferUdp, supportsRumble, preferDualUdp, preferSubframes,
-            preferUdpPcm, preferOpus5);
+            preferUdpPcm, preferOpus5, preferFecSplit);
     }
 
     public ECDsa? ReadKey(out string keyId)

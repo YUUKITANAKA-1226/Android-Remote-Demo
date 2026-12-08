@@ -105,7 +105,7 @@ final class SettingsDialogs {
 
         ui.sectionHeading(panel, "編集する回線プロファイル", 0);
         var profileGroup = ui.radioChoices(panel, activeTab[0],
-                new int[] {0, 1}, new String[] {"1回線（通常/HS/USB）", "2回線（UDP×2）"});
+                new int[] {0, 1}, new String[] {"1回線（通常/HS/USB）", "2回線"});
         var profileHint = ui.label("", 12, UiKit.MUTED);
         panel.addView(profileHint);
         Button actionGameBtn = ui.action(panel, "アクションゲーム向けを適用（1080p / 90 FPS / 35 Mbps / PCM5 / 25ms / FPS同期）", () -> { }, true);
@@ -176,7 +176,7 @@ final class SettingsDialogs {
                     ? "2回線の安定推奨を適用（1080p / 90 FPS / 30 Mbps / Opus5 / 35ms / ABR OFF）"
                     : "1回線の標準設定を適用（1080p / 60 FPS / 20 Mbps / Opus5 / 35ms / ABR OFF）");
             profileHint.setText(isDual
-                    ? "2回線（UDP×2）接続時に使われる設定です。UDP は常に有効で、固定ビットレート（ABR OFF）が安定します。"
+                    ? "UDP×2 と FEC分離で共通の設定です。UDP は常に有効で、固定ビットレート（ABR OFF）が安定します。"
                     : "通常Wi-Fi・ホットスポット単体・USB接続時に使われる設定です。");
         };
 

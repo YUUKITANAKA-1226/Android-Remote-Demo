@@ -118,7 +118,7 @@ final class StreamStats {
     }
 
     String[] formatLiveStats(long elapsed, long bytes, long rtt, boolean udpActive, boolean dualUdpActive,
-                             long fecRecovered, StreamAudio audio) {
+                             boolean fecSplit, long fecRecovered, StreamAudio audio) {
         long rendered = frames.getAndSet(0);
         long decodeTime = decodeUs.getAndSet(0);
         double fpsValue = rendered * 1000.0 / elapsed;
@@ -139,7 +139,7 @@ final class StreamStats {
             compactAudio = compactLat + " · 切" + glitches;
         }
         String codecLabel = StreamMedia.codecName(codec);
-        String udpBase = dualUdpActive ? "UDP×2" : "UDP";
+        String udpBase = dualUdpActive ? (fecSplit ? "UDP FEC分離" : "UDP×2") : "UDP";
         String transportLabel = udpActive ? (fecRecovered > 0 ? udpBase + "(FEC" + fecRecovered + ")" : udpBase) : "TCP";
         String full = String.format(Locale.US, "%.0f FPS   %.1f Mbps   RTT %s   デコード %.1f ms   欠落 %d%s   %s/%s",
                 fpsValue, bytes * 0.008 / elapsed, rtt < 0 ? "–" : rtt + " ms",
@@ -170,7 +170,7 @@ final class StreamStats {
     }
 
     String buildSessionSummary(long rttSumMs, long rttSamples, long rttMaxMs, boolean udpActive,
-                               long primaryWins, long secondaryWins, long fecRecovered,
+                               long primaryWins, long secondaryWins, long fecRecovered, boolean fecSplit,
                                int configuredBitrate, boolean adaptive,
                                long receivedVideoFrames, StreamAudio audio) {
         long elapsedMs = SystemClock.elapsedRealtime() - sessionStartedMs;
@@ -215,13 +215,14 @@ final class StreamStats {
                     audio.targetBufferMs(), qText, halText);
         }
         String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
-        boolean usedDual = secondaryWins > 0;
-        String transport = !udpActive ? "TCP" : (usedDual ? "UDP×2" : "UDP");
+        boolean usedDual = secondaryWins > 0 && (!fecSplit || primaryWins > 0);
+        String transport = !udpActive ? "TCP" : (usedDual ? (fecSplit ? "UDP FEC分離" : "UDP×2") : "UDP");
         String dualRatio = "";
         if (usedDual && primaryWins + secondaryWins > 0) {
             long totalWins = primaryWins + secondaryWins;
             int pPct = (int) Math.round(primaryWins * 100.0 / totalWins);
-            dualRatio = String.format(Locale.US, " / 2回線先着 主%d%% 副%d%%", pPct, 100 - pPct);
+            String ratioLabel = fecSplit ? "2回線受信" : "2回線先着";
+            dualRatio = String.format(Locale.US, " / %s 主%d%% 副%d%%", ratioLabel, pPct, 100 - pPct);
         }
         String mode = StreamMedia.codecName(codec) + "/" + transport
                 + " " + configuredBitrate + "M" + (adaptive ? "(ABR)" : "(固定)");

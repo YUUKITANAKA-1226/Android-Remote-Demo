@@ -48,6 +48,7 @@ final class HomeScreenController {
     private final Button modeNormalBtn;
     private final Button modeHotspotBtn;
     private final Button modeDualBtn;
+    private final Button modeFecSplitBtn;
     private final RadioGroup routeGroup;
     private final RadioButton rfcommOption;
     private final RadioButton hidOption;
@@ -157,11 +158,16 @@ final class HomeScreenController {
         connCard.addView(wifiModeState, wmParams);
 
         var wifiModeRow = ui.actions(connCard);
-        modeDualBtn = addHomeAction(wifiModeRow, "2回線 UDP×2", () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_DUAL), false, wide);
         modeNormalBtn = addHomeAction(wifiModeRow, "通常Wi-Fi", () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_NORMAL), true, wide);
         modeNormalBtn.setId(View.generateViewId());
         modeNormalBtn.setFocusedByDefault(true);
         modeHotspotBtn = addHomeAction(wifiModeRow, "ホットスポット", () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_HOTSPOT_ONLY), false, wide);
+
+        var dualModeRow = ui.actions(connCard);
+        modeDualBtn = addHomeAction(dualModeRow, "2回線 UDP×2",
+                () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_DUAL), false, wide);
+        modeFecSplitBtn = addHomeAction(dualModeRow, "2回線 FEC分離",
+                () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_FEC_SPLIT), false, wide);
 
         var subConnRow = ui.actions(connCard);
         addHomeAction(subConnRow, "USB接続", callbacks::onConnectUsb, false, wide);
@@ -343,19 +349,20 @@ final class HomeScreenController {
         styleModeButton(modeNormalBtn, normalEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_NORMAL);
         styleModeButton(modeHotspotBtn, hotspotEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY);
         styleModeButton(modeDualBtn, dualEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL);
+        styleModeButton(modeFecSplitBtn, dualEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_FEC_SPLIT);
         wifiModeState.setText(statusText);
         wifiModeState.setTextColor(accent ? UiKit.ACCENT : UiKit.MUTED);
     }
 
     void focusPreferredConnectButton(int effectiveWifiMode) {
-        Button target = effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL && modeDualBtn.isEnabled()
-                ? modeDualBtn
-                : effectiveWifiMode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY && modeHotspotBtn.isEnabled()
-                ? modeHotspotBtn
-                : modeNormalBtn.isEnabled()
-                ? modeNormalBtn
-                : modeHotspotBtn;
-        if (target != null && target.isEnabled()) target.requestFocus();
+        Button target = switch (effectiveWifiMode) {
+            case RemotePrefs.WIFI_MODE_DUAL -> modeDualBtn;
+            case RemotePrefs.WIFI_MODE_FEC_SPLIT -> modeFecSplitBtn;
+            case RemotePrefs.WIFI_MODE_HOTSPOT_ONLY -> modeHotspotBtn;
+            default -> modeNormalBtn;
+        };
+        if (!target.isEnabled()) target = modeNormalBtn.isEnabled() ? modeNormalBtn : modeHotspotBtn;
+        if (target.isEnabled()) target.requestFocus();
     }
 
     private void styleModeButton(Button btn, boolean enabled, boolean highlight) {
