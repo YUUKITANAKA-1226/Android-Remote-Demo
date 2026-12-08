@@ -64,6 +64,17 @@ public:
     }
 };
 
+class KeyframeSignal {
+    HANDLE event = nullptr;
+public:
+    KeyframeSignal() {
+        const std::wstring name = L"Local\\PocketFitNvencKeyframe." + std::to_wstring(GetCurrentProcessId());
+        event = CreateEventW(nullptr, FALSE, FALSE, name.c_str());
+    }
+    ~KeyframeSignal() { if (event) CloseHandle(event); }
+    bool requested() const { return event && WaitForSingleObject(event, 0) == WAIT_OBJECT_0; }
+};
+
 class CursorRenderer {
     using D3DCompileFn = HRESULT (WINAPI*)(LPCVOID, SIZE_T, LPCSTR, const D3D_SHADER_MACRO*,
         ID3DInclude*, LPCSTR, LPCSTR, UINT, UINT, ID3DBlob**, ID3DBlob**);
@@ -418,7 +429,7 @@ public:
         check(duplication->ReleaseFrame(), "ReleaseFrame");
         if (!hasDesktop) return false;
         if (desktopUpdated || mouseUpdated) composeOutput();
-        return true;
+        return desktopUpdated || mouseUpdated;
     }
 };
 
@@ -687,7 +698,7 @@ public:
         addresses.reserve(SliceCount);
     }
 
-    void encode(uint64_t frame, int width, int height) {
+    void encode(uint64_t frame, int width, int height, bool forceKeyframe) {
         NV_ENC_MAP_INPUT_RESOURCE map{};
         map.version = NV_ENC_MAP_INPUT_RESOURCE_VER;
         map.registeredResource = registered;
@@ -702,6 +713,8 @@ public:
         picture.outputBitstream = outputs[frame % outputs.size()];
         picture.pictureStruct = NV_ENC_PIC_STRUCT_FRAME;
         picture.inputTimeStamp = frame;
+        if (forceKeyframe)
+            picture.encodePicFlags = NV_ENC_PIC_FLAG_FORCEIDR | NV_ENC_PIC_FLAG_OUTPUT_SPSPPS;
         if (codec == Codec::H264) {
             picture.codecPicParams.h264PicParams.sliceMode = 3;
             picture.codecPicParams.h264PicParams.sliceModeData = SliceCount;
@@ -825,6 +838,8 @@ private:
 
 int main(int argc, char** argv) {
     try {
+        const bool eventCapture = argc > 7 && std::strcmp(argv[argc - 1], "--event-capture") == 0;
+        if (eventCapture) --argc;
         if (argc < 7 || argc > 9)
             throw std::runtime_error("Expected: adapter output width height fps Mbps [h264|hevc|av1] [frame-limit]");
         const int adapter = argument(argv[1], 0, 63);
@@ -851,13 +866,24 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "NVENC %s subframe encoder ready (%dx%d, %d FPS)\n", codecLabel(codec), width, height, fps);
         const auto period = std::chrono::duration_cast<Clock::duration>(1s / static_cast<double>(fps));
         CaptureClock cadence;
+        KeyframeSignal keyframes;
         auto next = Clock::now();
+        auto lastSent = next;
+        auto lastKeyframe = next;
         bool haveTexture = false;
         for (uint64_t frame = 0; frame < limit;) {
             cadence.waitUntil(next);
-            next = std::max(next + period, Clock::now());
-            haveTexture |= capture.capture(haveTexture ? 0 : 100);
-            if (haveTexture) encoder.encode(++frame, width, height);
+            if (!eventCapture) next = std::max(next + period, Clock::now());
+            const bool updated = capture.capture(haveTexture ? (eventCapture ? 8 : 0) : 100);
+            haveTexture |= updated;
+            if (!haveTexture) continue;
+            const auto now = Clock::now();
+            const bool forceKeyframe = keyframes.requested() || (eventCapture && now - lastKeyframe >= 1s);
+            if (eventCapture && !updated && !forceKeyframe && now - lastSent < 250ms) continue;
+            encoder.encode(++frame, width, height, forceKeyframe);
+            if (forceKeyframe) lastKeyframe = now;
+            lastSent = now;
+            if (eventCapture) next = now + period;
         }
     } catch (const std::exception& error) {
         std::fprintf(stderr, "NVENC subframe: %s\n", error.what());
