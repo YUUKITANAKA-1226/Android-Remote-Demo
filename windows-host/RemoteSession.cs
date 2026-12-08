@@ -50,6 +50,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private bool gpuScaleDisabled;
     private bool subframeFailed;
     private uint subframePicture;
+    private int subframeProcessId;
+    private long nextSubframeKeyframeRequest;
     private AudioRedirectSession? audioRedirect;
     private WasapiRecorder? capture;
     private OpusAudioEncoder? opusEncoder;
@@ -293,10 +295,15 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         string codecToken = videoCodec.ToWireToken();
         string[] arguments = [$"{target.AdapterIndex}", $"{target.OutputIndex}", $"{size.Width}", $"{size.Height}",
             $"{fps}", $"{targetRate}", codecToken];
+        bool eventCapture = adaptiveRate == null && Environment.GetEnvironmentVariable("POCKETFIT_NVENC_EVENT_CAPTURE") == "1";
+        if (eventCapture) arguments = [.. arguments, "--event-capture"];
+        int processId = 0;
         try
         {
             using var process = DesktopProcess.Start(executable, arguments,
                 desktopName == null ? null : $"winsta0\\{desktopName}", aboveNormalPriority: true, log);
+            processId = process.Id;
+            Volatile.Write(ref subframeProcessId, processId);
             using var frameCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             frameCts.CancelAfter(TimeSpan.FromSeconds(3));
             using var killRegistration = frameCts.Token.Register(process.Kill);
@@ -319,6 +326,10 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         catch (Exception ex) when (ex is IOException or OperationCanceledException or System.ComponentModel.Win32Exception)
         {
             if (!token.IsCancellationRequested) log($"NVENC subframe capture: {ex.Message}");
+        }
+        finally
+        {
+            Interlocked.CompareExchange(ref subframeProcessId, 0, processId);
         }
     }
 
@@ -501,6 +512,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
 
     private async Task WriteMedia(CancellationToken token)
     {
+        Func<ValueTask<bool>> writePriority = () => WriteAudioOrControl(token);
         while (await mediaReady.Reader.WaitToReadAsync(token))
         {
             mediaReady.Reader.TryRead(out _);
@@ -513,27 +525,11 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                     BinaryPrimitives.WriteInt32BigEndian(notice, rate);
                     await WritePacket(Wire.VideoRate, notice, token);
                 }
-                // Drain up to a few queued audio/control packets first so video framing never stalls 10 ms audio packets,
-                // while still giving video a turn every iteration.
-                bool hasAudioOrControl = false;
-                for (int i = 0; i < 4 && outgoingAudioAndControl.Reader.TryRead(out var packet); i++)
-                {
-                    hasAudioOrControl = true;
-                    if (packet.Kind == Wire.Audio && opusAudio && udpMedia?.IsClientReady == true
-                        && udpMedia.TrySendAudioPacket(packet.Data))
-                    {
-                        continue;
-                    }
-                    await WritePacket(packet.Kind, packet.Data, token);
-                }
+                bool hasAudioOrControl = await writePriority();
                 if (outgoingVideo.Reader.TryRead(out var frame))
                 {
                     long started = Stopwatch.GetTimestamp();
-                    if (udpMedia?.IsClientReady == true && udpMedia.TrySendVideoFrame(frame))
-                    {
-                        // Sent over encrypted UDP with XOR FEC (zero TCP Head-of-Line blocking).
-                    }
-                    else
+                    if (udpMedia?.IsClientReady != true || !await udpMedia.TrySendVideoFrameAsync(frame, writePriority, token))
                     {
                         await WritePacket(Wire.Video, frame, token);
                     }
@@ -549,6 +545,22 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 else if (!hasAudioOrControl) break;
             }
         }
+    }
+
+    private async ValueTask<bool> WriteAudioOrControl(CancellationToken token)
+    {
+        bool hasAudioOrControl = false;
+        for (int i = 0; i < 4 && outgoingAudioAndControl.Reader.TryRead(out var packet); i++)
+        {
+            hasAudioOrControl = true;
+            if (packet.Kind == Wire.Audio && opusAudio && udpMedia?.IsClientReady == true
+                && udpMedia.TrySendAudioPacket(packet.Data))
+            {
+                continue;
+            }
+            await WritePacket(packet.Kind, packet.Data, token);
+        }
+        return hasAudioOrControl;
     }
 
     private async Task WatchVideoThroughput(CancellationToken token)
@@ -710,7 +722,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             }
             if (kind == Wire.KeyframeRequest && data.Length == 0)
             {
-                // Accepted for wire compatibility; fixed-GOP FFmpeg emits keyframes every 1 s automatically.
+                RequestSubframeKeyframe();
                 continue;
             }
             if (router.IsBlockedByLockScreen()) continue;
@@ -724,6 +736,23 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             {
                 throw new IOException("Invalid control message.");
             }
+        }
+    }
+
+    private void RequestSubframeKeyframe()
+    {
+        int pid = Volatile.Read(ref subframeProcessId);
+        long now = Environment.TickCount64;
+        if (pid == 0 || now < nextSubframeKeyframeRequest) return;
+        nextSubframeKeyframeRequest = now + 250;
+        try
+        {
+            if (!EventWaitHandle.TryOpenExisting($@"Local\PocketFitNvencKeyframe.{pid}", out var keyframe)) return;
+            using (keyframe) keyframe.Set();
+        }
+        catch (UnauthorizedAccessException)
+        {
+            // The periodic keyframe also handles helpers that do not share the host's event namespace.
         }
     }
 

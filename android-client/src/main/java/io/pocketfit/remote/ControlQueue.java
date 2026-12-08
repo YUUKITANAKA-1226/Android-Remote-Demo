@@ -43,7 +43,7 @@ final class ControlQueue {
             // Preserve rapid button/D-pad press & release transitions instead of coalescing them away.
             lastGamepadDigital = digital;
             pendingGamepad = null;
-            addUrgent(Wire.frame(Wire.GAMEPAD, report.clone()));
+            addUrgent(Wire.frame(Wire.GAMEPAD, report));
         } else {
             pendingGamepad = report.clone();
         }

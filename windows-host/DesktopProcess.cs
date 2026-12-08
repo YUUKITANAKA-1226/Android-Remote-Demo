@@ -14,10 +14,12 @@ internal sealed class DesktopProcess : IDisposable
     private int disposed;
 
     public Stream StandardOutput => stdoutStream;
+    public int Id { get; }
 
-    private DesktopProcess(SafeProcessHandle processHandle, FileStream stdoutStream, StreamReader stderrReader, Action<string>? onErrorLine)
+    private DesktopProcess(SafeProcessHandle processHandle, int id, FileStream stdoutStream, StreamReader stderrReader, Action<string>? onErrorLine)
     {
         this.processHandle = processHandle;
+        Id = id;
         this.stdoutStream = stdoutStream;
         this.stderrReader = stderrReader;
         stderrTask = Task.Run(() => DrainStderr(stderrReader, onErrorLine));
@@ -88,7 +90,7 @@ internal sealed class DesktopProcess : IDisposable
             stderrRead = null;
             var stderr = new StreamReader(stderrStream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, bufferSize: 4096, leaveOpen: false);
 
-            return new DesktopProcess(processHandle, stdout, stderr, onErrorLine);
+            return new DesktopProcess(processHandle, procInfo.ProcessId, stdout, stderr, onErrorLine);
         }
         finally
         {

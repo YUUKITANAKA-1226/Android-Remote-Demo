@@ -249,7 +249,7 @@ final class StreamMedia implements AutoCloseable {
                     if (waitUs > maxQueueWaitUs) maxQueueWaitUs = waitUs;
                     synchronized (decoderLock) {
                         if (closed) break;
-                        decodePicture(slot.data, slot.length);
+                        decodePicture(slot);
                     }
                 } finally {
                     synchronized (queueLock) {
@@ -291,7 +291,9 @@ final class StreamMedia implements AutoCloseable {
         return false;
     }
 
-    private void decodePicture(byte[] packet, int length) throws IOException {
+    private void decodePicture(FrameSlot slot) throws IOException {
+        byte[] packet = slot.data;
+        int length = slot.length;
         if (renderFailure != null) throw new IOException("映像デコーダーが停止しました", renderFailure);
         if (length < 2) throw new IOException("不正な映像フレームです");
         stats.recordInputFrame(SystemClock.elapsedRealtime());
@@ -333,11 +335,27 @@ final class StreamMedia implements AutoCloseable {
 
         long dequeueStartNs = SystemClock.elapsedRealtimeNanos();
         int index = decoder.dequeueInputBuffer(2_000);
+        if (index < 0) {
+            long remainingUs = (slot.enqueuedAtNs + 1_000_000_000L / fps
+                    - SystemClock.elapsedRealtimeNanos()) / 1_000;
+            synchronized (queueLock) {
+                if (closed || slot.generation != lossGeneration) return;
+            }
+            if (remainingUs > 0) {
+                stats.recordDecodeRetry();
+                index = decoder.dequeueInputBuffer(Math.min(2_000, remainingUs));
+                if (index >= 0) stats.recordDecodeRetrySaved();
+            }
+        }
         long dequeueUs = Math.max(0L, (SystemClock.elapsedRealtimeNanos() - dequeueStartNs) / 1_000L);
         if (dequeueUs > maxDequeueUs) maxDequeueUs = dequeueUs;
         if (index < 0) {
             dequeueTimeouts++;
-            signalLoss(true);
+            synchronized (queueLock) {
+                if (closed || slot.generation != lossGeneration) return;
+                signalLoss(false);
+            }
+            if (onKeyframeNeeded != null) onKeyframeNeeded.run();
             return;
         }
         ByteBuffer buffer = decoder.getInputBuffer(index);
@@ -449,6 +467,14 @@ final class StreamMedia implements AutoCloseable {
 
     void audio(byte[] packet, int length, float volume) throws IOException {
         if (audio != null) audio.enqueue(packet, length, volume);
+    }
+
+    void udpAudio(int sequence, byte[] packet, int offset, int length, float volume) throws IOException {
+        if (audio != null) audio.enqueueUdp(sequence, packet, offset, length, volume);
+    }
+
+    void noteKeyframeRequested() {
+        stats.recordKeyframeRequested();
     }
 
     String[] stats(long elapsed, long bytes, long rtt, boolean udpActive, boolean dualUdpActive, long fecRecovered) {

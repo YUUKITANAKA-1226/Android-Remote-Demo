@@ -48,6 +48,7 @@ final class StreamAudio implements AutoCloseable {
     private final MediaCodec opusDecoder;
     private final MediaCodec.BufferInfo opusInfo = new MediaCodec.BufferInfo();
     private final ArrayDeque<byte[]> pending = new ArrayDeque<>();
+    private final AudioPacketOrder udpOrder = new AudioPacketOrder(this::addPending);
     private final int maxPending;
     private final int startBytes;
     private final int targetBufferMs;
@@ -165,6 +166,18 @@ final class StreamAudio implements AutoCloseable {
 
     int discardedCount() { return discarded; }
 
+    long audioGapWaits() {
+        synchronized (pending) {
+            return udpOrder.audioGapWaits();
+        }
+    }
+
+    long audioGapTimeouts() {
+        synchronized (pending) {
+            return udpOrder.audioGapTimeouts();
+        }
+    }
+
     void enqueue(byte[] packet, int length, float gain) throws IOException {
         if (opus) {
             if (length <= 0 || length > MAX_OPUS_PACKET_BYTES) throw new IOException("不正なOpusパケットです");
@@ -178,13 +191,29 @@ final class StreamAudio implements AutoCloseable {
         synchronized (pending) {
             if (closed) return;
             volume = gain;
-            if (pending.size() == maxPending) {
-                pending.removeFirst();
-                discarded++;
-            }
-            pending.addLast(copy);
+            udpOrder.resetForTcp();
+            addPending(copy);
             pending.notify();
         }
+    }
+
+    void enqueueUdp(int sequence, byte[] packet, int offset, int length, float gain) throws IOException {
+        if (!opus || length <= 0 || length > MAX_OPUS_PACKET_BYTES) throw new IOException("不正なOpusパケットです");
+        byte[] copy = Arrays.copyOfRange(packet, offset, offset + length);
+        synchronized (pending) {
+            if (closed) return;
+            volume = gain;
+            udpOrder.offer(sequence, copy, SystemClock.elapsedRealtime());
+            pending.notify();
+        }
+    }
+
+    private void addPending(byte[] packet) {
+        if (pending.size() == maxPending) {
+            pending.removeFirst();
+            discarded++;
+        }
+        pending.addLast(packet);
     }
 
     private void play() {
@@ -198,7 +227,15 @@ final class StreamAudio implements AutoCloseable {
                 int queuedAfterTake = 0;
                 boolean timedOutWhilePlaying = false;
                 synchronized (pending) {
+                    udpOrder.expire(SystemClock.elapsedRealtime());
                     while (pending.isEmpty() && !closed) {
+                        long now = SystemClock.elapsedRealtime();
+                        long reorderWait = udpOrder.waitMs(now);
+                        if (reorderWait > 0) {
+                            pending.wait(reorderWait);
+                            udpOrder.expire(SystemClock.elapsedRealtime());
+                            continue;
+                        }
                         if (playing) {
                             long waitStart = SystemClock.elapsedRealtime();
                             pending.wait(IDLE_PAUSE_MS);
