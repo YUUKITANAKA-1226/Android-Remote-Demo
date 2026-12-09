@@ -109,6 +109,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
 
         selectedIp = prefs.lastPc();
         selectedFingerprint = prefs.fingerprintForHost(selectedIp);
+        prefs.setActiveHostFingerprint(selectedFingerprint);
 
         buildUi();
         if (Build.VERSION.SDK_INT >= 33) {
@@ -196,6 +197,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         prefs.raw().edit().putString("pin_for_" + host.address(), host.fingerprintId()).apply();
         selectedIp = host.address();
         selectedFingerprint = host.fingerprintId();
+        prefs.setActiveHostFingerprint(selectedFingerprint);
         manualPin = "";
         refreshSelectionAndWifiUi();
         focusDefaultConnectButton();
@@ -204,12 +206,13 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void applySelectedIp(String ip) {
         selectedIp = ip == null ? "" : ip.trim();
         selectedFingerprint = prefs.fingerprintForHost(selectedIp);
+        prefs.setActiveHostFingerprint(selectedFingerprint);
         manualPin = "";
         refreshSelectionAndWifiUi();
     }
 
     private void openQualityDialog() {
-        dialogs.showQuality(playbackUi.isMiniStatsEnabled(), effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL,
+        dialogs.showQuality(playbackUi.isMiniStatsEnabled(), RemotePrefs.isDualWifiMode(effectiveWifiMode),
                 (miniEnabled, vol) -> {
                     playbackUi.setMiniStatsEnabled(miniEnabled);
                     if (stream != null) stream.volume(vol / 100f);
@@ -233,6 +236,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             @Override public void onOpenManualPair() {
                 dialogs.showManualPair(selectedFingerprint, manualPin, (fp, pin) -> {
                     selectedFingerprint = fp;
+                    prefs.setActiveHostFingerprint(selectedFingerprint);
                     manualPin = pin;
                     refreshRegistrationState();
                 });
@@ -299,6 +303,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 var first = hosts.get(0);
                 selectedIp = first.address();
                 selectedFingerprint = first.fingerprintId();
+                prefs.setActiveHostFingerprint(selectedFingerprint);
             }
             homeUi.renderDiscoveredHosts(hosts, prefs);
             refreshSelectionAndWifiUi();
@@ -343,8 +348,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         boolean dualEnabled = host != null && host.hotspotActive() && !host.onHotspotSelf() && staConcurrency;
 
         int preferred = prefs.wifiMode();
-        if (preferred == RemotePrefs.WIFI_MODE_DUAL && dualEnabled) {
-            effectiveWifiMode = RemotePrefs.WIFI_MODE_DUAL;
+        if (RemotePrefs.isDualWifiMode(preferred) && dualEnabled) {
+            effectiveWifiMode = preferred;
         } else if (preferred == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY && hotspotEnabled) {
             effectiveWifiMode = RemotePrefs.WIFI_MODE_HOTSPOT_ONLY;
         } else if (normalEnabled) {
@@ -398,7 +403,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         refreshWifiModeUi();
         var host = currentDiscoveredHost();
         boolean needsHotspotCreds = (mode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY
-                || mode == RemotePrefs.WIFI_MODE_DUAL)
+                || RemotePrefs.isDualWifiMode(mode))
                 && (host == null || !host.onHotspotSelf());
         boolean canAutoSync = !selectedFingerprint.isEmpty() && prefs.isRegistered(selectedFingerprint);
         if (needsHotspotCreds && !canAutoSync && (effectiveHotspotSsid(host).isEmpty() || prefs.hotspotPass().isEmpty())) {
@@ -426,6 +431,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         boolean onHotspotSelf = host != null && host.onHotspotSelf();
         String hotspotIp = host != null ? host.hotspotIp() : "";
         String hotspotSsid = effectiveHotspotSsid(host);
+        prefs.setActiveHostFingerprint(sha);
         pending = prefs.buildStreamOptions(ip, sha, code, mode, onHotspotSelf, hotspotIp, hotspotSsid);
         homeUi.clearFocus();
         inPlayback = true;
@@ -473,6 +479,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     playbackUi.markStreamReady(width, height, activeMonitorCount, activeMonitorIndex);
                     playbackUi.setStreamStatus(width + " × " + height + " · " + StreamMedia.codecName(videoCodec) + " 配信中");
                     selectedFingerprint = fingerprintId;
+                    prefs.setActiveHostFingerprint(selectedFingerprint);
                     prefs.rememberHost(options.address(), fingerprintId);
                     manualPin = "";
                     refreshRegistrationState();

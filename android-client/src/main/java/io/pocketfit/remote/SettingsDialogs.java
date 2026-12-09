@@ -98,6 +98,10 @@ final class SettingsDialogs {
 
     void showQuality(boolean currentMiniStats, boolean openDualTab, BiConsumer<Boolean, Integer> onSaved) {
         var panel = ui.dialogPanel();
+        String pcLabel = prefs.activePcLabel();
+        panel.addView(ui.label(pcLabel.isEmpty()
+                ? "PC未選択のため既定の設定を編集中です。PCを選ぶとそのPC用の設定になります。"
+                : "この設定は「" + pcLabel + "」用です。PCを切り替えると設定も切り替わります。", 12, UiKit.MUTED));
         final RemotePrefs.QualityProfile[] edits = { prefs.singleProfile(), prefs.dualProfile() };
         final int[] activeTab = { openDualTab ? 1 : 0 };
         final Integer[] presetMaxRefresh = { null };
@@ -105,12 +109,13 @@ final class SettingsDialogs {
 
         ui.sectionHeading(panel, "編集する回線プロファイル", 0);
         var profileGroup = ui.radioChoices(panel, activeTab[0],
-                new int[] {0, 1}, new String[] {"1回線（通常/HS/USB）", "2回線（UDP×2）"});
+                new int[] {0, 1}, new String[] {"1回線（通常/HS/USB）", "2回線"});
         var profileHint = ui.label("", 12, UiKit.MUTED);
         panel.addView(profileHint);
         Button actionGameBtn = ui.action(panel, "アクションゲーム向けを適用（1080p / 90 FPS / 35 Mbps / PCM5 / 25ms / FPS同期）", () -> { }, true);
         Button ultraLowBtn = ui.action(panel, "超低遅延・音ゲー向けを適用（1080p / 90 FPS / 30 Mbps / PCM5 / 18ms / 最大Hz）", () -> { }, false);
         Button resetProfileBtn = ui.action(panel, "安定推奨を適用（1080p / 90 FPS / 30 Mbps / Opus5 / 35ms / ABR OFF）", () -> { }, false);
+        Button fullWirelessDualBtn = ui.action(panel, "完全無線・2回線向けを適用（1080p / 60 FPS / 20 Mbps / PCM5 / 35ms）", () -> { }, false);
 
         RemotePrefs.QualityProfile initial = edits[activeTab[0]];
         ui.sectionHeading(panel, "音声バッファ（遅延 ↔ 音切れ耐性）", 8);
@@ -128,7 +133,7 @@ final class SettingsDialogs {
         var resGroup = ui.radioChoices(panel, initial.height(),
                 new int[] {720, 1080, 1440}, new String[] {"720p", "1080p", "1440p"});
         var fpsGroup = ui.radioChoices(panel, initial.fps(),
-                new int[] {30, 60, 90, 120}, new String[] {"30", "60", "90", "120"});
+                new int[] {30, 40, 60, 90, 120}, new String[] {"30", "40", "60", "90", "120"});
         var rate = ui.slider(panel, "ビットレート (Mbps)", 10, 50, Math.min(50, initial.bitrate()));
 
         ui.sectionHeading(panel, "映像・音声方式", 6);
@@ -175,8 +180,12 @@ final class SettingsDialogs {
             resetProfileBtn.setText(isDual
                     ? "2回線の安定推奨を適用（1080p / 90 FPS / 30 Mbps / Opus5 / 35ms / ABR OFF）"
                     : "1回線の標準設定を適用（1080p / 60 FPS / 20 Mbps / Opus5 / 35ms / ABR OFF）");
+            fullWirelessDualBtn.setText(isDual
+                    ? "完全無線・2回線向けを適用（1080p / 60 FPS / 20 Mbps / PCM5 / 35ms）"
+                    : "完全無線向けは2回線プロファイルで選択できます");
+            fullWirelessDualBtn.setEnabled(isDual);
             profileHint.setText(isDual
-                    ? "2回線（UDP×2）接続時に使われる設定です。UDP は常に有効で、固定ビットレート（ABR OFF）が安定します。"
+                    ? "UDP×2 と FEC分離で共通の設定です。完全無線で同じチャネルを共有する場合は、低負荷プリセットから始めてください。"
                     : "通常Wi-Fi・ホットスポット単体・USB接続時に使われる設定です。");
         };
 
@@ -197,6 +206,15 @@ final class SettingsDialogs {
 
         ui.sectionHeading(panel, "共通設定（全モード共通）", 10);
         var subframes = ui.toggle(panel, "サブフレーム転送（NVIDIA NVENC 低遅延）", prefs.preferSubframes());
+        fullWirelessDualBtn.setOnClickListener(v -> {
+            if (activeTab[0] != 1) return;
+            edits[1] = RemotePrefs.fullWirelessDualProfile();
+            subframes.setChecked(true);
+            presetMaxRefresh[0] = 0;
+            presetUseAAudio[0] = true;
+            loadActive.run();
+            Toast.makeText(ui.context(), "完全無線・2回線向けプリセットを適用しました（下の「保存」で確定）", Toast.LENGTH_SHORT).show();
+        });
         ui.sectionHeading(panel, "配信モニター", 4);
         var monitorGroup = ui.radioChoices(panel, prefs.monitor(),
                 new int[] {-1, 0, 1}, new String[] {"PC設定", "モニター1", "モニター2"});
@@ -224,6 +242,20 @@ final class SettingsDialogs {
             Toast.makeText(ui.context(), "超低遅延・音ゲー向け（最大Hz固定・AAudio）を適用しました（下の「保存」で確定）", Toast.LENGTH_SHORT).show();
         });
 
+        if (!pcLabel.isEmpty()) {
+            ui.action(panel, "このPCの設定を既定に戻す", () -> {
+                prefs.clearPcSettings();
+                edits[0] = prefs.singleProfile();
+                edits[1] = prefs.dualProfile();
+                presetMaxRefresh[0] = null;
+                presetUseAAudio[0] = null;
+                loadActive.run();
+                UiKit.selectRadioValue(monitorGroup, prefs.monitor());
+                subframes.setChecked(prefs.preferSubframes());
+                Toast.makeText(ui.context(), "このPCの設定を既定に戻しました", Toast.LENGTH_SHORT).show();
+            }, false);
+        }
+
         ui.menuDialog().setTitle("画質・プリセット・音声").setView(ui.scroll(panel)).setNegativeButton("キャンセル", null)
                 .setPositiveButton("保存", (d, w) -> {
                     captureCurrent.run();
@@ -244,7 +276,11 @@ final class SettingsDialogs {
     void showAdvancedTuning() {
         var panel = ui.dialogPanel();
         panel.addView(ui.label("通常は既定値のままで問題ありません。変更は次回のストリーム接続から適用されます。", 12, UiKit.MUTED));
-        var savedTuning = prefs.raw().getAll();
+        String pcLabel = prefs.activePcLabel();
+        panel.addView(ui.label(pcLabel.isEmpty()
+                ? "PC未選択のため既定値を編集中です。"
+                : "この調整値は「" + pcLabel + "」用です。", 12, UiKit.MUTED));
+        var savedTuning = prefs.effectiveTuningValues();
         var tuningFields = new EnumMap<TuningSetting, EditText>(TuningSetting.class);
         for (var setting : TuningSetting.values()) {
             String label = switch (setting) {
@@ -287,7 +323,10 @@ final class SettingsDialogs {
         var panel = ui.dialogPanel();
         String initialSsid = (discoveredSsid != null && !discoveredSsid.isEmpty())
                 ? discoveredSsid : prefs.hotspotSsid();
-        panel.addView(ui.label("登録済みPCなら SSID・パスワードは自動同期されます。手動で設定・上書きしたい場合のみ入力してください。", 12, UiKit.MUTED));
+        String pcLabel = prefs.activePcLabel();
+        panel.addView(ui.label(pcLabel.isEmpty()
+                ? "登録済みPCなら SSID・パスワードは自動同期されます。手動で設定・上書きしたい場合のみ入力してください。"
+                : "登録済みPCなら SSID・パスワードは自動同期されます（「" + pcLabel + "」用に保存します）。手動で設定・上書きしたい場合のみ入力してください。", 12, UiKit.MUTED));
         var ssidField = ui.field(panel, "PC ホットスポットの SSID", initialSsid,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         var passField = ui.field(panel, "PC ホットスポットのパスワード", prefs.hotspotPass(),

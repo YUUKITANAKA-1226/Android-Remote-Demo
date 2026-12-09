@@ -137,10 +137,13 @@ internal static class VideoCapture
             "-nostdin", "-hide_banner", "-loglevel", "warning",
             "-fflags", "nobuffer", "-flags", "low_delay",
             "-init_hw_device", $"d3d11va=dda:{target.AdapterIndex}",
-            "-filter_hw_device", "dda",
-            "-filter_complex", filterGraph,
-            "-an"
+            "-filter_hw_device", "dda"
         };
+        // At native 1080p60, two workers keep the AMF CPU color conversion at real-time speed
+        // while reducing the CPU time spent by FFmpeg's default filter worker pool.
+        if (encoder == "amf" && target.IsAmd && size == desktop && size == (1920, 1080) && fps == 60)
+            source.AddRange(["-filter_complex_threads", "2"]);
+        source.AddRange(["-filter_complex", filterGraph, "-an"]);
         AppendEncodingArguments(source, encoder, fps, bitrate, codec);
         return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
     }

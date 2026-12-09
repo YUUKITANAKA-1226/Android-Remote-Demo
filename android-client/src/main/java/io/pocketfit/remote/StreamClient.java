@@ -41,7 +41,7 @@ final class StreamClient implements AutoCloseable {
                    String hotspotSsid, String hotspotPass, boolean hotspotWpa3) {
         boolean needsSecondaryWifi() {
             if (USB_LOOPBACK_HOST.equals(address)) return false;
-            if (wifiMode == RemotePrefs.WIFI_MODE_DUAL) return !onHotspotSelf && (!hotspotSsid.isEmpty() || registered);
+            if (RemotePrefs.isDualWifiMode(wifiMode)) return !onHotspotSelf && (!hotspotSsid.isEmpty() || registered);
             if (wifiMode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY) return !onHotspotSelf && !hotspotIp.isEmpty() && (!hotspotSsid.isEmpty() || registered);
             return false;
         }
@@ -159,7 +159,7 @@ final class StreamClient implements AutoCloseable {
                     && options.wifiMode() == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY
                     && !options.onHotspotSelf()
                     && !options.hotspotIp().isEmpty();
-            boolean wantDualWifi = udp && options.wifiMode() == RemotePrefs.WIFI_MODE_DUAL && !options.onHotspotSelf();
+            boolean wantDualWifi = udp && RemotePrefs.isDualWifiMode(options.wifiMode()) && !options.onHotspotSelf();
             boolean wantSecondaryWifi = (hotspotOnlyViaSecondary || wantDualWifi)
                     && SecondaryWifiLink.isSupported(appContext)
                     && SecondaryWifiLink.hasPermission(appContext);
@@ -213,6 +213,8 @@ final class StreamClient implements AutoCloseable {
             Network primaryNetwork = hotspotOnlyViaSecondary ? secondaryNetwork.get() : null;
             boolean dualUdp = wantDualWifi && secondaryNetwork.get() != null;
 
+            boolean fecSplit = dualUdp && options.wifiMode() == RemotePrefs.WIFI_MODE_FEC_SPLIT;
+
             int widthGuess = options.height() * 16 / 9;
             String av1Decoder = options.videoCodec() == StreamMedia.CODEC_AV1
                     ? StreamMedia.findAv1Decoder(widthGuess, options.height(), options.fps()) : null;
@@ -225,7 +227,7 @@ final class StreamClient implements AutoCloseable {
             while (!closed) {
                 try {
                     session(connectAddress, primaryNetwork, legacy, forceApproveRequest, requestedCodec, av1Decoder, hevcDecoder,
-                            adaptive, opus, udp, dualUdp, secondaryNetwork, activeUdpReceiver, rumble, subframes,
+                            adaptive, opus, udp, dualUdp, fecSplit, secondaryNetwork, activeUdpReceiver, rumble, subframes,
                             allowLowLatencyAudio);
                     break;
                 } catch (PairingRequired retry) {
@@ -235,7 +237,9 @@ final class StreamClient implements AutoCloseable {
                     if (legacy) throw retry;
                     legacy = true;
                 } catch (OptionalHelloRejected retry) {
-                    if (allowLowLatencyAudio && (opus || udp)) {
+                    if (fecSplit) {
+                        fecSplit = false;
+                    } else if (allowLowLatencyAudio && (opus || udp)) {
                         allowLowLatencyAudio = false;
                     } else if (subframes) {
                         subframes = false;
@@ -369,7 +373,7 @@ final class StreamClient implements AutoCloseable {
     private void session(String connectAddress, Network primaryNetwork,
                          boolean legacy, boolean requestApproval, int requestedCodec,
                          String av1Decoder, String hevcDecoder,
-                         boolean adaptive, boolean opus, boolean udp, boolean dualUdp,
+                         boolean adaptive, boolean opus, boolean udp, boolean dualUdp, boolean fecSplit,
                          AtomicReference<Network> secondaryNetwork,
                          AtomicReference<UdpMediaReceiver> activeUdpReceiver,
                          boolean rumble, boolean subframes, boolean allowLowLatencyAudio) throws Exception {
@@ -396,16 +400,17 @@ final class StreamClient implements AutoCloseable {
                 boolean requestUdp = udp && !legacy;
                 boolean requestUdpPcm = !requestOpus && requestUdp && allowLowLatencyAudio;
                 boolean requestDualUdp = dualUdp && requestUdp;
+                boolean requestFecSplit = requestDualUdp && fecSplit;
                 boolean requestRumble = rumble && !legacy;
                 boolean requestSubframes = subframes && !legacy;
 
                 String response = authenticate(in, out, ssl, device,
                         certHexLower, certHexUpper, legacy, needApproval,
                         effectiveCodec, requestAdaptive, requestOpus, requestOpus5, requestUdp, requestUdpPcm,
-                        requestDualUdp, requestRumble, requestSubframes);
+                        requestDualUdp, requestFecSplit, requestRumble, requestSubframes);
                 var settings = MediaSettings.parse(response, effectiveCodec, hevcDecoder != null,
                         requestAdaptive, requestOpus, requestOpus5, requestUdp, requestUdpPcm,
-                        requestDualUdp, requestRumble, requestSubframes);
+                        requestDualUdp, requestFecSplit, requestRumble, requestSubframes);
                 ssl.setSoTimeout(5_000);
                 ready = true;
                 listener.ready(settings.width(), settings.height(), certHexLower,
@@ -435,7 +440,7 @@ final class StreamClient implements AutoCloseable {
                             udpReceiver.attachSecondary(secNet, InetAddress.getByName(settings.altUdpHost()));
                         }
                     }
-                    receive(in, media, udpReceiver, settings.adaptive());
+                    receive(in, media, udpReceiver, settings.adaptive(), settings.fecSplit());
                 } finally {
                     activeMedia.set(null);
                     activeUdpReceiver.set(null);
@@ -460,10 +465,10 @@ final class StreamClient implements AutoCloseable {
     private record MediaSettings(int width, int height, int audioRate, int fps, int monitorCount,
                                  int activeMonitor, int videoCodec, boolean adaptive, boolean opus, boolean opus5,
                                  boolean udpPcm, boolean subframes,
-                                 UdpMediaReceiver.Config udpConfig, String altUdpHost) {
+                                 UdpMediaReceiver.Config udpConfig, String altUdpHost, boolean fecSplit) {
         private static MediaSettings parse(String response, int requestedCodec, boolean hasHevcDecoder,
                                            boolean requestAdaptive, boolean requestOpus, boolean requestOpus5,
-                                           boolean requestUdp, boolean requestUdpPcm, boolean requestDualUdp,
+                                           boolean requestUdp, boolean requestUdpPcm, boolean requestDualUdp, boolean requestFecSplit,
                                            boolean requestRumble, boolean requestSubframes) throws IOException {
             String[] fields = response.split("\n");
             if (fields.length != 5 && fields.length < 7) throw new IOException("配信設定が無効です");
@@ -490,6 +495,7 @@ final class StreamClient implements AutoCloseable {
             boolean adaptive = false, opus = false, opus5 = false, udpPcm = false, rumble = false, subframes = false;
             UdpMediaReceiver.Config udpConfig = null;
             String altUdpHost = null;
+            boolean fecSplit = false;
             if (fields.length >= 9 && !fields[8].isEmpty()) {
                 String featureLine = fields[8];
                 // Extract trailing udp=... token first so legacy standard-Base64 keys containing '+' cannot split it.
@@ -507,6 +513,7 @@ final class StreamClient implements AutoCloseable {
                         else if (token.equals("udppcm")) udpPcm = true;
                         else if (token.equals("rumble")) rumble = true;
                         else if (token.equals("subframe")) subframes = true;
+                        else if (token.equals("fecsplit")) fecSplit = true;
                         else if (token.startsWith("altudp=")) {
                             String candidate = token.substring("altudp=".length());
                             if (!Wire.validIp(candidate)) throw new IOException("副経路のIPv4が無効です");
@@ -523,7 +530,7 @@ final class StreamClient implements AutoCloseable {
                             || (requestedCodec == StreamMedia.CODEC_AV1 && hasHevcDecoder)));
 
             if (width < 2 || width > 2560 || height < 2 || height > 1440 ||
-                    (fps != 30 && fps != 60 && fps != 90 && fps != 120) ||
+                    (fps != 30 && fps != 40 && fps != 60 && fps != 90 && fps != 120) ||
                     !codecAllowed ||
                     (adaptive && !requestAdaptive) ||
                     (opus && !requestOpus) ||
@@ -531,6 +538,7 @@ final class StreamClient implements AutoCloseable {
                     (udpPcm && (!requestUdpPcm || opus)) ||
                     (udpConfig != null && !requestUdp) ||
                     (altUdpHost != null && !requestDualUdp) ||
+                    (fecSplit && (!requestFecSplit || altUdpHost == null || udpConfig == null)) ||
                     (rumble && !requestRumble) ||
                     (subframes && !requestSubframes) ||
                     !((audioRate == 0 && channels == 0) || (audioRate == 48000 && channels == 2)))
@@ -543,14 +551,15 @@ final class StreamClient implements AutoCloseable {
                 throw new IOException("モニター情報が無効です", error);
             }
             return new MediaSettings(width, height, audioRate, fps, monitorCount, activeMonitor,
-                    videoCodec, adaptive, opus, opus5, udpPcm, subframes, udpConfig, altUdpHost);
+                    videoCodec, adaptive, opus, opus5, udpPcm, subframes, udpConfig, altUdpHost, fecSplit);
         }
     }
 
     private String authenticate(DataInputStream in, DataOutputStream out, SSLSocket ssl, String device,
                                 String certHexLower, String certHexUpper, boolean legacy, boolean requestApproval,
                                 int requestedCodec, boolean requestAdaptive, boolean requestOpus, boolean requestOpus5,
-                                boolean requestUdp, boolean requestUdpPcm, boolean requestDualUdp, boolean requestRumble,
+                                boolean requestUdp, boolean requestUdpPcm, boolean requestDualUdp, boolean requestFecSplit,
+                                boolean requestRumble,
                                 boolean requestSubframes) throws Exception {
         boolean pinPairing = !options.pin().isEmpty();
         boolean approvePairing = !pinPairing && requestApproval;
@@ -563,6 +572,7 @@ final class StreamClient implements AutoCloseable {
         if (requestUdp) features.add("udp");
         if (requestUdpPcm) features.add("udppcm");
         if (requestDualUdp) features.add("dualudp");
+        if (requestFecSplit) features.add("fecsplit");
         if (requestRumble) features.add("rumble");
         if (requestSubframes) features.add("subframe");
 
@@ -645,7 +655,8 @@ final class StreamClient implements AutoCloseable {
     private static final class PairingRequired extends IOException { }
     private static final class OptionalHelloRejected extends IOException { }
 
-    private void receive(DataInputStream in, StreamMedia media, UdpMediaReceiver udpReceiver, boolean adaptive) throws IOException {
+    private void receive(DataInputStream in, StreamMedia media, UdpMediaReceiver udpReceiver, boolean adaptive,
+                         boolean fecSplit) throws IOException {
         long updated = SystemClock.elapsedRealtime();
         long rtt = -1, bytes = 0;
         long lastPong = 0;
@@ -706,10 +717,10 @@ final class StreamClient implements AutoCloseable {
                     long totalFrames = receivedFrames + udpFrames;
                     totalReceivedFrames += udpFrames;
                     boolean udpActive = udpReceiver != null && udpReceiver.isActive();
-                    boolean dualUdpActive = udpReceiver != null && udpReceiver.isDualActive();
+                    boolean dualUdpActive = udpReceiver != null && udpReceiver.isDualActive(fecSplit);
                     if (udpActive) everUdpActive = true;
                     long fecCount = udpReceiver != null ? udpReceiver.fecRecoveredCount() : 0;
-                    String[] lines = media.stats(elapsed, totalBytes, rtt, udpActive, dualUdpActive, fecCount);
+                    String[] lines = media.stats(elapsed, totalBytes, rtt, udpActive, dualUdpActive, fecSplit, fecCount);
                     String target = adaptive ? " · 自動 " + targetRate + " Mbps" : "";
                     listener.stats(lines[0] + target, lines[1] + target);
                     if (adaptive && rtt >= 0 && rtt <= 5_000 && now - lastPong <= 2_000) {
@@ -734,7 +745,7 @@ final class StreamClient implements AutoCloseable {
             long primaryWins = udpReceiver != null ? udpReceiver.primaryWinCount() : 0;
             long secondaryWins = udpReceiver != null ? udpReceiver.secondaryWinCount() : 0;
             String summary = media.buildSessionSummary(rttSum, rttSamples, rttMax, everUdpActive,
-                    primaryWins, secondaryWins, fecTotal,
+                    primaryWins, secondaryWins, fecTotal, fecSplit,
                     options.bitrate(), adaptive, totalReceivedFrames);
             if (summary != null) {
                 Log.i("PocketFitStream", "Session summary:\n" + summary);

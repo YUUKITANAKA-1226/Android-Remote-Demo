@@ -125,6 +125,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         // This token permits fragments. Whole H.264 pictures can still follow if capture falls back to FFmpeg.
         if (subframeExecutable != null) readyFeatures.Add("subframe");
         if (udpMedia?.AltHostIp != null) readyFeatures.Add($"altudp={udpMedia.AltHostIp}");
+        if (udpMedia?.FecSplit == true) readyFeatures.Add("fecsplit");
         if (udpMedia != null) readyFeatures.Add(udpMedia.FormatReadyToken());
         if (videoCodec != VideoCodec.H264 || readyFeatures.Count > 0)
         {

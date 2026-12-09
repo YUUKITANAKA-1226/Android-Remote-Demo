@@ -212,7 +212,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                         : null;
                     var tuning = GetSessionSettings();
                     using var udpMedia = !isUsb && hello.PreferUdp
-                        ? UdpMediaSession.TryCreate(peer.Address, log, altHotspot, tuning)
+                        ? UdpMediaSession.TryCreate(peer.Address, log, altHotspot, tuning, hello.PreferFecSplit)
                         : null;
                     var sessionConfig = new RemoteSessionConfig(
                         options.Ffmpeg, options.Encoder, selectedMonitor, monitorBounds, size,

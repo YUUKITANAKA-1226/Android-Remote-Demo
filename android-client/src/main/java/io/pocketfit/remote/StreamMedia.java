@@ -486,15 +486,16 @@ final class StreamMedia implements AutoCloseable {
         stats.recordKeyframeRequested();
     }
 
-    String[] stats(long elapsed, long bytes, long rtt, boolean udpActive, boolean dualUdpActive, long fecRecovered) {
-        return stats.formatLiveStats(elapsed, bytes, rtt, udpActive, dualUdpActive, fecRecovered, audio);
+    String[] stats(long elapsed, long bytes, long rtt, boolean udpActive, boolean dualUdpActive,
+                   boolean fecSplit, long fecRecovered) {
+        return stats.formatLiveStats(elapsed, bytes, rtt, udpActive, dualUdpActive, fecSplit, fecRecovered, audio);
     }
 
     String buildSessionSummary(long rttSumMs, long rttSamples, long rttMaxMs, boolean udpActive,
-                               long primaryWins, long secondaryWins, long fecRecovered,
+                               long primaryWins, long secondaryWins, long fecRecovered, boolean fecSplit,
                                int configuredBitrate, boolean adaptive, long receivedVideoFrames) {
         return stats.buildSessionSummary(rttSumMs, rttSamples, rttMaxMs, udpActive, primaryWins, secondaryWins,
-                fecRecovered, configuredBitrate, adaptive, receivedVideoFrames, audio);
+                fecRecovered, fecSplit, configuredBitrate, adaptive, receivedVideoFrames, audio);
     }
 
     private static int startCode(byte[] source, int start, int length) {
