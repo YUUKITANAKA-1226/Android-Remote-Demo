@@ -28,8 +28,20 @@ internal static class VideoCapture
         }
     }
 
-    public static Task<bool> SupportsHevcAsync(string ffmpeg) =>
-        ProbeEncoderAsync(ffmpeg, "hevc_nvenc", "flv", (s, cb, ct) => VideoStreamDemuxer.ReadFlvFrames(s, cb, ct, hevc: true));
+    public static Task<bool> SupportsHevcAsync(string ffmpeg, string encoder) =>
+        HevcEncoderName(encoder) is { } videoEncoder
+            ? ProbeEncoderAsync(ffmpeg, videoEncoder, "flv", (s, cb, ct) => VideoStreamDemuxer.ReadFlvFrames(s, cb, ct, hevc: true))
+            : Task.FromResult(false);
+
+    // HEVC encoder name per host encoder. Null means HEVC is not offered for that
+    // encoder (CPU encoding stays H.264-only; AV1 stays NVENC-only).
+    internal static string? HevcEncoderName(string encoder) => encoder switch
+    {
+        "nvenc" => "hevc_nvenc",
+        "amf" => "hevc_amf",
+        "qsv" => "hevc_qsv",
+        _ => null
+    };
 
     public static Task<bool> SupportsAv1Async(string ffmpeg) =>
         ProbeEncoderAsync(ffmpeg, "av1_nvenc", "ivf", VideoStreamDemuxer.ReadIvfFrames);
@@ -103,9 +115,14 @@ internal static class VideoCapture
         finally { if (!process.HasExited) process.Kill(); }
     }
 
+    // Keyframe interval in milliseconds (tunable via service-settings.json) converted to a
+    // GOP length in frames. Default 1000 ms preserves the previous behaviour (GOP = fps).
+    internal static int GopFrames(int fps, int keyframeIntervalMs) =>
+        Math.Clamp((int)Math.Round(fps * Math.Clamp(keyframeIntervalMs, 1, 60_000) / 1000.0), 1, 10_000);
+
     public static DesktopProcess CaptureDda(string ffmpeg, string encoder, DxgiMonitor target, bool allowZeroCopy,
         (int Width, int Height) desktop, (int Width, int Height) size, int fps, int bitrate, Action<string> log,
-        string? desktopName = null, VideoCodec codec = VideoCodec.H264)
+        string? desktopName = null, VideoCodec codec = VideoCodec.H264, int keyframeIntervalMs = 1000)
     {
         bool nativeZeroCopy = allowZeroCopy && size == desktop && encoder == "nvenc" && target.IsNvidia;
         string? gpuScaleStep = allowZeroCopy && size != desktop
@@ -135,21 +152,29 @@ internal static class VideoCapture
         var source = new List<string>
         {
             "-nostdin", "-hide_banner", "-loglevel", "warning",
-            "-fflags", "nobuffer", "-flags", "low_delay",
-            "-init_hw_device", $"d3d11va=dda:{target.AdapterIndex}",
-            "-filter_hw_device", "dda"
+            "-fflags", "nobuffer", "-flags", "low_delay"
         };
+        // With NVENC on a monitor driven by another GPU (hybrid laptop: iGPU display + NVIDIA dGPU),
+        // -filter_hw_device also hands that adapter's D3D11 device to the encoder, so NVENC fails with
+        // "no encode device". Frames are downloaded to system memory in that case, so let ddagrab create
+        // its own device on the default adapter (index 0) and leave the encoder to use the NVIDIA GPU.
+        if (!DdaNeedsOwnDevice(encoder, target))
+            source.AddRange(["-init_hw_device", $"d3d11va=dda:{target.AdapterIndex}", "-filter_hw_device", "dda"]);
         // At native 1080p60, two workers keep the AMF CPU color conversion at real-time speed
         // while reducing the CPU time spent by FFmpeg's default filter worker pool.
         if (encoder == "amf" && target.IsAmd && size == desktop && size == (1920, 1080) && fps == 60)
             source.AddRange(["-filter_complex_threads", "2"]);
         source.AddRange(["-filter_complex", filterGraph, "-an"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec);
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs);
         return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
     }
 
+    internal static bool DdaNeedsOwnDevice(string encoder, DxgiMonitor target) =>
+        encoder == "nvenc" && !target.IsNvidia && target.AdapterIndex == 0;
+
     public static DesktopProcess CaptureGdi(string ffmpeg, string encoder, (int Left, int Top, int Width, int Height) monitor,
-        (int Width, int Height) size, int fps, int bitrate, Action<string> log, string? desktopName = null, VideoCodec codec = VideoCodec.H264)
+        (int Width, int Height) size, int fps, int bitrate, Action<string> log, string? desktopName = null, VideoCodec codec = VideoCodec.H264,
+        int keyframeIntervalMs = 1000)
     {
         string scaleStep = (size.Width == monitor.Width && size.Height == monitor.Height)
             ? ""
@@ -161,10 +186,12 @@ internal static class VideoCapture
             "-f", "gdigrab", "-draw_mouse", "1", "-framerate", $"{fps}",
             "-offset_x", $"{monitor.Left}", "-offset_y", $"{monitor.Top}",
             "-video_size", $"{monitor.Width}x{monitor.Height}", "-i", "desktop", "-an",
-            "-vf", $"{scaleStep}setsar=1"
+            // gdigrab does not cap its output rate (it produced ~380 fps at -framerate 90), so
+            // always pin the output to the requested frame rate.
+            "-vf", $"fps={fps},{scaleStep}setsar=1"
         };
         if (encoder != "nvenc") source.AddRange(["-pix_fmt", "yuv420p"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec);
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs);
         return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
     }
 
@@ -172,17 +199,18 @@ internal static class VideoCapture
         string.IsNullOrWhiteSpace(desktopName) ? null
             : desktopName.Contains('\\') ? desktopName : $"winsta0\\{desktopName}";
 
-    private static void AppendEncodingArguments(List<string> source, string encoder, int fps, int bitrate, VideoCodec codec)
+    private static void AppendEncodingArguments(List<string> source, string encoder, int fps, int bitrate, VideoCodec codec,
+        int keyframeIntervalMs)
     {
         int vbvKbps = Math.Max(bitrate * 2000 / Math.Max(1, fps), 500);
         string videoEncoder = codec switch
         {
             VideoCodec.Av1 => "av1_nvenc",
-            VideoCodec.Hevc => "hevc_nvenc",
+            VideoCodec.Hevc => HevcEncoderName(encoder) ?? "hevc_nvenc",
             _ => Codec(encoder)
         };
         source.AddRange([
-            "-c:v", videoEncoder, "-g", $"{fps}", "-bf", "0", "-b:v", $"{bitrate}M", "-maxrate",
+            "-c:v", videoEncoder, "-g", $"{GopFrames(fps, keyframeIntervalMs)}", "-bf", "0", "-b:v", $"{bitrate}M", "-maxrate",
             $"{bitrate}M", "-bufsize", $"{vbvKbps}k"
         ]);
         source.AddRange(encoder switch

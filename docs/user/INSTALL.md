@@ -12,9 +12,9 @@
 2. 上部ヘッダーが **待ち受けを停止** になっている場合は先に停止し、**セットアップ** タブの **FFmpeg → セットアップ** で FFmpeg を導入します。続いて **配信・入力設定** タブで **画面と音声の配信** をオンにします。サービスを有効にせずポータブル版を使う場合は、**セットアップ** タブの **参照…** で既存の `ffmpeg.exe` も選べます。既存の FFmpeg には `gdigrab` と選択する H.264 エンコーダーが必要です。 [FFmpeg の Windows ビルド](https://ffmpeg.org/download.html#build-windows)
 3. **配信・入力設定** タブの **PCのIPv4** で **自動（同じLANのIPv4）** を選び、上部ヘッダーの **待ち受けを開始** を押します。ステータスが **待ち受け中** になれば準備完了です。配信に Bluetooth 入力を組み合わせる場合は、RFCOMM を使う PC で **Bluetooth入力（RFCOMM）** もオンにしてから待ち受けを開始します。
 
-AV1 や HEVC を使う場合は、Windows の **エンコーダー** で **NVIDIA NVENC** を選び、Pocket Fit 側で **映像コーデック**（既定は AV1 優先、非対応時は HEVC → H.264 へ自動フォールバック）を設定します。Opus 音声圧縮・Wi-Fi UDP 転送（FEC 補正）・自動ビットレート・コントローラー振動も Pocket Fit 側で設定できます。 [画質設定の手順](USER_GUIDE.md#配信の画質を設定する)
+AV1 を使う場合は **NVIDIA NVENC**、HEVC を使う場合は **NVIDIA NVENC / AMD AMF / Intel Quick Sync** を Windows の **エンコーダー** で選び、Pocket Fit 側で **映像コーデック**（既定は AV1 優先、非対応時は HEVC → H.264 へ自動フォールバック）を設定します。Opus 音声圧縮・Wi-Fi UDP 転送（FEC 補正）・自動ビットレート・コントローラー振動も Pocket Fit 側で設定できます。 [画質設定の手順](USER_GUIDE.md#配信の画質を設定する)
 
-エンコーダーは PC に搭載された GPU（NVIDIA / AMD / Intel）を自動検出し、利用できない GPU エンコーダーは選択肢に表示されません（AMD のみの PC では `NVIDIA NVENC` は非表示になり、既定で `AMD AMF` が選択されます）。負荷が高い順は **CPU（CPU 使用率・発熱が最大） ＞ AMD AMF / Intel Quick Sync（GPU 専用回路だが画面コピー負荷あり・H.264） ＞ NVIDIA NVENC（専用回路＋等倍時ゼロコピーで最軽負荷・AV1/HEVC/H.264 対応）** です。なお、Opus 音声圧縮・Wi-Fi UDP 転送（FEC 補正）・Xbox 360 振動・Windows サービス（UAC/ロック画面）は GPU ベンダーを問わず利用できます。
+エンコーダーは PC に搭載された GPU（NVIDIA / AMD / Intel）を自動検出し、利用できない GPU エンコーダーは選択肢に表示されません（AMD のみの PC では `NVIDIA NVENC` は非表示になり、既定で `AMD AMF` が選択されます）。負荷が高い順は **CPU（CPU 使用率・発熱が最大） ＞ AMD AMF / Intel Quick Sync（GPU 専用回路だが画面コピー負荷あり・H.264 / HEVC） ＞ NVIDIA NVENC（専用回路＋等倍時ゼロコピーで最軽負荷・AV1/HEVC/H.264 対応）** です。なお、Opus 音声圧縮・Wi-Fi UDP 転送（FEC 補正）・Xbox 360 振動・Windows サービス（UAC/ロック画面）は GPU ベンダーを問わず利用できます。
 
 設定画面を閉じると通知領域に常駐します。次回以降もサインイン時に起動する場合は **Windowsにサインインしたとき自動起動** をオンにします。
 

@@ -607,7 +607,7 @@ public:
         if (library) FreeLibrary(library);
     }
 
-    void open(DesktopCapture& input, int width, int height, int fps, int bitrate, Codec selectedCodec) {
+    void open(DesktopCapture& input, int width, int height, int fps, int bitrate, Codec selectedCodec, int gopFrames = -1) {
         codec = selectedCodec;
         const GUID guid = codecGuid(codec);
         if (!library) throw std::runtime_error("NVIDIA encoder driver unavailable");
@@ -635,23 +635,24 @@ public:
         checkNvenc(api.nvEncGetEncodePresetConfigEx(session, guid, NV_ENC_PRESET_P1_GUID,
             NV_ENC_TUNING_INFO_ULTRA_LOW_LATENCY, &preset), "Get NVENC preset");
         auto& config = preset.presetCfg;
-        config.gopLength = fps;
+        const int gop = gopFrames > 0 ? gopFrames : fps;
+        config.gopLength = gop;
         config.frameIntervalP = 1;
         if (codec == Codec::H264) {
             auto& h264 = config.encodeCodecConfig.h264Config;
-            h264.idrPeriod = fps;
+            h264.idrPeriod = gop;
             h264.repeatSPSPPS = 1;
             h264.sliceMode = 3;
             h264.sliceModeData = SliceCount;
         } else if (codec == Codec::Hevc) {
             auto& hevc = config.encodeCodecConfig.hevcConfig;
-            hevc.idrPeriod = fps;
+            hevc.idrPeriod = gop;
             hevc.repeatSPSPPS = 1;
             hevc.sliceMode = 3;
             hevc.sliceModeData = SliceCount;
         } else {
             auto& av1 = config.encodeCodecConfig.av1Config;
-            av1.idrPeriod = fps;
+            av1.idrPeriod = gop;
             av1.repeatSeqHdr = 1;
             av1.outputAnnexBFormat = 0;
             av1.enableCustomTileConfig = 0;
@@ -840,8 +841,13 @@ int main(int argc, char** argv) {
     try {
         const bool eventCapture = argc > 7 && std::strcmp(argv[argc - 1], "--event-capture") == 0;
         if (eventCapture) --argc;
+        int gopFrames = -1;
+        if (argc > 8 && std::strcmp(argv[argc - 2], "--gop-frames") == 0) {
+            gopFrames = argument(argv[argc - 1], 1, 10000);
+            argc -= 2;
+        }
         if (argc < 7 || argc > 9)
-            throw std::runtime_error("Expected: adapter output width height fps Mbps [h264|hevc|av1] [frame-limit]");
+            throw std::runtime_error("Expected: adapter output width height fps Mbps [h264|hevc|av1] [frame-limit] [--gop-frames N] [--event-capture]");
         const int adapter = argument(argv[1], 0, 63);
         const int output = argument(argv[2], 0, 63);
         const int width = argument(argv[3], 2, 4096);
@@ -862,7 +868,7 @@ int main(int argc, char** argv) {
         if (_setmode(_fileno(stdout), _O_BINARY) < 0) throw std::runtime_error("Cannot configure video output");
         DesktopCapture capture(adapter, output, width, height, fps);
         Encoder encoder;
-        encoder.open(capture, width, height, fps, bitrate, codec);
+        encoder.open(capture, width, height, fps, bitrate, codec, gopFrames);
         std::fprintf(stderr, "NVENC %s subframe encoder ready (%dx%d, %d FPS)\n", codecLabel(codec), width, height, fps);
         const auto period = std::chrono::duration_cast<Clock::duration>(1s / static_cast<double>(fps));
         // In event-capture mode, arm AcquireNextFrame slightly before the full period elapses so

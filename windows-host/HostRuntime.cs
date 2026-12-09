@@ -27,7 +27,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
     private readonly object trustGate = new();
     private static readonly ServiceSettings DefaultSessionSettings = new();
     private readonly SharedVirtualGamepad sharedGamepad = new(log);
-    private readonly Lazy<Task<bool>> hevcAvailable = new(() => VideoCapture.SupportsHevcAsync(options.Ffmpeg));
+    private readonly Lazy<Task<bool>> hevcAvailable = new(() => VideoCapture.SupportsHevcAsync(options.Ffmpeg, options.Encoder));
     private readonly Lazy<Task<bool>> av1Available = new(() => VideoCapture.SupportsAv1Async(options.Ffmpeg));
     private volatile RfcommHost? rfcomm;
     private volatile VideoListener? video;
@@ -248,7 +248,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
     {
         if (hello.PreferAv1 && options.Encoder == "nvenc" && await av1Available.Value)
             return VideoCodec.Av1;
-        if ((hello.PreferAv1 || hello.PreferHevc) && options.Encoder == "nvenc" && await hevcAvailable.Value)
+        if ((hello.PreferAv1 || hello.PreferHevc) && options.Encoder is "nvenc" or "amf" or "qsv" && await hevcAvailable.Value)
         {
             if (hello.PreferAv1) log("AV1 が使えないため HEVC で配信します。");
             return VideoCodec.Hevc;

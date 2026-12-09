@@ -7,3 +7,4 @@ local.properties
 *.pfx
 /.local/
 /task/
+/.agents/skills/stream-loss-diagnosis/

@@ -9,6 +9,7 @@ internal sealed partial class HostForm
 {
     private volatile ServiceSettings localTuning = new();
     private readonly TextBox keyframeThrottle = new() { Width = 96 };
+    private readonly TextBox keyframeInterval = new() { Width = 96 };
     private readonly TextBox udpBurst = new() { Width = 96 };
     private readonly TextBox udpPace = new() { Width = 96 };
     private readonly TextBox udpPaceThreshold = new() { Width = 96 };
@@ -24,6 +25,7 @@ internal sealed partial class HostForm
         var panel = UiBuilder.CreatePanel(page, "詳細調整");
         UiBuilder.AddWide(panel, new Label { AutoSize = true, Text = "変更は次回の接続から適用されます。" });
         AddTuningField(panel, "キーフレーム要求スロットル (ms)", keyframeThrottle, ServiceSettings.KeyframeThrottleMsRange);
+        AddTuningField(panel, "キーフレーム間隔 (ms)", keyframeInterval, ServiceSettings.KeyframeIntervalMsRange);
         AddTuningField(panel, "UDP 送信バースト (パケット)", udpBurst, ServiceSettings.UdpBurstPacketsRange);
         AddTuningField(panel, "UDP ペーシング (µs)", udpPace, ServiceSettings.UdpPaceUsRange);
         AddTuningField(panel, "UDP ペーシングのしきい値 (シャード)", udpPaceThreshold, ServiceSettings.UdpPaceThresholdShardsRange);
@@ -45,6 +47,7 @@ internal sealed partial class HostForm
     private void ShowTuning(ServiceSettings settings)
     {
         keyframeThrottle.Text = ServiceSettings.KeyframeThrottleMsRange.Clamp(settings.KeyframeThrottleMs).ToString();
+        keyframeInterval.Text = ServiceSettings.KeyframeIntervalMsRange.Clamp(settings.KeyframeIntervalMs).ToString();
         udpBurst.Text = ServiceSettings.UdpBurstPacketsRange.Clamp(settings.UdpBurstPackets).ToString();
         udpPace.Text = ServiceSettings.UdpPaceUsRange.Clamp(settings.UdpPaceUs).ToString();
         udpPaceThreshold.Text = ServiceSettings.UdpPaceThresholdShardsRange.Clamp(settings.UdpPaceThresholdShards).ToString();
@@ -58,6 +61,7 @@ internal sealed partial class HostForm
     private ServiceSettings ReadTuning(ServiceSettings settings) => settings with
     {
         KeyframeThrottleMs = ReadTuningNumber(keyframeThrottle, ServiceSettings.KeyframeThrottleMsRange),
+        KeyframeIntervalMs = ReadTuningNumber(keyframeInterval, ServiceSettings.KeyframeIntervalMsRange),
         UdpBurstPackets = ReadTuningNumber(udpBurst, ServiceSettings.UdpBurstPacketsRange),
         UdpPaceUs = ReadTuningNumber(udpPace, ServiceSettings.UdpPaceUsRange),
         UdpPaceThresholdShards = ReadTuningNumber(udpPaceThreshold, ServiceSettings.UdpPaceThresholdShardsRange),

@@ -239,6 +239,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     prefs.setActiveHostFingerprint(selectedFingerprint);
                     manualPin = pin;
                     refreshRegistrationState();
+                    showQuality();
                 });
             }
             @Override public void onOpenHotspotConfig() { openHotspotConfigDialog(); }
@@ -331,6 +332,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void refreshSelectionAndWifiUi() {
         refreshRegistrationState();
         refreshWifiModeUi();
+        showQuality();
     }
 
     private void refreshRegistrationState() {

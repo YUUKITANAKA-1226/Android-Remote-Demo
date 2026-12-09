@@ -58,8 +58,8 @@ flowchart LR
 
 ## 3. 映像パイプライン
 
-- **キャプチャ**: `ddagrab`（DXGI Desktop Duplication）を優先します。等倍かつ NVIDIA GPU のときは D3D11 のゼロコピー、縮小時は NV12 転送で PCIe の負荷を減らします。`ddagrab` が使えない環境では `gdigrab` へフォールバックします。配信するモニターは、DXGI で列挙して選びます。
-- **エンコード**: NVENC / AMF / QSV / CPU で、**AV1（IVF）/ HEVC / H.264（FLV）** を、フレーム単位で即時に送出します。`av1_nvenc` / `hevc_nvenc` は、自動プローブしてフォールバックします。
+- **キャプチャ**: `ddagrab`（DXGI Desktop Duplication）を優先します。等倍かつ NVIDIA GPU のときは D3D11 のゼロコピー、縮小時は NV12 転送で PCIe の負荷を減らします。`ddagrab` が使えない環境では `gdigrab` へフォールバックします（`gdigrab` は出力レートを制限しないため、`fps` フィルターで要求 FPS に固定します）。配信するモニターは、DXGI で列挙して選びます。NVENC でエンコーダーが NVIDIA ではないアダプター 0 のモニター（内蔵 GPU + NVIDIA のノート PC）を取るときは、`-init_hw_device` / `-filter_hw_device` を渡しません。渡すと NVENC に別ベンダーの D3D11 デバイスが渡り、`OpenEncodeSessionEx failed: no encode device` で失敗するためです（`VideoCapture.DdaNeedsOwnDevice`）。この経路は映像を CPU メモリへダウンロードします。
+- **エンコード**: NVENC / AMF / QSV / CPU で、**AV1（IVF）/ HEVC / H.264（FLV）** を、フレーム単位で即時に送出します。AV1 は NVENC のみ、HEVC は `hevc_nvenc` / `hevc_amf` / `hevc_qsv` に対応します（`VideoCapture.HevcEncoderName`）。`av1_nvenc` と HEVC エンコーダーは、自動プローブしてフォールバックします。キーフレーム間隔は `keyframe_interval_ms`（既定 1000 ms）から GOP 長を計算します。
 - **自動ビットレート**: `AdaptiveVideoRate` が、回線状況に応じてビットレートを調整します。
 - **NVENC サブフレーム転送**: 試験設定を有効にしたセッションで、NVIDIA GPU の DXGI Desktop Duplication と NVENC のサブフレーム読み出しを使います（H.264 / HEVC / AV1 に対応）。
   - DXGI のハードウェアカーソル情報（`COLOR` / `MASKED_COLOR` / `MONOCHROME`）を、D3D11 のピクセルシェーダーでフレームに合成します。
@@ -82,8 +82,8 @@ flowchart LR
 トレイ UI にも表示します。
 
 - **GPU ベンダーの自動フィルタ**: `DxgiDisplay.DetectAvailableEncoders()` が、DXGI のハードウェアアダプター（ソフトウェアアダプターを除く）の `VendorId`（NVIDIA `0x10DE` / AMD `0x1002` / Intel `0x8086`）を検出します。搭載していない GPU のエンコーダーは `HostForm` の選択肢から外し、既定値と `ServiceWorker.SanitizeSettings()` も、搭載している GPU の最善の候補に自動で調整します。
-- **負荷の高い順**: `CPU (H.264 / libx264)`（CPU 使用率と発熱が最大）＞ `AMD AMF` / `Intel Quick Sync`（GPU 専用のメディアエンジンを使用。H.264。別 GPU 構成ではコピー負荷あり）＞ `NVIDIA NVENC`（GPU 専用のエンコード回路と、等倍時のゼロコピーで、3D GPU・CPU への影響が最小。AV1 / HEVC / H.264 すべてに対応）。
-- **NVIDIA 非搭載の PC（AMD / Intel）**: NVENC、AV1/HEVC、D3D11 ゼロコピーだけが無効になります（Android が AV1/HEVC を優先して接続しても、自動で H.264 にフォールバックします）。DXGI の `ddagrab`、Opus 10 ms の音声圧縮、UDP `47992`（AES-256-GCM + XOR FEC）、Xbox 360 の振動、Windows サービス（UAC / ロック画面）は、通常どおり使えます。
+- **負荷の高い順**: `CPU (H.264 / libx264)`（CPU 使用率と発熱が最大）＞ `AMD AMF` / `Intel Quick Sync`（GPU 専用のメディアエンジンを使用。H.264 / HEVC。別 GPU 構成ではコピー負荷あり）＞ `NVIDIA NVENC`（GPU 専用のエンコード回路と、等倍時のゼロコピーで、3D GPU・CPU への影響が最小。AV1 / HEVC / H.264 すべてに対応）。
+- **NVIDIA 非搭載の PC（AMD / Intel）**: NVENC、AV1、D3D11 ゼロコピーだけが無効になります（Android が AV1 を優先して接続しても、自動で HEVC または H.264 にフォールバックします）。DXGI の `ddagrab`、Opus 10 ms の音声圧縮、UDP `47992`（AES-256-GCM + XOR FEC）、Xbox 360 の振動、Windows サービス（UAC / ロック画面）は、通常どおり使えます。
 
 ## 6. 主要モジュール
 
