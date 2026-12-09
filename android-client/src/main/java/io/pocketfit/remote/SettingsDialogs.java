@@ -98,6 +98,10 @@ final class SettingsDialogs {
 
     void showQuality(boolean currentMiniStats, boolean openDualTab, BiConsumer<Boolean, Integer> onSaved) {
         var panel = ui.dialogPanel();
+        String pcLabel = prefs.activePcLabel();
+        panel.addView(ui.label(pcLabel.isEmpty()
+                ? "PC未選択のため既定の設定を編集中です。PCを選ぶとそのPC用の設定になります。"
+                : "この設定は「" + pcLabel + "」用です。PCを切り替えると設定も切り替わります。", 12, UiKit.MUTED));
         final RemotePrefs.QualityProfile[] edits = { prefs.singleProfile(), prefs.dualProfile() };
         final int[] activeTab = { openDualTab ? 1 : 0 };
         final Integer[] presetMaxRefresh = { null };
@@ -224,6 +228,20 @@ final class SettingsDialogs {
             Toast.makeText(ui.context(), "超低遅延・音ゲー向け（最大Hz固定・AAudio）を適用しました（下の「保存」で確定）", Toast.LENGTH_SHORT).show();
         });
 
+        if (!pcLabel.isEmpty()) {
+            ui.action(panel, "このPCの設定を既定に戻す", () -> {
+                prefs.clearPcSettings();
+                edits[0] = prefs.singleProfile();
+                edits[1] = prefs.dualProfile();
+                presetMaxRefresh[0] = null;
+                presetUseAAudio[0] = null;
+                loadActive.run();
+                UiKit.selectRadioValue(monitorGroup, prefs.monitor());
+                subframes.setChecked(prefs.preferSubframes());
+                Toast.makeText(ui.context(), "このPCの設定を既定に戻しました", Toast.LENGTH_SHORT).show();
+            }, false);
+        }
+
         ui.menuDialog().setTitle("画質・プリセット・音声").setView(ui.scroll(panel)).setNegativeButton("キャンセル", null)
                 .setPositiveButton("保存", (d, w) -> {
                     captureCurrent.run();
@@ -244,7 +262,11 @@ final class SettingsDialogs {
     void showAdvancedTuning() {
         var panel = ui.dialogPanel();
         panel.addView(ui.label("通常は既定値のままで問題ありません。変更は次回のストリーム接続から適用されます。", 12, UiKit.MUTED));
-        var savedTuning = prefs.raw().getAll();
+        String pcLabel = prefs.activePcLabel();
+        panel.addView(ui.label(pcLabel.isEmpty()
+                ? "PC未選択のため既定値を編集中です。"
+                : "この調整値は「" + pcLabel + "」用です。", 12, UiKit.MUTED));
+        var savedTuning = prefs.effectiveTuningValues();
         var tuningFields = new EnumMap<TuningSetting, EditText>(TuningSetting.class);
         for (var setting : TuningSetting.values()) {
             String label = switch (setting) {
@@ -287,7 +309,10 @@ final class SettingsDialogs {
         var panel = ui.dialogPanel();
         String initialSsid = (discoveredSsid != null && !discoveredSsid.isEmpty())
                 ? discoveredSsid : prefs.hotspotSsid();
-        panel.addView(ui.label("登録済みPCなら SSID・パスワードは自動同期されます。手動で設定・上書きしたい場合のみ入力してください。", 12, UiKit.MUTED));
+        String pcLabel = prefs.activePcLabel();
+        panel.addView(ui.label(pcLabel.isEmpty()
+                ? "登録済みPCなら SSID・パスワードは自動同期されます。手動で設定・上書きしたい場合のみ入力してください。"
+                : "登録済みPCなら SSID・パスワードは自動同期されます（「" + pcLabel + "」用に保存します）。手動で設定・上書きしたい場合のみ入力してください。", 12, UiKit.MUTED));
         var ssidField = ui.field(panel, "PC ホットスポットの SSID", initialSsid,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         var passField = ui.field(panel, "PC ホットスポットのパスワード", prefs.hotspotPass(),

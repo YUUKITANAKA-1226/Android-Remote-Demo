@@ -6,6 +6,7 @@ import android.content.SharedPreferences;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.util.Collections;
+import java.util.HashMap;
 import java.util.HashSet;
 import java.util.Map;
 import java.util.Set;
@@ -105,6 +106,10 @@ final class RemotePrefs {
         }
 
         void write(SharedPreferences.Editor editor, String text) {
+            write(editor, text, key);
+        }
+
+        void write(SharedPreferences.Editor editor, String text, String targetKey) {
             double value = defaultValue;
             try {
                 var input = fractional ? new BigDecimal(text.trim().replace(',', '.'))
@@ -112,8 +117,8 @@ final class RemotePrefs {
                 value = this == REORDER_GRACE_MS && input.compareTo(BigDecimal.valueOf(-1)) == 0
                         ? -1 : input.max(BigDecimal.valueOf(min)).min(BigDecimal.valueOf(max)).doubleValue();
             } catch (NumberFormatException ignored) { }
-            if (fractional) editor.putFloat(key, (float) value);
-            else editor.putInt(key, (int) value);
+            if (fractional) editor.putFloat(targetKey, (float) value);
+            else editor.putInt(targetKey, (int) value);
         }
     }
 
@@ -122,7 +127,7 @@ final class RemotePrefs {
                         int reorderGraceMs, int videoQueueCapacity, boolean maxRefreshRate, boolean useAAudio) { }
 
     StreamTuning streamTuning() {
-        var values = prefs.getAll();
+        var values = effectiveTuningValues();
         return new StreamTuning(
                 (int) TuningSetting.DECODE_FIRST_WAIT_US.read(values),
                 TuningSetting.DECODE_RETRY_DEADLINE_FRAMES.read(values),
@@ -137,6 +142,114 @@ final class RemotePrefs {
     }
 
     private final SharedPreferences prefs;
+
+    // Per-PC settings: when a registered host is active, the quality profiles, monitor,
+    // Wi-Fi mode, hotspot config and tuning values are stored under fingerprint-suffixed
+    // keys and fall back to the global keys. Input settings, volume and subframe
+    // preference stay global. The active fingerprint is in-memory only and is set by
+    // MainActivity whenever the selected host changes.
+    private String activeFingerprint = "";
+
+    void setActiveHostFingerprint(String fingerprint) {
+        activeFingerprint = Wire.normalizeFingerprint(fingerprint);
+    }
+
+    private String pcSuffix() {
+        if (activeFingerprint.isEmpty() || !isRegistered(activeFingerprint)) return null;
+        return "_" + activeFingerprint.substring(0, Math.min(16, activeFingerprint.length()));
+    }
+
+    private String pcKey(String base) {
+        String suffix = pcSuffix();
+        return suffix == null ? null : base + suffix;
+    }
+
+    private boolean containsPc(String key) {
+        String pk = pcKey(key);
+        return (pk != null && prefs.contains(pk)) || prefs.contains(key);
+    }
+
+    private int getIntPc(String key, int def) {
+        String pk = pcKey(key);
+        if (pk != null && prefs.contains(pk)) return prefs.getInt(pk, def);
+        return prefs.getInt(key, def);
+    }
+
+    private boolean getBoolPc(String key, boolean def) {
+        String pk = pcKey(key);
+        if (pk != null && prefs.contains(pk)) return prefs.getBoolean(pk, def);
+        return prefs.getBoolean(key, def);
+    }
+
+    private String getStringPc(String key, String def) {
+        String pk = pcKey(key);
+        if (pk != null && prefs.contains(pk)) return prefs.getString(pk, def);
+        return prefs.getString(key, def);
+    }
+
+    private void putIntPc(SharedPreferences.Editor editor, String key, int value) {
+        String pk = pcKey(key);
+        editor.putInt(pk != null ? pk : key, value);
+    }
+
+    private void putBoolPc(SharedPreferences.Editor editor, String key, boolean value) {
+        String pk = pcKey(key);
+        editor.putBoolean(pk != null ? pk : key, value);
+    }
+
+    private void putStringPc(SharedPreferences.Editor editor, String key, String value) {
+        String pk = pcKey(key);
+        editor.putString(pk != null ? pk : key, value);
+    }
+
+    String tuningKey(TuningSetting setting) {
+        String pk = pcKey(setting.key);
+        return pk != null ? pk : setting.key;
+    }
+
+    Map<String, ?> effectiveTuningValues() {
+        var all = prefs.getAll();
+        var values = new HashMap<String, Object>(all);
+        for (var setting : TuningSetting.values()) {
+            String pk = pcKey(setting.key);
+            if (pk != null && all.containsKey(pk)) values.put(setting.key, all.get(pk));
+        }
+        return values;
+    }
+
+    String activePcLabel() {
+        if (pcSuffix() == null) return "";
+        for (String ip : savedHosts()) {
+            if (activeFingerprint.equals(fingerprintForHost(ip))) return ip;
+        }
+        return "指紋 " + activeFingerprint.substring(0, Math.min(8, activeFingerprint.length())) + "…";
+    }
+
+    private static final String[] PC_SCOPED_KEYS = {
+            KEY_HEIGHT, KEY_FPS, KEY_BITRATE, KEY_VIDEO_CODEC, KEY_PREFER_HEVC_LEGACY,
+            KEY_PREFER_OPUS, KEY_PREFER_UDP, KEY_ADAPTIVE_BITRATE, KEY_AUDIO_BUFFER_MS,
+            KEY_PREFER_AUDIO_LEGACY, KEY_DUAL_HEIGHT, KEY_DUAL_FPS, KEY_DUAL_BITRATE,
+            KEY_DUAL_VIDEO_CODEC, KEY_DUAL_PREFER_OPUS, KEY_DUAL_ADAPTIVE_BITRATE,
+            KEY_DUAL_AUDIO_BUFFER_MS, KEY_MONITOR, KEY_WIFI_MODE, KEY_DUAL_WIFI_LEGACY,
+            KEY_HOTSPOT_SSID, KEY_HOTSPOT_PASS, KEY_HOTSPOT_WPA3,
+    };
+
+    boolean hasPcSettings() {
+        String suffix = pcSuffix();
+        if (suffix == null) return false;
+        for (String base : PC_SCOPED_KEYS) if (prefs.contains(base + suffix)) return true;
+        for (var setting : TuningSetting.values()) if (prefs.contains(setting.key + suffix)) return true;
+        return false;
+    }
+
+    void clearPcSettings() {
+        String suffix = pcSuffix();
+        if (suffix == null) return;
+        var editor = prefs.edit();
+        for (String base : PC_SCOPED_KEYS) editor.remove(base + suffix);
+        for (var setting : TuningSetting.values()) editor.remove(setting.key + suffix);
+        editor.apply();
+    }
 
     RemotePrefs(Context context) {
         this.prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
@@ -240,16 +353,20 @@ final class RemotePrefs {
                 ? candidate : fallback;
     }
 
-    int monitor() { return prefs.getInt(KEY_MONITOR, -1); }
-    void setMonitor(int index) { prefs.edit().putInt(KEY_MONITOR, index).apply(); }
+    int monitor() { return getIntPc(KEY_MONITOR, -1); }
+    void setMonitor(int index) {
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_MONITOR, index);
+        editor.apply();
+    }
 
-    int height() { return prefs.getInt(KEY_HEIGHT, 1080); }
-    int fps() { return prefs.getInt(KEY_FPS, 60); }
-    int bitrate() { return prefs.getInt(KEY_BITRATE, 20); }
+    int height() { return getIntPc(KEY_HEIGHT, 1080); }
+    int fps() { return getIntPc(KEY_FPS, 60); }
+    int bitrate() { return getIntPc(KEY_BITRATE, 20); }
     int volume() { return prefs.getInt(KEY_VOLUME, 70); }
-    boolean adaptiveBitrate() { return prefs.getBoolean(KEY_ADAPTIVE_BITRATE, false); }
-    boolean preferOpus() { return prefs.getBoolean(KEY_PREFER_OPUS, true); }
-    boolean preferUdp() { return prefs.getBoolean(KEY_PREFER_UDP, true); }
+    boolean adaptiveBitrate() { return getBoolPc(KEY_ADAPTIVE_BITRATE, false); }
+    boolean preferOpus() { return getBoolPc(KEY_PREFER_OPUS, true); }
+    boolean preferUdp() { return getBoolPc(KEY_PREFER_UDP, true); }
     boolean preferSubframes() { return prefs.getBoolean(KEY_PREFER_SUBFRAMES, false); }
 
     QualityProfile singleProfile() {
@@ -259,20 +376,20 @@ final class RemotePrefs {
 
     QualityProfile dualProfile() {
         var rec = recommendedDualProfile();
-        int codec = prefs.contains(KEY_DUAL_VIDEO_CODEC)
-                ? validCodecOr(prefs.getInt(KEY_DUAL_VIDEO_CODEC, rec.videoCodec()), rec.videoCodec())
+        int codec = containsPc(KEY_DUAL_VIDEO_CODEC)
+                ? validCodecOr(getIntPc(KEY_DUAL_VIDEO_CODEC, rec.videoCodec()), rec.videoCodec())
                 : rec.videoCodec();
-        int audioMs = prefs.contains(KEY_DUAL_AUDIO_BUFFER_MS)
-                ? StreamAudio.clampBufferMs(prefs.getInt(KEY_DUAL_AUDIO_BUFFER_MS, rec.audioBufferMs()))
+        int audioMs = containsPc(KEY_DUAL_AUDIO_BUFFER_MS)
+                ? StreamAudio.clampBufferMs(getIntPc(KEY_DUAL_AUDIO_BUFFER_MS, rec.audioBufferMs()))
                 : rec.audioBufferMs();
         return new QualityProfile(
-                prefs.getInt(KEY_DUAL_HEIGHT, rec.height()),
-                prefs.getInt(KEY_DUAL_FPS, rec.fps()),
-                prefs.getInt(KEY_DUAL_BITRATE, rec.bitrate()),
+                getIntPc(KEY_DUAL_HEIGHT, rec.height()),
+                getIntPc(KEY_DUAL_FPS, rec.fps()),
+                getIntPc(KEY_DUAL_BITRATE, rec.bitrate()),
                 codec,
-                prefs.getBoolean(KEY_DUAL_PREFER_OPUS, rec.preferOpus()),
+                getBoolPc(KEY_DUAL_PREFER_OPUS, rec.preferOpus()),
                 true,
-                prefs.getBoolean(KEY_DUAL_ADAPTIVE_BITRATE, rec.adaptiveBitrate()),
+                getBoolPc(KEY_DUAL_ADAPTIVE_BITRATE, rec.adaptiveBitrate()),
                 audioMs);
     }
 
@@ -284,74 +401,87 @@ final class RemotePrefs {
                              boolean preferSubframes, Map<TuningSetting, String> tuning) {
         int sAudio = StreamAudio.clampBufferMs(single.audioBufferMs());
         int dAudio = StreamAudio.clampBufferMs(dual.audioBufferMs());
-        var editor = prefs.edit()
-                .putInt(KEY_HEIGHT, single.height())
-                .putInt(KEY_FPS, single.fps())
-                .putInt(KEY_BITRATE, single.bitrate())
-                .putInt(KEY_VIDEO_CODEC, single.videoCodec())
-                .putBoolean(KEY_PREFER_HEVC_LEGACY, single.videoCodec() == StreamMedia.CODEC_HEVC)
-                .putBoolean(KEY_PREFER_OPUS, single.preferOpus())
-                .putBoolean(KEY_PREFER_UDP, single.preferUdp())
-                .putBoolean(KEY_ADAPTIVE_BITRATE, single.adaptiveBitrate())
-                .putInt(KEY_AUDIO_BUFFER_MS, sAudio)
-                .putBoolean(KEY_PREFER_AUDIO_LEGACY, sAudio >= 75)
-                .putInt(KEY_DUAL_HEIGHT, dual.height())
-                .putInt(KEY_DUAL_FPS, dual.fps())
-                .putInt(KEY_DUAL_BITRATE, dual.bitrate())
-                .putInt(KEY_DUAL_VIDEO_CODEC, dual.videoCodec())
-                .putBoolean(KEY_DUAL_PREFER_OPUS, dual.preferOpus())
-                .putBoolean(KEY_DUAL_ADAPTIVE_BITRATE, dual.adaptiveBitrate())
-                .putInt(KEY_DUAL_AUDIO_BUFFER_MS, dAudio)
-                .putInt(KEY_MONITOR, monitor)
-                .putInt(KEY_VOLUME, volume)
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_HEIGHT, single.height());
+        putIntPc(editor, KEY_FPS, single.fps());
+        putIntPc(editor, KEY_BITRATE, single.bitrate());
+        putIntPc(editor, KEY_VIDEO_CODEC, single.videoCodec());
+        putBoolPc(editor, KEY_PREFER_HEVC_LEGACY, single.videoCodec() == StreamMedia.CODEC_HEVC);
+        putBoolPc(editor, KEY_PREFER_OPUS, single.preferOpus());
+        putBoolPc(editor, KEY_PREFER_UDP, single.preferUdp());
+        putBoolPc(editor, KEY_ADAPTIVE_BITRATE, single.adaptiveBitrate());
+        putIntPc(editor, KEY_AUDIO_BUFFER_MS, sAudio);
+        putBoolPc(editor, KEY_PREFER_AUDIO_LEGACY, sAudio >= 75);
+        putIntPc(editor, KEY_DUAL_HEIGHT, dual.height());
+        putIntPc(editor, KEY_DUAL_FPS, dual.fps());
+        putIntPc(editor, KEY_DUAL_BITRATE, dual.bitrate());
+        putIntPc(editor, KEY_DUAL_VIDEO_CODEC, dual.videoCodec());
+        putBoolPc(editor, KEY_DUAL_PREFER_OPUS, dual.preferOpus());
+        putBoolPc(editor, KEY_DUAL_ADAPTIVE_BITRATE, dual.adaptiveBitrate());
+        putIntPc(editor, KEY_DUAL_AUDIO_BUFFER_MS, dAudio);
+        putIntPc(editor, KEY_MONITOR, monitor);
+        editor.putInt(KEY_VOLUME, volume)
                 .putBoolean(KEY_MINI_STATS, miniStats)
                 .putBoolean(KEY_PREFER_SUBFRAMES, preferSubframes);
-        if (tuning != null) tuning.forEach((setting, input) -> setting.write(editor, input));
+        if (tuning != null) tuning.forEach((setting, input) -> setting.write(editor, input, tuningKey(setting)));
         editor.apply();
     }
 
     void saveTuningSettings(Map<TuningSetting, String> tuning) {
         var editor = prefs.edit();
-        tuning.forEach((setting, input) -> setting.write(editor, input));
+        tuning.forEach((setting, input) -> setting.write(editor, input, tuningKey(setting)));
         editor.apply();
     }
     int wifiMode() {
-        if (prefs.contains(KEY_WIFI_MODE)) {
-            int saved = prefs.getInt(KEY_WIFI_MODE, WIFI_MODE_NORMAL);
+        if (containsPc(KEY_WIFI_MODE)) {
+            int saved = getIntPc(KEY_WIFI_MODE, WIFI_MODE_NORMAL);
             if (saved == WIFI_MODE_NORMAL || saved == WIFI_MODE_HOTSPOT_ONLY || saved == WIFI_MODE_DUAL) return saved;
         }
-        return prefs.getBoolean(KEY_DUAL_WIFI_LEGACY, false) ? WIFI_MODE_DUAL : WIFI_MODE_NORMAL;
+        return getBoolPc(KEY_DUAL_WIFI_LEGACY, false) ? WIFI_MODE_DUAL : WIFI_MODE_NORMAL;
     }
     void setWifiMode(int mode) {
-        prefs.edit().putInt(KEY_WIFI_MODE, mode).apply();
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_WIFI_MODE, mode);
+        editor.apply();
     }
-    String hotspotSsid() { return prefs.getString(KEY_HOTSPOT_SSID, ""); }
-    void setHotspotSsid(String ssid) { prefs.edit().putString(KEY_HOTSPOT_SSID, ssid == null ? "" : ssid.trim()).apply(); }
-    String hotspotPass() { return prefs.getString(KEY_HOTSPOT_PASS, ""); }
-    boolean hotspotWpa3() { return prefs.getBoolean(KEY_HOTSPOT_WPA3, true); }
+    String hotspotSsid() { return getStringPc(KEY_HOTSPOT_SSID, ""); }
+    void setHotspotSsid(String ssid) {
+        var editor = prefs.edit();
+        putStringPc(editor, KEY_HOTSPOT_SSID, ssid == null ? "" : ssid.trim());
+        editor.apply();
+    }
+    String hotspotPass() { return getStringPc(KEY_HOTSPOT_PASS, ""); }
+    boolean hotspotWpa3() { return getBoolPc(KEY_HOTSPOT_WPA3, true); }
     void saveHotspotConfig(String ssid, String pass, boolean wpa3) {
-        prefs.edit()
-                .putString(KEY_HOTSPOT_SSID, ssid == null ? "" : ssid.trim())
-                .putString(KEY_HOTSPOT_PASS, pass == null ? "" : pass)
-                .putBoolean(KEY_HOTSPOT_WPA3, wpa3)
-                .apply();
+        var editor = prefs.edit();
+        putStringPc(editor, KEY_HOTSPOT_SSID, ssid == null ? "" : ssid.trim());
+        putStringPc(editor, KEY_HOTSPOT_PASS, pass == null ? "" : pass);
+        putBoolPc(editor, KEY_HOTSPOT_WPA3, wpa3);
+        editor.apply();
     }
 
     int videoCodec() {
+        String pk = pcKey(KEY_VIDEO_CODEC);
+        if (pk != null && prefs.contains(pk)) {
+            int saved = prefs.getInt(pk, StreamMedia.CODEC_AV1);
+            if (saved == StreamMedia.CODEC_AV1 || saved == StreamMedia.CODEC_HEVC || saved == StreamMedia.CODEC_H264) {
+                return saved;
+            }
+        }
         if (prefs.contains(KEY_VIDEO_CODEC)) {
             int saved = prefs.getInt(KEY_VIDEO_CODEC, StreamMedia.CODEC_AV1);
             if (saved == StreamMedia.CODEC_AV1 || saved == StreamMedia.CODEC_HEVC || saved == StreamMedia.CODEC_H264) {
                 return saved;
             }
         }
-        if (prefs.getBoolean(KEY_PREFER_HEVC_LEGACY, false)) return StreamMedia.CODEC_HEVC;
+        if (getBoolPc(KEY_PREFER_HEVC_LEGACY, false)) return StreamMedia.CODEC_HEVC;
         return defaultVideoCodec();
     }
 
     int audioBufferMs() {
-        int saved = prefs.getInt(KEY_AUDIO_BUFFER_MS, -1);
+        int saved = getIntPc(KEY_AUDIO_BUFFER_MS, -1);
         if (saved > 0) return StreamAudio.clampBufferMs(saved);
-        return prefs.getBoolean(KEY_PREFER_AUDIO_LEGACY, false)
+        return getBoolPc(KEY_PREFER_AUDIO_LEGACY, false)
                 ? StreamAudio.DEFAULT_AUDIO_PRIORITY_MS
                 : StreamAudio.DEFAULT_VIDEO_PRIORITY_MS;
     }
