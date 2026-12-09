@@ -36,6 +36,7 @@ public sealed record ServiceSettings
     public bool AutoStart { get; init; } = true;
 
     public static readonly TuningRange KeyframeThrottleMsRange = new(100, 2_000, 250);
+    public static readonly TuningRange KeyframeIntervalMsRange = new(250, 4_000, 1_000);
     public static readonly TuningRange UdpBurstPacketsRange = new(1, 32, 8);
     public static readonly TuningRange UdpPaceUsRange = new(0, 500, 80);
     public static readonly TuningRange UdpPaceThresholdShardsRange = new(0, 64, 12);
@@ -45,6 +46,9 @@ public sealed record ServiceSettings
 
     [JsonPropertyName("keyframe_throttle_ms"), JsonConverter(typeof(TuningIntegerConverter))]
     public int? KeyframeThrottleMs { get; init; } = KeyframeThrottleMsRange.Default;
+
+    [JsonPropertyName("keyframe_interval_ms"), JsonConverter(typeof(TuningIntegerConverter))]
+    public int? KeyframeIntervalMs { get; init; } = KeyframeIntervalMsRange.Default;
 
     [JsonPropertyName("udp_burst_packets"), JsonConverter(typeof(TuningIntegerConverter))]
     public int? UdpBurstPackets { get; init; } = UdpBurstPacketsRange.Default;
@@ -75,6 +79,7 @@ public sealed record ServiceSettings
     public ServiceSettings ClampTuning() => this with
     {
         KeyframeThrottleMs = KeyframeThrottleMsRange.Clamp(KeyframeThrottleMs),
+        KeyframeIntervalMs = KeyframeIntervalMsRange.Clamp(KeyframeIntervalMs),
         UdpBurstPackets = UdpBurstPacketsRange.Clamp(UdpBurstPackets),
         UdpPaceUs = UdpPaceUsRange.Clamp(UdpPaceUs),
         UdpPaceThresholdShards = UdpPaceThresholdShardsRange.Clamp(UdpPaceThresholdShards),

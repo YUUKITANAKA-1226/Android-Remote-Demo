@@ -103,9 +103,14 @@ internal static class VideoCapture
         finally { if (!process.HasExited) process.Kill(); }
     }
 
+    // Keyframe interval in milliseconds (tunable via service-settings.json) converted to a
+    // GOP length in frames. Default 1000 ms preserves the previous behaviour (GOP = fps).
+    internal static int GopFrames(int fps, int keyframeIntervalMs) =>
+        Math.Clamp((int)Math.Round(fps * Math.Clamp(keyframeIntervalMs, 1, 60_000) / 1000.0), 1, 10_000);
+
     public static DesktopProcess CaptureDda(string ffmpeg, string encoder, DxgiMonitor target, bool allowZeroCopy,
         (int Width, int Height) desktop, (int Width, int Height) size, int fps, int bitrate, Action<string> log,
-        string? desktopName = null, VideoCodec codec = VideoCodec.H264)
+        string? desktopName = null, VideoCodec codec = VideoCodec.H264, int keyframeIntervalMs = 1000)
     {
         bool nativeZeroCopy = allowZeroCopy && size == desktop && encoder == "nvenc" && target.IsNvidia;
         string? gpuScaleStep = allowZeroCopy && size != desktop
@@ -144,12 +149,13 @@ internal static class VideoCapture
         if (encoder == "amf" && target.IsAmd && size == desktop && size == (1920, 1080) && fps == 60)
             source.AddRange(["-filter_complex_threads", "2"]);
         source.AddRange(["-filter_complex", filterGraph, "-an"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec);
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs);
         return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
     }
 
     public static DesktopProcess CaptureGdi(string ffmpeg, string encoder, (int Left, int Top, int Width, int Height) monitor,
-        (int Width, int Height) size, int fps, int bitrate, Action<string> log, string? desktopName = null, VideoCodec codec = VideoCodec.H264)
+        (int Width, int Height) size, int fps, int bitrate, Action<string> log, string? desktopName = null, VideoCodec codec = VideoCodec.H264,
+        int keyframeIntervalMs = 1000)
     {
         string scaleStep = (size.Width == monitor.Width && size.Height == monitor.Height)
             ? ""
@@ -164,7 +170,7 @@ internal static class VideoCapture
             "-vf", $"{scaleStep}setsar=1"
         };
         if (encoder != "nvenc") source.AddRange(["-pix_fmt", "yuv420p"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec);
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs);
         return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
     }
 
@@ -172,7 +178,8 @@ internal static class VideoCapture
         string.IsNullOrWhiteSpace(desktopName) ? null
             : desktopName.Contains('\\') ? desktopName : $"winsta0\\{desktopName}";
 
-    private static void AppendEncodingArguments(List<string> source, string encoder, int fps, int bitrate, VideoCodec codec)
+    private static void AppendEncodingArguments(List<string> source, string encoder, int fps, int bitrate, VideoCodec codec,
+        int keyframeIntervalMs)
     {
         int vbvKbps = Math.Max(bitrate * 2000 / Math.Max(1, fps), 500);
         string videoEncoder = codec switch
@@ -182,7 +189,7 @@ internal static class VideoCapture
             _ => Codec(encoder)
         };
         source.AddRange([
-            "-c:v", videoEncoder, "-g", $"{fps}", "-bf", "0", "-b:v", $"{bitrate}M", "-maxrate",
+            "-c:v", videoEncoder, "-g", $"{GopFrames(fps, keyframeIntervalMs)}", "-bf", "0", "-b:v", $"{bitrate}M", "-maxrate",
             $"{bitrate}M", "-bufsize", $"{vbvKbps}k"
         ]);
         source.AddRange(encoder switch

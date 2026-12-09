@@ -43,6 +43,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         ServiceSettings.AbrMinMbpsRange.Clamp(config.Tuning.AbrMinMbps),
         ServiceSettings.AbrRecoveryDelayMsRange.Clamp(config.Tuning.AbrRecoveryDelayMs)) : null;
     private readonly int keyframeThrottleMs = ServiceSettings.KeyframeThrottleMsRange.Clamp(config.Tuning.KeyframeThrottleMs);
+    private readonly int keyframeIntervalMs = ServiceSettings.KeyframeIntervalMsRange.Clamp(config.Tuning.KeyframeIntervalMs);
     private readonly bool nvencEventCapture = config.Tuning.NvencEventCapture ??
         (Environment.GetEnvironmentVariable("POCKETFIT_NVENC_EVENT_CAPTURE") == "1");
     private readonly GamepadTiming gamepadTiming = config.Tuning.ResolveGamepadTiming();
@@ -274,7 +275,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 activeCaptureMode = "ddagrab zero-copy";
                 log($"Video capture: DXGI ddagrab zero-copy ({captureTarget})");
                 if (await StreamProcess(
-                    VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec),
+                    VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec,
+                        keyframeIntervalMs: keyframeIntervalMs),
                     token, firstFrameTimeoutMs: 3000)) return true;
                 if (token.IsCancellationRequested) return false;
                 log("DXGI zero-copy produced no frames; retrying ddagrab with download.");
@@ -285,7 +287,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 activeCaptureMode = $"ddagrab GPU scale ({filterName})";
                 log($"Video capture: DXGI ddagrab GPU scale ({filterName}, {captureTarget})");
                 if (await StreamProcess(
-                    VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec),
+                    VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec,
+                        keyframeIntervalMs: keyframeIntervalMs),
                     token, firstFrameTimeoutMs: 2000)) return true;
                 if (token.IsCancellationRequested) return false;
                 gpuScaleDisabled = true;
@@ -295,7 +298,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             activeCaptureMode = size == desktop ? "ddagrab download" : "ddagrab CPU scale";
             log($"Video capture: DXGI ddagrab ({captureTarget})");
             if (await StreamProcess(
-                VideoCapture.CaptureDda(ffmpeg, encoder, target, false, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec),
+                VideoCapture.CaptureDda(ffmpeg, encoder, target, false, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec,
+                    keyframeIntervalMs: keyframeIntervalMs),
                 token, firstFrameTimeoutMs: isDefaultDesktop ? 3000 : 1800)) return true;
             if (token.IsCancellationRequested) return false;
             log($"DXGI ddagrab produced no frames on {targetDesktop}; falling back to gdigrab.");
@@ -305,7 +309,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         activeCaptureMode = "gdigrab";
         log($"Video capture: gdigrab ({monitorBounds.Width}x{monitorBounds.Height} at {monitorBounds.Left},{monitorBounds.Top}, desktop {targetDesktop})");
         return await StreamProcess(
-            VideoCapture.CaptureGdi(ffmpeg, encoder, monitorBounds, size, fps, targetRate, log, explicitDesktop, videoCodec),
+            VideoCapture.CaptureGdi(ffmpeg, encoder, monitorBounds, size, fps, targetRate, log, explicitDesktop, videoCodec,
+                keyframeIntervalMs: keyframeIntervalMs),
             token, firstFrameTimeoutMs: 0);
     }
 
@@ -314,7 +319,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     {
         string codecToken = videoCodec.ToWireToken();
         string[] arguments = [$"{target.AdapterIndex}", $"{target.OutputIndex}", $"{size.Width}", $"{size.Height}",
-            $"{fps}", $"{targetRate}", codecToken];
+            $"{fps}", $"{targetRate}", codecToken,
+            "--gop-frames", $"{VideoCapture.GopFrames(fps, keyframeIntervalMs)}"];
         bool eventCapture = adaptiveRate == null && nvencEventCapture;
         if (eventCapture) arguments = [.. arguments, "--event-capture"];
         int processId = 0;
