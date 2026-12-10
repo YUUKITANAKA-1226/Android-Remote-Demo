@@ -212,13 +212,14 @@ internal static class VideoCapture
         // client's advanced tuning ("vbvbig" hello token) because the default
         // buffer works well on other PCs; cost is possibly a bit more encoder
         // latency, acceptable for the A5's static-content use.
-        // NOTE 2026-12-10: the larger buffer alone did NOT shrink the pulse
-        // (video analysis: diff ~3.0, unchanged). VBAQ also did NOT shrink it
-        // (diff ~2.7-3.0, unchanged). So the toggle now also switches AMF from
-        // CBR to VBR (vbr_latency): VBR lets the encoder use bits when needed
-        // instead of forcing a constant rate, so P-frames are not starved to
-        // afford the next I-frame. -b:v stays the average target, -maxrate the
-        // peak cap, -bufsize the (large) buffer.
+        // NOTE 2026-12-10: VBV enlargement, VBAQ and VBR all failed to shrink
+        // the pulse (video analysis: diff ~3.0, ~2.7-3.0, unchanged; user also
+        // reports the flicker remains at 30fps, so it is not an fps problem).
+        // So the toggle now switches AMF to CQP (constant QP): every frame is
+        // encoded at the same quality level (QP 28 for I and P), so there is no
+        // I/P quality gap by design. Bitrate is uncontrolled in CQP, but for
+        // the A5's static content it stays low. -b:v/-maxrate/-bufsize are
+        // ignored in CQP mode.
         int vbvKbps = largeVbv ? Math.Max(bitrate * 500, 500)
             : Math.Max(bitrate * 2000 / Math.Max(1, fps), 500);
         string videoEncoder = codec switch
@@ -239,7 +240,7 @@ internal static class VideoCapture
                 "-delay", "0", "-forced-idr", "1"
             ],
             "amf" => largeVbv
-                ? ["-usage", "ultralowlatency", "-rc", "vbr_latency", "-vbaq", "1"]
+                ? ["-usage", "ultralowlatency", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"]
                 : ["-usage", "ultralowlatency", "-rc", "cbr"],
             "qsv" => ["-preset", "veryfast", "-async_depth", "1", "-look_ahead", "0"],
             _ => ["-preset", "ultrafast", "-tune", "zerolatency"]
