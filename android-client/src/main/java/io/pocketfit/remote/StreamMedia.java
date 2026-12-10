@@ -41,6 +41,8 @@ final class StreamMedia implements AutoCloseable {
 
     private final int width, height, fps, codec;
     private final Surface surface;
+    private final Surface displaySurface;
+    private final GlVideoRenderer glRenderer;
     private final MediaCodec.BufferInfo output = new MediaCodec.BufferInfo();
     private final StreamAudio audio;
     private final StreamStats stats;
@@ -82,7 +84,26 @@ final class StreamMedia implements AutoCloseable {
         this.height = height;
         this.fps = fps;
         this.codec = codec;
-        this.surface = surface;
+        this.displaySurface = surface;
+        // Issue #35: when the GL renderer is enabled, the decoder renders into the
+        // GL input surface and the renderer draws to the display surface with a
+        // quality upscale. If GL init fails, fall back to the direct display path.
+        // Interpolation is independent of the upscale mode, so the renderer is
+        // also needed when interpolation is on even with a direct (mode 0) upscale.
+        GlVideoRenderer renderer = null;
+        Surface decoderSurface = surface;
+        if (tuning.glUpscaleMode() != GlVideoRenderer.MODE_DIRECT || tuning.useInterpolation()) {
+            try {
+                renderer = new GlVideoRenderer(surface, width, height, tuning.glUpscaleMode(), tuning.useInterpolation());
+                decoderSurface = renderer.inputSurface();
+            } catch (RuntimeException e) {
+                Log.w("PocketFitStream", "GL renderer failed, falling back to direct display", e);
+                renderer = null;
+                decoderSurface = surface;
+            }
+        }
+        this.glRenderer = renderer;
+        this.surface = decoderSurface;
         this.explicitDecoderName = explicitDecoderName;
         this.onKeyframeNeeded = onKeyframeNeeded;
         this.onFatalError = onFatalError;
@@ -441,7 +462,7 @@ final class StreamMedia implements AutoCloseable {
             decoder.configure(decoderFormat(vps, sps, pps), surface, null, 0);
         }
         if (Build.VERSION.SDK_INT >= 30 && !tuning.maxRefreshRate()) {
-            try { surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE); }
+            try { displaySurface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE); }
             catch (RuntimeException ignored) { }
         }
         decoder.start();
@@ -508,6 +529,7 @@ final class StreamMedia implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        if (glRenderer != null) glRenderer.release();
         synchronized (queueLock) {
             while (!pendingFrames.isEmpty()) returnSlotLocked(pendingFrames.removeFirst());
             queueLock.notifyAll();

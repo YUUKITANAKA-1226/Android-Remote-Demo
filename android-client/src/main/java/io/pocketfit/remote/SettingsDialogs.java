@@ -116,6 +116,8 @@ final class SettingsDialogs {
         Button ultraLowBtn = ui.action(panel, "超低遅延・音ゲー向けを適用（1080p / 90 FPS / 30 Mbps / PCM5 / 18ms / 最大Hz）", () -> { }, false);
         Button resetProfileBtn = ui.action(panel, "安定推奨を適用（1080p / 90 FPS / 30 Mbps / Opus5 / 35ms / ABR OFF）", () -> { }, false);
         Button fullWirelessDualBtn = ui.action(panel, "完全無線・2回線向けを適用（1080p / 60 FPS / 20 Mbps / PCM5 / 35ms）", () -> { }, false);
+        Button upscaleBtn = ui.action(panel, "アップスケール向けを適用（720p / 60 FPS / 10 Mbps / Opus5 / 35ms）", () -> { }, false);
+        Button interpBtn = ui.action(panel, "フレーム補間向けを適用（1080p / 30 FPS / 20 Mbps / Opus5 / 35ms）", () -> { }, false);
 
         RemotePrefs.QualityProfile initial = edits[activeTab[0]];
         ui.sectionHeading(panel, "音声バッファ（遅延 ↔ 音切れ耐性）", 8);
@@ -206,6 +208,13 @@ final class SettingsDialogs {
 
         ui.sectionHeading(panel, "共通設定（全モード共通）", 10);
         var subframes = ui.toggle(panel, "サブフレーム転送（NVIDIA NVENC 低遅延）", prefs.preferSubframes());
+        int initialGlMode = prefs.streamTuning().glUpscaleMode();
+        final boolean[] initialFsr = { initialGlMode == GlVideoRenderer.MODE_FSR1 };
+        var fsr = ui.toggle(panel, "FSR 1 アップスケール（表示解像度へ拡大・シャープ化）", initialFsr[0]);
+        final boolean[] initialInterp = { prefs.streamTuning().useInterpolation() };
+        var interp = ui.toggle(panel, "フレーム補間（30fps → 60fps相当に補間・場面転換では補間を止める）", initialInterp[0]);
+        // FSR and interpolation are independent (they combine, like DLSS
+        // super-resolution + frame generation), so no mutual exclusion.
         fullWirelessDualBtn.setOnClickListener(v -> {
             if (activeTab[0] != 1) return;
             edits[1] = RemotePrefs.fullWirelessDualProfile();
@@ -214,6 +223,26 @@ final class SettingsDialogs {
             presetUseAAudio[0] = true;
             loadActive.run();
             Toast.makeText(ui.context(), "完全無線・2回線向けプリセットを適用しました（下の「保存」で確定）", Toast.LENGTH_SHORT).show();
+        });
+        upscaleBtn.setOnClickListener(v -> {
+            int idx = activeTab[0];
+            edits[idx] = RemotePrefs.upscaleProfile();
+            fsr.setChecked(true);
+            interp.setChecked(false);
+            presetMaxRefresh[0] = 0;
+            presetUseAAudio[0] = true;
+            loadActive.run();
+            Toast.makeText(ui.context(), "アップスケール向けプリセットを適用しました（下の「保存」で確定）", Toast.LENGTH_SHORT).show();
+        });
+        interpBtn.setOnClickListener(v -> {
+            int idx = activeTab[0];
+            edits[idx] = RemotePrefs.interpProfile();
+            interp.setChecked(true);
+            fsr.setChecked(false);
+            presetMaxRefresh[0] = 0;
+            presetUseAAudio[0] = true;
+            loadActive.run();
+            Toast.makeText(ui.context(), "フレーム補間向けプリセットを適用しました（下の「保存」で確定）", Toast.LENGTH_SHORT).show();
         });
         ui.sectionHeading(panel, "配信モニター", 4);
         var monitorGroup = ui.radioChoices(panel, prefs.monitor(),
@@ -252,6 +281,8 @@ final class SettingsDialogs {
                 loadActive.run();
                 UiKit.selectRadioValue(monitorGroup, prefs.monitor());
                 subframes.setChecked(prefs.preferSubframes());
+                fsr.setChecked(false);
+                interp.setChecked(false);
                 Toast.makeText(ui.context(), "このPCの設定を既定に戻しました", Toast.LENGTH_SHORT).show();
             }, false);
         }
@@ -263,10 +294,18 @@ final class SettingsDialogs {
                     int vol = volume.getProgress();
                     int monitor = UiKit.selectedRadioValue(monitorGroup, -1);
                     EnumMap<TuningSetting, String> tuning = null;
-                    if (presetMaxRefresh[0] != null || presetUseAAudio[0] != null) {
+                    // FSR and interpolation are independent settings; write
+                    // each only when its toggle actually changed, so a
+                    // bicubic/SGSR mode set in advanced tuning is never
+                    // clobbered by opening this dialog.
+                    boolean fsrChanged = fsr.isChecked() != initialFsr[0];
+                    boolean interpChanged = interp.isChecked() != initialInterp[0];
+                    if (presetMaxRefresh[0] != null || presetUseAAudio[0] != null || fsrChanged || interpChanged) {
                         tuning = new EnumMap<>(TuningSetting.class);
                         if (presetMaxRefresh[0] != null) tuning.put(TuningSetting.MAX_REFRESH_RATE, String.valueOf(presetMaxRefresh[0]));
                         if (presetUseAAudio[0] != null) tuning.put(TuningSetting.USE_AAUDIO, presetUseAAudio[0] ? "1" : "0");
+                        if (fsrChanged) tuning.put(TuningSetting.USE_GL_RENDER, fsr.isChecked() ? "2" : "0");
+                        if (interpChanged) tuning.put(TuningSetting.USE_INTERPOLATION, interp.isChecked() ? "1" : "0");
                     }
                     prefs.saveQualitySettings(edits[0], edits[1], monitor, vol, miniEnabled, subframes.isChecked(), tuning);
                     onSaved.accept(miniEnabled, vol);
@@ -294,6 +333,8 @@ final class SettingsDialogs {
                 case VIDEO_QUEUE_CAPACITY -> "映像受信キュー容量 (フレーム)";
                 case MAX_REFRESH_RATE -> "画面リフレッシュレート最大固定 (0=配信FPS, 1=最大Hz)";
                 case USE_AAUDIO -> "AAudio 排他低遅延出力 (0=AudioTrack, 1=AAudio)";
+                case USE_GL_RENDER -> "GLアップスケール (0=直接表示, 1=バイキュービック, 2=FSR1, 3=SGSR1)";
+                case USE_INTERPOLATION -> "フレーム補間 (0=オフ, 1=オン: 30fps→60fps相当)";
             };
             String defaultValue = setting.format(setting.defaultValue);
             ui.sectionHeading(panel, label + " ／ 既定 " + defaultValue, 6);

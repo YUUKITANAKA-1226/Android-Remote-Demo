@@ -78,7 +78,9 @@ final class RemotePrefs {
         REORDER_GRACE_MS("reorder_grace_ms", -1, 1, 50),
         VIDEO_QUEUE_CAPACITY("video_queue_capacity", 2, 1, 4),
         MAX_REFRESH_RATE("max_refresh_rate", 1, 0, 1),
-        USE_AAUDIO("use_aaudio", 1, 0, 1);
+        USE_AAUDIO("use_aaudio", 1, 0, 1),
+        USE_GL_RENDER("use_gl_render", 0, 0, 3),
+        USE_INTERPOLATION("use_interpolation", 0, 0, 1);
 
         final String key;
         final int defaultValue, min, max;
@@ -129,7 +131,8 @@ final class RemotePrefs {
 
     record StreamTuning(int decodeFirstWaitUs, double decodeRetryDeadlineFrames, int decodeRetryMax,
                         int audioGapWaitMs, int audioMaxForwardPackets, int keyframeThrottleMs,
-                        int reorderGraceMs, int videoQueueCapacity, boolean maxRefreshRate, boolean useAAudio) { }
+                        int reorderGraceMs, int videoQueueCapacity, boolean maxRefreshRate, boolean useAAudio,
+                        int glUpscaleMode, boolean useInterpolation) { }
 
     StreamTuning streamTuning() {
         var values = effectiveTuningValues();
@@ -143,7 +146,9 @@ final class RemotePrefs {
                 (int) TuningSetting.REORDER_GRACE_MS.read(values),
                 (int) TuningSetting.VIDEO_QUEUE_CAPACITY.read(values),
                 ((int) TuningSetting.MAX_REFRESH_RATE.read(values)) != 0,
-                ((int) TuningSetting.USE_AAUDIO.read(values)) != 0);
+                ((int) TuningSetting.USE_AAUDIO.read(values)) != 0,
+                (int) TuningSetting.USE_GL_RENDER.read(values),
+                ((int) TuningSetting.USE_INTERPOLATION.read(values)) != 0);
     }
 
     private final SharedPreferences prefs;
@@ -337,6 +342,20 @@ final class RemotePrefs {
         return new QualityProfile(
                 1080, 60, 20, defaultVideoCodec(),
                 false, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
+    }
+
+    // Issue #35 アップスケールモード：720p・60 FPSで配信し、Pocket Fit側で1080pに拡大する。
+    // 1080pの約44%の画素数なので、エンコード負荷と帯域が下がる。表示の拡大はSurfaceView側で行う。
+    static QualityProfile upscaleProfile() {
+        return new QualityProfile(
+                720, 60, 10, defaultVideoCodec(),
+                true, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
+    }
+
+    static QualityProfile interpProfile() {
+        return new QualityProfile(
+                1080, 30, 20, defaultVideoCodec(),
+                true, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
     }
 
     static QualityProfile ultraLowLatencyProfile() {
