@@ -294,7 +294,7 @@ final class SettingsDialogs {
                 case VIDEO_QUEUE_CAPACITY -> "映像受信キュー容量 (フレーム)";
                 case MAX_REFRESH_RATE -> "画面リフレッシュレート最大固定 (0=配信FPS, 1=最大Hz)";
                 case USE_AAUDIO -> "AAudio 排他低遅延出力 (0=AudioTrack, 1=AAudio)";
-                case LARGE_VBV_BUFFER -> "VBVバッファ拡大 (0=通常, 1=拡大: キーフレームのちらつき対策)";
+                case LARGE_VBV_BUFFER -> "キーフレームちらつき対策 (0=オフ, 1=オン: VBV拡大+VBAQ)";
             };
             String defaultValue = setting.format(setting.defaultValue);
             ui.sectionHeading(panel, label + " ／ 既定 " + defaultValue, 6);

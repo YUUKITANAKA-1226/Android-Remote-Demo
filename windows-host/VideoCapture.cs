@@ -212,6 +212,9 @@ internal static class VideoCapture
         // client's advanced tuning ("vbvbig" hello token) because the default
         // buffer works well on other PCs; cost is possibly a bit more encoder
         // latency, acceptable for the A5's static-content use.
+        // NOTE 2026-12-10: the larger buffer alone did NOT shrink the pulse
+        // (video analysis: diff ~3.0, unchanged). So the toggle also enables
+        // VBAQ (AMF adaptive quantization) to keep more detail in P-frames.
         int vbvKbps = largeVbv ? Math.Max(bitrate * 500, 500)
             : Math.Max(bitrate * 2000 / Math.Max(1, fps), 500);
         string videoEncoder = codec switch
@@ -231,7 +234,9 @@ internal static class VideoCapture
                 // The FFmpeg output queue has its own delay setting.
                 "-delay", "0", "-forced-idr", "1"
             ],
-            "amf" => ["-usage", "ultralowlatency", "-rc", "cbr"],
+            "amf" => largeVbv
+                ? ["-usage", "ultralowlatency", "-rc", "cbr", "-vbaq", "1"]
+                : ["-usage", "ultralowlatency", "-rc", "cbr"],
             "qsv" => ["-preset", "veryfast", "-async_depth", "1", "-look_ahead", "0"],
             _ => ["-preset", "ultrafast", "-tune", "zerolatency"]
         });
