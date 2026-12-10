@@ -70,7 +70,10 @@ final class StreamClient implements AutoCloseable {
     private final Surface surface;
     private final Listener listener;
     private final int audioBufferMs;
-    private final RemotePrefs.StreamTuning tuning;
+    // Tuning is re-read at the start of every session (not just once in the
+    // constructor): a reconnect that reuses this StreamClient must pick up
+    // tuning changes saved after the connection was created (e.g. use_gl_render).
+    private volatile RemotePrefs.StreamTuning tuning;
     private final ControlQueue controls = new ControlQueue();
     private final AtomicLong lastKeyframeRequestAt = new AtomicLong();
     private final AtomicReference<StreamMedia> activeMedia = new AtomicReference<>();
@@ -87,8 +90,20 @@ final class StreamClient implements AutoCloseable {
         this.surface = surface;
         this.volume = volume;
         this.audioBufferMs = audioBufferMs;
-        this.tuning = new RemotePrefs(appContext).streamTuning();
+        this.tuning = readTuning();
         this.listener = listener;
+    }
+
+    // Read tuning for the PC this stream connects to. The active fingerprint
+    // is in-memory only on MainActivity's RemotePrefs instance, so a fresh
+    // RemotePrefs here would otherwise see no per-PC override and always
+    // fall back to the global values (use_gl_render included).
+    private RemotePrefs.StreamTuning readTuning() {
+        var prefs = new RemotePrefs(appContext);
+        if (options.fingerprintId() != null && !options.fingerprintId().isEmpty()) {
+            prefs.setActiveHostFingerprint(options.fingerprintId());
+        }
+        return prefs.streamTuning();
     }
 
     void start() { new Thread(this::run, "PocketFit stream").start(); }
@@ -165,6 +180,7 @@ final class StreamClient implements AutoCloseable {
                     && SecondaryWifiLink.hasPermission(appContext);
             boolean rumble = options.enableRumble();
             boolean subframes = options.preferSubframes();
+            boolean largeVbv = tuning.largeVbvBuffer();
             boolean allowLowLatencyAudio = true;
 
             String effectiveSsid = options.hotspotSsid() == null ? "" : options.hotspotSsid().trim();
@@ -228,7 +244,7 @@ final class StreamClient implements AutoCloseable {
                 try {
                     session(connectAddress, primaryNetwork, legacy, forceApproveRequest, requestedCodec, av1Decoder, hevcDecoder,
                             adaptive, opus, udp, dualUdp, fecSplit, secondaryNetwork, activeUdpReceiver, rumble, subframes,
-                            allowLowLatencyAudio);
+                            allowLowLatencyAudio, largeVbv);
                     break;
                 } catch (PairingRequired retry) {
                     if (forceApproveRequest) throw retry;
@@ -239,6 +255,8 @@ final class StreamClient implements AutoCloseable {
                 } catch (OptionalHelloRejected retry) {
                     if (fecSplit) {
                         fecSplit = false;
+                    } else if (largeVbv) {
+                        largeVbv = false;
                     } else if (allowLowLatencyAudio && (opus || udp)) {
                         allowLowLatencyAudio = false;
                     } else if (subframes) {
@@ -376,7 +394,13 @@ final class StreamClient implements AutoCloseable {
                          boolean adaptive, boolean opus, boolean udp, boolean dualUdp, boolean fecSplit,
                          AtomicReference<Network> secondaryNetwork,
                          AtomicReference<UdpMediaReceiver> activeUdpReceiver,
-                         boolean rumble, boolean subframes, boolean allowLowLatencyAudio) throws Exception {
+                         boolean rumble, boolean subframes, boolean allowLowLatencyAudio, boolean largeVbv) throws Exception {
+        // Re-read tuning for this session so changes saved after the
+        // StreamClient was created (e.g. use_gl_render) take effect on reconnect.
+        // Note: the largeVbv parameter (not the re-read tuning) controls the
+        // vbvbig hello token, so the OptionalHelloRejected retry that clears
+        // largeVbv still works.
+        tuning = readTuning();
         Thread sender = null;
         var peerCertHash = new AtomicReference<byte[]>();
         try (Socket raw = primaryNetwork != null ? primaryNetwork.getSocketFactory().createSocket() : new Socket()) {
@@ -403,11 +427,12 @@ final class StreamClient implements AutoCloseable {
                 boolean requestFecSplit = requestDualUdp && fecSplit;
                 boolean requestRumble = rumble && !legacy;
                 boolean requestSubframes = subframes && !legacy;
+                boolean requestLargeVbv = largeVbv && !legacy;
 
                 String response = authenticate(in, out, ssl, device,
                         certHexLower, certHexUpper, legacy, needApproval,
                         effectiveCodec, requestAdaptive, requestOpus, requestOpus5, requestUdp, requestUdpPcm,
-                        requestDualUdp, requestFecSplit, requestRumble, requestSubframes);
+                        requestDualUdp, requestFecSplit, requestRumble, requestSubframes, requestLargeVbv);
                 var settings = MediaSettings.parse(response, effectiveCodec, hevcDecoder != null,
                         requestAdaptive, requestOpus, requestOpus5, requestUdp, requestUdpPcm,
                         requestDualUdp, requestFecSplit, requestRumble, requestSubframes);
@@ -560,7 +585,7 @@ final class StreamClient implements AutoCloseable {
                                 int requestedCodec, boolean requestAdaptive, boolean requestOpus, boolean requestOpus5,
                                 boolean requestUdp, boolean requestUdpPcm, boolean requestDualUdp, boolean requestFecSplit,
                                 boolean requestRumble,
-                                boolean requestSubframes) throws Exception {
+                                boolean requestSubframes, boolean requestLargeVbv) throws Exception {
         boolean pinPairing = !options.pin().isEmpty();
         boolean approvePairing = !pinPairing && requestApproval;
         var features = new ArrayList<String>();
@@ -575,6 +600,7 @@ final class StreamClient implements AutoCloseable {
         if (requestFecSplit) features.add("fecsplit");
         if (requestRumble) features.add("rumble");
         if (requestSubframes) features.add("subframe");
+        if (requestLargeVbv) features.add("vbvbig");
 
         String quality = options.height() + "\n" + options.fps() + "\n" + options.bitrate();
         if (!features.isEmpty() || options.monitor() >= 0) quality += "\n" + options.monitor();

@@ -146,8 +146,10 @@ final class StreamStats {
                 rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), dropped.get(), audioStat, codecLabel, transportLabel);
         long dropTotal = dropped.get();
         String compactDrop = dropTotal > 0 ? " · 欠" + dropTotal : "";
-        String compact = String.format(Locale.US, "%.0f FPS · %s · 復%.1fms%s%s · %s/%s",
-                fpsValue, rtt < 0 ? "–" : rtt + "ms",
+        // 実測ビットレートを表示。CQP ではビットレートが内容で自動に変わるため、
+        // 設定値ではなく実際に受信した量が分かるようにする。
+        String compact = String.format(Locale.US, "%.0f FPS · %.1f Mbps · %s · 復%.1fms%s%s · %s/%s",
+                fpsValue, bytes * 0.008 / elapsed, rtt < 0 ? "–" : rtt + "ms",
                 rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), compactDrop, compactAudio, codecLabel, udpActive ? udpBase : "TCP");
         long saved = decodeRetrySaved.get();
         long retries = decodeRetries.get();

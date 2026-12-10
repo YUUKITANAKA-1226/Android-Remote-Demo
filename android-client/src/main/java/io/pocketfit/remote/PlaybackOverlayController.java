@@ -30,6 +30,7 @@ final class PlaybackOverlayController {
         void onSwitchMonitor();
         void onOpenMapping();
         void onToggleMiniStats(boolean enabled);
+        void onToggleModeBadge(boolean enabled);
         void onStopPlayback();
     }
 
@@ -43,22 +44,23 @@ final class PlaybackOverlayController {
     private final FrameLayout hudHandle;
     private final LinearLayout playbackOverlay;
     private final TextView streamState, miniStats, modeBadge, playbackToast, playbackMode, playbackHid;
-    private final Button switchMonitorButton, miniStatsButton;
+    private final Button switchMonitorButton, miniStatsButton, modeBadgeButton;
 
     private int streamWidth, streamHeight;
-    private boolean inPlayback, streamReady, hudVisible, miniStatsEnabled;
+    private boolean inPlayback, streamReady, hudVisible, miniStatsEnabled, modeBadgeEnabled;
     private MouseMapping.Layer mouseLayer = MouseMapping.Layer.NORMAL;
 
     private final Runnable hideHudTask = () -> setHudVisible(false);
     private final Runnable hideToastTask = this::hideToast;
 
     PlaybackOverlayController(Activity activity, UiKit ui, Handler handler, PadInput pad,
-                              boolean initialMiniStats, Callbacks callbacks) {
+                              boolean initialMiniStats, boolean initialModeBadge, Callbacks callbacks) {
         this.activity = activity;
         this.ui = ui;
         this.handler = handler;
         this.pad = pad;
         this.miniStatsEnabled = initialMiniStats;
+        this.modeBadgeEnabled = initialModeBadge;
 
         container = new FrameLayout(activity);
         container.setBackgroundColor(Color.BLACK);
@@ -142,6 +144,11 @@ final class PlaybackOverlayController {
             callbacks.onToggleMiniStats(miniStatsEnabled);
             resetHudAutoHide();
         });
+        modeBadgeButton = ui.toolbarButton(toolbar, modeBadgeEnabled ? "モード表示:ON" : "モード表示:OFF", () -> {
+            setModeBadgeEnabled(!modeBadgeEnabled);
+            callbacks.onToggleModeBadge(modeBadgeEnabled);
+            resetHudAutoHide();
+        });
         ui.toolbarButton(toolbar, "隠す", () -> setHudVisible(false));
         ui.toolbarButton(toolbar, "終了", callbacks::onStopPlayback);
 
@@ -166,6 +173,7 @@ final class PlaybackOverlayController {
     TouchInput touch() { return touch; }
     boolean isHudVisible() { return hudVisible; }
     boolean isMiniStatsEnabled() { return miniStatsEnabled; }
+    boolean isModeBadgeEnabled() { return modeBadgeEnabled; }
 
     void enterPlayback(int requestedFps, boolean maxRefreshRate, String statusText) {
         inPlayback = true;
@@ -253,6 +261,12 @@ final class PlaybackOverlayController {
         updateOverlaysVisibility();
     }
 
+    void setModeBadgeEnabled(boolean enabled) {
+        modeBadgeEnabled = enabled;
+        modeBadgeButton.setText(enabled ? "モード表示:ON" : "モード表示:OFF");
+        updateModeBadge();
+    }
+
     void setHudVisible(boolean visible) {
         handler.removeCallbacks(hideHudTask);
         hudVisible = visible;
@@ -318,7 +332,7 @@ final class PlaybackOverlayController {
     }
 
     void updateModeBadge() {
-        boolean show = inPlayback && !hudVisible;
+        boolean show = inPlayback && !hudVisible && modeBadgeEnabled;
         if (!show) {
             modeBadge.setVisibility(View.GONE);
             return;

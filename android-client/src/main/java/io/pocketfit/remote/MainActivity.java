@@ -149,7 +149,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 });
         root.addView(homeUi.view(), new FrameLayout.LayoutParams(-1, -1));
 
-        playbackUi = new PlaybackOverlayController(this, ui, handler, pad, prefs.miniStats(),
+        playbackUi = new PlaybackOverlayController(this, ui, handler, pad, prefs.miniStats(), prefs.modeBadge(),
                 new PlaybackOverlayController.Callbacks() {
                     @Override public void onSurfaceCreated(SurfaceHolder holder) { startStream(holder); }
                     @Override public void onSurfaceDestroyed() { if (inPlayback) showControls("映像の表示が終了しました"); }
@@ -158,6 +158,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     @Override public void onSwitchMonitor() { switchMonitor(); }
                     @Override public void onOpenMapping() { openMouseMappingDialog(); }
                     @Override public void onToggleMiniStats(boolean enabled) { prefs.setMiniStats(enabled); }
+                    @Override public void onToggleModeBadge(boolean enabled) { prefs.setModeBadge(enabled); }
                     @Override public void onStopPlayback() { showControls("配信を停止しました"); }
                 });
         root.addView(playbackUi.view(), new FrameLayout.LayoutParams(-1, -1));
