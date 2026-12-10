@@ -213,8 +213,12 @@ internal static class VideoCapture
         // buffer works well on other PCs; cost is possibly a bit more encoder
         // latency, acceptable for the A5's static-content use.
         // NOTE 2026-12-10: the larger buffer alone did NOT shrink the pulse
-        // (video analysis: diff ~3.0, unchanged). So the toggle also enables
-        // VBAQ (AMF adaptive quantization) to keep more detail in P-frames.
+        // (video analysis: diff ~3.0, unchanged). VBAQ also did NOT shrink it
+        // (diff ~2.7-3.0, unchanged). So the toggle now also switches AMF from
+        // CBR to VBR (vbr_latency): VBR lets the encoder use bits when needed
+        // instead of forcing a constant rate, so P-frames are not starved to
+        // afford the next I-frame. -b:v stays the average target, -maxrate the
+        // peak cap, -bufsize the (large) buffer.
         int vbvKbps = largeVbv ? Math.Max(bitrate * 500, 500)
             : Math.Max(bitrate * 2000 / Math.Max(1, fps), 500);
         string videoEncoder = codec switch
@@ -235,7 +239,7 @@ internal static class VideoCapture
                 "-delay", "0", "-forced-idr", "1"
             ],
             "amf" => largeVbv
-                ? ["-usage", "ultralowlatency", "-rc", "cbr", "-vbaq", "1"]
+                ? ["-usage", "ultralowlatency", "-rc", "vbr_latency", "-vbaq", "1"]
                 : ["-usage", "ultralowlatency", "-rc", "cbr"],
             "qsv" => ["-preset", "veryfast", "-async_depth", "1", "-look_ahead", "0"],
             _ => ["-preset", "ultrafast", "-tune", "zerolatency"]
