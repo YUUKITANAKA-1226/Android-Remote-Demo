@@ -122,7 +122,8 @@ internal static class VideoCapture
 
     public static DesktopProcess CaptureDda(string ffmpeg, string encoder, DxgiMonitor target, bool allowZeroCopy,
         (int Width, int Height) desktop, (int Width, int Height) size, int fps, int bitrate, Action<string> log,
-        string? desktopName = null, VideoCodec codec = VideoCodec.H264, int keyframeIntervalMs = 1000)
+        string? desktopName = null, VideoCodec codec = VideoCodec.H264, int keyframeIntervalMs = 1000,
+        bool largeVbv = false)
     {
         bool nativeZeroCopy = allowZeroCopy && size == desktop && encoder == "nvenc" && target.IsNvidia;
         string? gpuScaleStep = allowZeroCopy && size != desktop
@@ -165,7 +166,7 @@ internal static class VideoCapture
         if (encoder == "amf" && target.IsAmd && size == desktop && size == (1920, 1080) && fps == 60)
             source.AddRange(["-filter_complex_threads", "2"]);
         source.AddRange(["-filter_complex", filterGraph, "-an"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs);
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv);
         return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
     }
 
@@ -174,7 +175,7 @@ internal static class VideoCapture
 
     public static DesktopProcess CaptureGdi(string ffmpeg, string encoder, (int Left, int Top, int Width, int Height) monitor,
         (int Width, int Height) size, int fps, int bitrate, Action<string> log, string? desktopName = null, VideoCodec codec = VideoCodec.H264,
-        int keyframeIntervalMs = 1000)
+        int keyframeIntervalMs = 1000, bool largeVbv = false)
     {
         string scaleStep = (size.Width == monitor.Width && size.Height == monitor.Height)
             ? ""
@@ -191,7 +192,7 @@ internal static class VideoCapture
             "-vf", $"fps={fps},{scaleStep}setsar=1"
         };
         if (encoder != "nvenc") source.AddRange(["-pix_fmt", "yuv420p"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs);
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv);
         return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
     }
 
@@ -200,17 +201,19 @@ internal static class VideoCapture
             : desktopName.Contains('\\') ? desktopName : $"winsta0\\{desktopName}";
 
     private static void AppendEncodingArguments(List<string> source, string encoder, int fps, int bitrate, VideoCodec codec,
-        int keyframeIntervalMs)
+        int keyframeIntervalMs, bool largeVbv = false)
     {
-        // VBV buffer: ~0.5s of bits. The old value (~2 frames) starved P-frames
-        // to save bits for the next I-frame, so every keyframe looked sharper
-        // than the P-frames around it and the picture pulsed once per GOP
-        // (the A5 ~1/sec flicker, Issue #26; confirmed by video analysis
-        // 2026-12-10: the flicker follows the keyframe interval). A larger
-        // buffer lets the rate controller smooth quality across the GOP.
-        // Cost: the encoder may buffer more, adding some latency; fine for
-        // the A5's static-content use.
-        int vbvKbps = Math.Max(bitrate * 500, 500);
+        // VBV buffer. The default (~2 frames) starves P-frames to save bits for
+        // the next I-frame, so every keyframe looks sharper than the P-frames
+        // around it and the picture pulses once per GOP (the A5 ~1/sec flicker,
+        // Issue #26; confirmed by video analysis 2026-12-10: the flicker follows
+        // the keyframe interval). A larger buffer (~0.5s of bits) lets the rate
+        // controller smooth quality across the GOP. It is opt-in per PC via the
+        // client's advanced tuning ("vbvbig" hello token) because the default
+        // buffer works well on other PCs; cost is possibly a bit more encoder
+        // latency, acceptable for the A5's static-content use.
+        int vbvKbps = largeVbv ? Math.Max(bitrate * 500, 500)
+            : Math.Max(bitrate * 2000 / Math.Max(1, fps), 500);
         string videoEncoder = codec switch
         {
             VideoCodec.Av1 => "av1_nvenc",

@@ -78,7 +78,8 @@ final class RemotePrefs {
         REORDER_GRACE_MS("reorder_grace_ms", -1, 1, 50),
         VIDEO_QUEUE_CAPACITY("video_queue_capacity", 2, 1, 4),
         MAX_REFRESH_RATE("max_refresh_rate", 1, 0, 1),
-        USE_AAUDIO("use_aaudio", 1, 0, 1);
+        USE_AAUDIO("use_aaudio", 1, 0, 1),
+        LARGE_VBV_BUFFER("large_vbv_buffer", 0, 0, 1);
 
         final String key;
         final int defaultValue, min, max;
@@ -129,7 +130,8 @@ final class RemotePrefs {
 
     record StreamTuning(int decodeFirstWaitUs, double decodeRetryDeadlineFrames, int decodeRetryMax,
                         int audioGapWaitMs, int audioMaxForwardPackets, int keyframeThrottleMs,
-                        int reorderGraceMs, int videoQueueCapacity, boolean maxRefreshRate, boolean useAAudio) { }
+                        int reorderGraceMs, int videoQueueCapacity, boolean maxRefreshRate, boolean useAAudio,
+                        boolean largeVbvBuffer) { }
 
     StreamTuning streamTuning() {
         var values = effectiveTuningValues();
@@ -143,7 +145,8 @@ final class RemotePrefs {
                 (int) TuningSetting.REORDER_GRACE_MS.read(values),
                 (int) TuningSetting.VIDEO_QUEUE_CAPACITY.read(values),
                 ((int) TuningSetting.MAX_REFRESH_RATE.read(values)) != 0,
-                ((int) TuningSetting.USE_AAUDIO.read(values)) != 0);
+                ((int) TuningSetting.USE_AAUDIO.read(values)) != 0,
+                ((int) TuningSetting.LARGE_VBV_BUFFER.read(values)) != 0);
     }
 
     private final SharedPreferences prefs;
