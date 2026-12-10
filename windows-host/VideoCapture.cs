@@ -202,7 +202,15 @@ internal static class VideoCapture
     private static void AppendEncodingArguments(List<string> source, string encoder, int fps, int bitrate, VideoCodec codec,
         int keyframeIntervalMs)
     {
-        int vbvKbps = Math.Max(bitrate * 2000 / Math.Max(1, fps), 500);
+        // VBV buffer: ~0.5s of bits. The old value (~2 frames) starved P-frames
+        // to save bits for the next I-frame, so every keyframe looked sharper
+        // than the P-frames around it and the picture pulsed once per GOP
+        // (the A5 ~1/sec flicker, Issue #26; confirmed by video analysis
+        // 2026-12-10: the flicker follows the keyframe interval). A larger
+        // buffer lets the rate controller smooth quality across the GOP.
+        // Cost: the encoder may buffer more, adding some latency; fine for
+        // the A5's static-content use.
+        int vbvKbps = Math.Max(bitrate * 500, 500);
         string videoEncoder = codec switch
         {
             VideoCodec.Av1 => "av1_nvenc",
