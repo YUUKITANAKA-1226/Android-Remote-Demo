@@ -335,6 +335,7 @@ final class SettingsDialogs {
     void showAdvancedTuning() {
         var panel = ui.dialogPanel();
         panel.addView(ui.label("通常は既定値のままで問題ありません。変更は次回のストリーム接続から適用されます。", 12, UiKit.MUTED));
+        panel.addView(ui.label("フレーム補間とキーフレームちらつき対策（CQP）は、画質ダイアログのトグルで設定します。ここには出ません。", 12, UiKit.MUTED));
         String pcLabel = prefs.activePcLabel();
         panel.addView(ui.label(pcLabel.isEmpty()
                 ? "PC未選択のため既定値を編集中です。"
@@ -342,6 +343,9 @@ final class SettingsDialogs {
         var savedTuning = prefs.effectiveTuningValues();
         var tuningFields = new EnumMap<TuningSetting, EditText>(TuningSetting.class);
         for (var setting : TuningSetting.values()) {
+            // フレーム補間と CQP は画質ダイアログのトグルと完全に同じ設定のため、
+            // ここには出さない（二重管理になって混乱するため）。
+            if (setting == TuningSetting.USE_INTERPOLATION || setting == TuningSetting.LARGE_VBV_BUFFER) continue;
             String label = switch (setting) {
                 case DECODE_FIRST_WAIT_US -> "デコーダー初回待ち (µs)";
                 case DECODE_RETRY_DEADLINE_FRAMES -> "デコーダー再試行の上限 (フレーム周期の倍率)";
@@ -353,9 +357,8 @@ final class SettingsDialogs {
                 case VIDEO_QUEUE_CAPACITY -> "映像受信キュー容量 (フレーム)";
                 case MAX_REFRESH_RATE -> "画面リフレッシュレート最大固定 (0=配信FPS, 1=最大Hz)";
                 case USE_AAUDIO -> "AAudio 排他低遅延出力 (0=AudioTrack, 1=AAudio)";
-                case USE_GL_RENDER -> "GLアップスケール (0=直接表示, 1=バイキュービック, 2=FSR1, 3=SGSR1)";
-                case USE_INTERPOLATION -> "フレーム補間 (0=オフ, 1=オン: 30fps→60fps相当)";
-                case LARGE_VBV_BUFFER -> "キーフレームちらつき対策 (0=オフ, 1=オン: CQP固定品質)";
+                case USE_GL_RENDER -> "GLアップスケール (0=直接表示, 1=バイキュービック, 2=FSR1, 3=SGSR1) ※画質ダイアログの FSR トグルと同じ設定";
+                case USE_INTERPOLATION, LARGE_VBV_BUFFER -> throw new IllegalStateException("unreachable");
             };
             String defaultValue = setting.format(setting.defaultValue);
             ui.sectionHeading(panel, label + " ／ 既定 " + defaultValue, 6);
