@@ -134,7 +134,21 @@ final class SettingsDialogs {
                 new int[] {720, 1080, 1440}, new String[] {"720p", "1080p", "1440p"});
         var fpsGroup = ui.radioChoices(panel, initial.fps(),
                 new int[] {30, 40, 60, 90, 120}, new String[] {"30", "40", "60", "90", "120"});
-        var rate = ui.slider(panel, "ビットレート (Mbps)", 10, 50, Math.min(50, initial.bitrate()));
+        // CQP (キーフレームちらつき対策) がオンのとき、ビットレートは目標値ではなく
+        // 上限になります。CQP は品質を固定してビットレートを内容に応じて自動で
+        // 変えるため、実際の使用量は上限より低くなります。
+        boolean cqpOn = prefs.streamTuning().largeVbvBuffer();
+        var rate = ui.slider(panel, cqpOn ? "最大ビットレート (Mbps)" : "ビットレート (Mbps)", 10, 50, Math.min(50, initial.bitrate()));
+        var rateHint = ui.label(cqpOn
+                ? "CQP（ちらつき対策）がオンです。上の値は上限で、実際には内容に応じて自動で変わります。静止画では低く収まります。"
+                : "CBR では上のビットレートを常に使います。", 12, UiKit.MUTED);
+        panel.addView(rateHint);
+        var cqpToggle = ui.toggle(panel, "キーフレームちらつき対策（CQP固定品質）", cqpOn);
+        cqpToggle.setOnCheckedChangeListener((button, checked) -> {
+            rateHint.setText(checked
+                    ? "CQP（ちらつき対策）がオンです。上の値は上限で、実際には内容に応じて自動で変わります。静止画では低く収まります。"
+                    : "CBR では上のビットレートを常に使います。");
+        });
 
         ui.sectionHeading(panel, "映像・音声方式", 6);
         var codecGroup = ui.radioChoices(panel, initial.videoCodec(),
@@ -263,10 +277,12 @@ final class SettingsDialogs {
                     int vol = volume.getProgress();
                     int monitor = UiKit.selectedRadioValue(monitorGroup, -1);
                     EnumMap<TuningSetting, String> tuning = null;
-                    if (presetMaxRefresh[0] != null || presetUseAAudio[0] != null) {
+                    boolean cqpChecked = cqpToggle.isChecked();
+                    if (presetMaxRefresh[0] != null || presetUseAAudio[0] != null || cqpChecked != cqpOn) {
                         tuning = new EnumMap<>(TuningSetting.class);
                         if (presetMaxRefresh[0] != null) tuning.put(TuningSetting.MAX_REFRESH_RATE, String.valueOf(presetMaxRefresh[0]));
                         if (presetUseAAudio[0] != null) tuning.put(TuningSetting.USE_AAUDIO, presetUseAAudio[0] ? "1" : "0");
+                        if (cqpChecked != cqpOn) tuning.put(TuningSetting.LARGE_VBV_BUFFER, cqpChecked ? "1" : "0");
                     }
                     prefs.saveQualitySettings(edits[0], edits[1], monitor, vol, miniEnabled, subframes.isChecked(), tuning);
                     onSaved.accept(miniEnabled, vol);
