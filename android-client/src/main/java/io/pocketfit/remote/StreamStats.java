@@ -11,7 +11,9 @@ import java.util.concurrent.atomic.AtomicLong;
 final class StreamStats {
     static final String WIFI_DIAGNOSTICS = "PocketFitWifiTrace";
     private final boolean traceWifi = Log.isLoggable(WIFI_DIAGNOSTICS, Log.DEBUG);
-    private final int width, height, fps, codec;
+    private volatile int width, height;
+    private final int codec;
+    private volatile int fps;
     private final long sessionStartedMs = SystemClock.elapsedRealtime();
     private final AtomicLong frames = new AtomicLong();
     private final AtomicLong dropped = new AtomicLong();
@@ -44,6 +46,20 @@ final class StreamStats {
         this.height = height;
         this.fps = fps;
         this.codec = codec;
+    }
+
+    // Dynamic FPS: the host changed the frame rate mid-session. Only the
+    // expected rate changes; measured fps/dropped counts are unaffected.
+    void setFps(int fps) {
+        if (fps >= 1 && fps <= 240) this.fps = fps;
+    }
+
+    // Dynamic resolution (step 3): the host changed the size mid-session.
+    void setResolution(int width, int height) {
+        if (width >= 320 && height >= 240) {
+            this.width = width;
+            this.height = height;
+        }
     }
 
     void recordInputFrame(long nowMs) {
@@ -146,8 +162,10 @@ final class StreamStats {
                 rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), dropped.get(), audioStat, codecLabel, transportLabel);
         long dropTotal = dropped.get();
         String compactDrop = dropTotal > 0 ? " · 欠" + dropTotal : "";
-        String compact = String.format(Locale.US, "%.0f FPS · %s · 復%.1fms%s%s · %s/%s",
-                fpsValue, rtt < 0 ? "–" : rtt + "ms",
+        // 実測ビットレートを表示。CQP ではビットレートが内容で自動に変わるため、
+        // 設定値ではなく実際に受信した量が分かるようにする。
+        String compact = String.format(Locale.US, "%.0f FPS · %.1f Mbps · %s · 復%.1fms%s%s · %s/%s",
+                fpsValue, bytes * 0.008 / elapsed, rtt < 0 ? "–" : rtt + "ms",
                 rendered == 0 ? 0 : decodeTime / (1000.0 * rendered), compactDrop, compactAudio, codecLabel, udpActive ? udpBase : "TCP");
         long saved = decodeRetrySaved.get();
         long retries = decodeRetries.get();

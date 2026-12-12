@@ -2,7 +2,6 @@ using System.Buffers.Binary;
 using System.Net;
 using System.Net.Sockets;
 using System.Runtime.InteropServices;
-using System.Threading.Channels;
 using PocketFit.Hosting;
 
 internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, SharedVirtualGamepad sharedGamepad, Action<string> log,
@@ -16,12 +15,28 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
     public string? ClientMode => clientMode;
     public bool Listening => listening;
 
+    // Local Bluetooth adapter address, formatted like Android displays it
+    // (XX:XX:XX:XX:XX:XX), or null when the listener has no usable address.
+    // Issue #34: the address is sent to the Android client over the LAN session
+    // so RFCOMM can connect with getRemoteDevice, no manual pairing setup.
+    public string? LocalAddress
+    {
+        get
+        {
+            ulong address = endpoint.Device;
+            return address == 0 ? null : FormatBluetoothAddress(address);
+        }
+    }
+
     public static RfcommHost? TryStart(SharedVirtualGamepad sharedGamepad, Action<string> log, bool allowSecureDesktop, Func<ServiceSettings> getSessionSettings)
     {
         Socket? socket = null;
         try
         {
             socket = new Socket(BluetoothEndpoint.Family, SocketType.Stream, (ProtocolType)3);
+            // Require authentication + encryption (Issue #34 model): the Android
+            // secure socket bonds on connect when unbonded, so no manual pairing
+            // setup in Settings is needed, and the link stays authenticated.
             int enabled = 1;
             SetOption(socket, unchecked((int)0x80000001), enabled);
             SetOption(socket, 2, enabled);
@@ -82,7 +97,6 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
         using var gamepadLease = sharedGamepad.Acquire();
         var gamepad = gamepadLease?.Gamepad;
         using var input = new WindowsInput(secureDesktopEnabled);
-        using var writeGate = new SemaphoreSlim(1, 1);
         bool hasGamepad = v4 ? gamepad?.IsGamepadReady == true : gamepad != null;
         byte[] caps = (hasGamepad, v2 || v3) switch
         {
@@ -93,43 +107,36 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
         };
         await Wire.Write(stream, Wire.Ready, caps, handshake.Token);
         clientMode = hasGamepad ? $"ゲームパッド ({gamepad!.BackendName})・マウス・キー" : "マウス・キー";
-        log($"RFCOMM client connected ({(hasGamepad ? $"XInput via {gamepad!.BackendName} and mouse/keyboard" : "mouse/keyboard")})");
+        log($"RFCOMM client connected ({(hasGamepad ? $"XInput via {gamepad!.BackendName} and mouse/keyboard" : "mouse/keyboard")}) from {FormatBluetoothAddress(((BluetoothEndpoint)socket.RemoteEndPoint!).Device)}");
 
         using var sessionStop = CancellationTokenSource.CreateLinkedTokenSource(token);
         var rumbleThrottle = new RumbleThrottle();
-        Channel<(byte Left, byte Right)>? rumbleQueue = v3
-            ? Channel.CreateBounded<(byte, byte)>(new BoundedChannelOptions(1) { FullMode = BoundedChannelFullMode.DropOldest })
-            : null;
+        var responses = new RfcommResponses();
         void OnRumble(byte left, byte right)
         {
-            if (rumbleQueue == null || sessionStop.IsCancellationRequested) return;
-            if (!rumbleThrottle.ShouldSend(left, right)) return;
-            rumbleQueue.Writer.TryWrite((left, right));
+            if (!sessionStop.IsCancellationRequested && rumbleThrottle.ShouldSend(left, right))
+                responses.Rumble(left, right);
         }
-        Task? rumbleTask = null;
-        if (rumbleQueue != null)
+        if (v3) sharedGamepad.RumbleChanged += OnRumble;
+        async Task SendResponses()
         {
-            sharedGamepad.RumbleChanged += OnRumble;
-            rumbleTask = Task.Run(async () =>
+            try { await responses.SendAsync(stream, sessionStop.Token); }
+            catch (Exception ex) when (ex is OperationCanceledException or IOException or SocketException or ObjectDisposedException)
             {
-                try
+                if (!sessionStop.IsCancellationRequested)
                 {
-                    await foreach (var (left, right) in rumbleQueue.Reader.ReadAllAsync(sessionStop.Token))
-                    {
-                        await writeGate.WaitAsync(sessionStop.Token);
-                        try { await Wire.Write(stream, Wire.Rumble, [left, right], sessionStop.Token); }
-                        finally { writeGate.Release(); }
-                    }
+                    log($"RFCOMM response failed: {ex.Message}");
+                    sessionStop.Cancel();
                 }
-                catch (Exception ex) when (ex is OperationCanceledException or IOException or SocketException or ObjectDisposedException) { }
-            });
+            }
         }
+        var writer = SendResponses();
+        var router = new InputRouter(input, () => gamepadLease?.Gamepad, secureDesktopEnabled, gamepadTiming);
         try
         {
-            var router = new InputRouter(input, () => gamepadLease?.Gamepad, secureDesktopEnabled, gamepadTiming);
             using var deadline = new CancellationTokenSource();
-            using var cancelRegistration = token.Register(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
-            while (!token.IsCancellationRequested)
+            using var cancelRegistration = sessionStop.Token.Register(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
+            while (!sessionStop.IsCancellationRequested)
             {
                 if (!deadline.TryReset()) throw new OperationCanceledException(token);
                 deadline.CancelAfter(TimeSpan.FromSeconds(8));
@@ -138,19 +145,10 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
                 if (kind == Wire.Ping && report.Length == 0)
                 {
                     if (gamepad != null) await gamepad.ReleaseIfStaleAsync(deadline.Token);
-                    await writeGate.WaitAsync(deadline.Token);
-                    try
-                    {
-                        if (v4)
-                        {
-                            // Report readiness in the heartbeat so attach and recovery do not require reconnecting.
-                            bool ready = gamepad?.IsGamepadReady == true;
-                            await Wire.Write(stream, Wire.Pong, [ready ? (byte)1 : (byte)0], deadline.Token);
-                            clientMode = ready ? $"ゲームパッド ({gamepad!.BackendName})・マウス・キー" : "マウス・キー · Xbox パッド未準備";
-                        }
-                        else await Wire.Write(stream, Wire.Pong, [], deadline.Token);
-                    }
-                    finally { writeGate.Release(); }
+                    bool ready = gamepad?.IsGamepadReady == true;
+                    responses.Pong(v4 ? ready : null);
+                    if (v4)
+                        clientMode = ready ? $"ゲームパッド ({gamepad!.BackendName})・マウス・キー" : "マウス・キー · Xbox パッド未準備";
                     continue;
                 }
                 if (router.IsBlockedByLockScreen()) continue;
@@ -160,13 +158,10 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
         }
         finally
         {
-            if (rumbleQueue != null)
-            {
-                sharedGamepad.RumbleChanged -= OnRumble;
-                rumbleQueue.Writer.TryComplete();
-            }
+            if (v3) sharedGamepad.RumbleChanged -= OnRumble;
             await sessionStop.CancelAsync();
-            if (rumbleTask != null) await rumbleTask;
+            await writer;
+            log($"RFCOMM input: {router.TimingSummary}");
             input.Release();
             if (gamepadLease != null) await gamepadLease.Gamepad.ReleaseAllAsync(CancellationToken.None);
         }
@@ -246,12 +241,29 @@ internal sealed class RfcommHost(Socket listener, BluetoothEndpoint endpoint, Sh
     private static extern int WSAGetLastError();
     [DllImport("ws2_32.dll", ExactSpelling = true)]
     private static extern int setsockopt(SafeSocketHandle socket, int level, int name, ref int value, int length);
+
+    // Bluetooth device address (48-bit) as displayed by Android: XX:XX:XX:XX:XX:XX,
+    // most significant byte first. The address arrives in SOCKADDR_BTH little-endian,
+    // so the first displayed byte is bits 40-47 of the ulong.
+    private static string FormatBluetoothAddress(ulong address)
+    {
+        var chars = new char[17];
+        for (int i = 0; i < 6; i++)
+        {
+            int b = (int)((address >> (40 - 8 * i)) & 0xFF);
+            chars[i * 3] = "0123456789ABCDEF"[b >> 4];
+            chars[i * 3 + 1] = "0123456789ABCDEF"[b & 0xF];
+            if (i < 5) chars[i * 3 + 2] = ':';
+        }
+        return new string(chars);
+    }
 }
 
 internal sealed class BluetoothEndpoint(ulong device, uint channel) : EndPoint
 {
     public const AddressFamily Family = (AddressFamily)32;
     public uint Channel => channel;
+    public ulong Device => device;
     public override AddressFamily AddressFamily => Family;
 
     public byte[] Bytes()

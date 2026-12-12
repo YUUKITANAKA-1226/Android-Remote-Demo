@@ -1,7 +1,9 @@
 package io.pocketfit.remote;
 
 import android.app.Activity;
+import android.app.ActivityManager;
 import android.graphics.Color;
+import android.graphics.Rect;
 import android.graphics.Typeface;
 import android.os.Build;
 import android.os.Handler;
@@ -15,6 +17,7 @@ import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.FrameLayout;
 import android.widget.LinearLayout;
+import android.widget.ProgressBar;
 import android.widget.TextView;
 
 final class PlaybackOverlayController {
@@ -30,6 +33,7 @@ final class PlaybackOverlayController {
         void onSwitchMonitor();
         void onOpenMapping();
         void onToggleMiniStats(boolean enabled);
+        void onToggleModeBadge(boolean enabled);
         void onStopPlayback();
     }
 
@@ -43,22 +47,29 @@ final class PlaybackOverlayController {
     private final FrameLayout hudHandle;
     private final LinearLayout playbackOverlay;
     private final TextView streamState, miniStats, modeBadge, playbackToast, playbackMode, playbackHid;
-    private final Button switchMonitorButton, miniStatsButton;
+    private final Button switchMonitorButton, miniStatsButton, modeBadgeButton;
+    private final Button pinButton;
+    private boolean pinRequested, pinnedByPlayback;
+    private final Runnable checkPin = this::refreshPinState;
+    private final LinearLayout probeProgress;
+    private final ProgressBar probeBar;
+    private final TextView probeLabel;
 
     private int streamWidth, streamHeight;
-    private boolean inPlayback, streamReady, hudVisible, miniStatsEnabled;
+    private boolean inPlayback, streamReady, hudVisible, miniStatsEnabled, modeBadgeEnabled;
     private MouseMapping.Layer mouseLayer = MouseMapping.Layer.NORMAL;
 
     private final Runnable hideHudTask = () -> setHudVisible(false);
     private final Runnable hideToastTask = this::hideToast;
 
     PlaybackOverlayController(Activity activity, UiKit ui, Handler handler, PadInput pad,
-                              boolean initialMiniStats, Callbacks callbacks) {
+                              boolean initialMiniStats, boolean initialModeBadge, Callbacks callbacks) {
         this.activity = activity;
         this.ui = ui;
         this.handler = handler;
         this.pad = pad;
         this.miniStatsEnabled = initialMiniStats;
+        this.modeBadgeEnabled = initialModeBadge;
 
         container = new FrameLayout(activity);
         container.setBackgroundColor(Color.BLACK);
@@ -73,7 +84,10 @@ final class PlaybackOverlayController {
             @Override public void surfaceChanged(SurfaceHolder holder, int format, int width, int height) { }
             @Override public void surfaceDestroyed(SurfaceHolder holder) { callbacks.onSurfaceDestroyed(); }
         });
-        container.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> fitPicture());
+        container.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            fitPicture();
+            if (inPlayback) updateGestureExclusion();
+        });
 
         miniStats = ui.label("", 11, 0xddeff4f9);
         miniStats.setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3));
@@ -126,6 +140,7 @@ final class PlaybackOverlayController {
         statusRow.addView(playbackMode);
         playbackHid = ui.label("BT 停止中", 11, UiKit.MUTED);
         statusRow.addView(playbackHid);
+        pinButton = ui.toolbarButton(statusRow, "画面固定", this::requestPin);
 
         var toolbar = ui.actions(playbackOverlay);
         var barMargin = new LinearLayout.LayoutParams(-2, -2);
@@ -140,6 +155,11 @@ final class PlaybackOverlayController {
         miniStatsButton = ui.toolbarButton(toolbar, miniStatsEnabled ? "統計:ON" : "統計:OFF", () -> {
             setMiniStatsEnabled(!miniStatsEnabled);
             callbacks.onToggleMiniStats(miniStatsEnabled);
+            resetHudAutoHide();
+        });
+        modeBadgeButton = ui.toolbarButton(toolbar, modeBadgeEnabled ? "モード表示:ON" : "モード表示:OFF", () -> {
+            setModeBadgeEnabled(!modeBadgeEnabled);
+            callbacks.onToggleModeBadge(modeBadgeEnabled);
             resetHudAutoHide();
         });
         ui.toolbarButton(toolbar, "隠す", () -> setHudVisible(false));
@@ -159,6 +179,24 @@ final class PlaybackOverlayController {
         var toastParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         toastParams.topMargin = ui.dp(36);
         container.addView(playbackToast, toastParams);
+
+        // Probe progress: centered label + bar, shown on the black screen while measuring.
+        probeProgress = ui.column();
+        probeProgress.setPadding(ui.dp(20), ui.dp(16), ui.dp(20), ui.dp(16));
+        probeProgress.setBackground(ui.background(0xe01c2732, 14));
+        probeLabel = ui.label("回線診断中…", 14, UiKit.TEXT);
+        probeLabel.setGravity(Gravity.CENTER_HORIZONTAL);
+        probeProgress.addView(probeLabel);
+        probeBar = new ProgressBar(activity, null, android.R.attr.progressBarStyleHorizontal);
+        probeBar.setMax(100);
+        probeBar.setProgress(0);
+        var barParams = new LinearLayout.LayoutParams(ui.dp(240), -2);
+        barParams.topMargin = ui.dp(10);
+        probeBar.setLayoutParams(barParams);
+        probeProgress.addView(probeBar);
+        probeProgress.setVisibility(View.GONE);
+        var probeParams = new FrameLayout.LayoutParams(-2, -2, Gravity.CENTER);
+        container.addView(probeProgress, probeParams);
     }
 
     View view() { return container; }
@@ -166,19 +204,22 @@ final class PlaybackOverlayController {
     TouchInput touch() { return touch; }
     boolean isHudVisible() { return hudVisible; }
     boolean isMiniStatsEnabled() { return miniStatsEnabled; }
+    boolean isModeBadgeEnabled() { return modeBadgeEnabled; }
 
     void enterPlayback(int requestedFps, boolean maxRefreshRate, String statusText) {
         inPlayback = true;
         streamReady = false;
         mouseLayer = MouseMapping.Layer.NORMAL;
         streamWidth = streamHeight = 0;
-        setPreferredRefreshRate(maxRefreshRate ? maxDisplayRefreshRate(requestedFps) : requestedFps);
+        setPreferredRefreshRate(maxRefreshRate ? maxDisplayRefreshRate(requestedFps)
+                : playbackRefreshRate(requestedFps));
         streamState.setText(statusText);
         miniStats.setText("");
         miniStats.setVisibility(View.GONE);
         playbackToast.setVisibility(View.GONE);
         switchMonitorButton.setVisibility(View.GONE);
         container.setVisibility(View.VISIBLE);
+        updateGestureExclusion();
         setHudVisible(true);
         fitPicture();
         immersive(true);
@@ -204,16 +245,79 @@ final class PlaybackOverlayController {
         setHudVisible(true);
     }
 
+    private void requestPin() {
+        if (!inPlayback) return;
+        ActivityManager tasks = activity.getSystemService(ActivityManager.class);
+        if (tasks.getLockTaskModeState() != ActivityManager.LOCK_TASK_MODE_NONE) {
+            refreshPinState();
+            return;
+        }
+        // Never enter managed kiosk mode, which bypasses user confirmation.
+        if (activity.getSystemService(android.app.admin.DevicePolicyManager.class)
+                .isLockTaskPermitted(activity.getPackageName())) {
+            showToast("この端末では通常の画面固定を利用できません");
+            return;
+        }
+        try {
+            pinRequested = true;
+            activity.startLockTask();
+            resetHudAutoHide();
+        } catch (IllegalStateException | SecurityException error) {
+            pinRequested = false;
+            showToast("画面固定を開始できませんでした");
+        }
+    }
+
+    void onPlaybackFocus() {
+        immersive(true);
+        // System UI confirms pinning asynchronously, after the prompt closes.
+        handler.removeCallbacks(checkPin);
+        handler.postDelayed(checkPin, 500);
+    }
+
+    private void refreshPinState() {
+        int mode = activity.getSystemService(ActivityManager.class).getLockTaskModeState();
+        boolean pinned = mode == ActivityManager.LOCK_TASK_MODE_PINNED;
+        pinnedByPlayback = pinned && (pinnedByPlayback || pinRequested);
+        if (activity.hasWindowFocus()) pinRequested = false;
+        pinButton.setText(pinned ? "固定中" : "画面固定");
+        pinButton.setEnabled(mode == ActivityManager.LOCK_TASK_MODE_NONE);
+    }
+
+    private void updateGestureExclusion() {
+        if (Build.VERSION.SDK_INT < 29) return;
+        int width = container.getWidth(), height = container.getHeight();
+        if (!inPlayback || width == 0 || height == 0) {
+            container.setSystemGestureExclusionRects(java.util.Collections.emptyList());
+            return;
+        }
+        // Reserve the sides for remote touch input. Home remains system-owned.
+        int edge = Math.min(ui.dp(48), width / 2);
+        container.setSystemGestureExclusionRects(java.util.Arrays.asList(
+                new Rect(0, 0, edge, height), new Rect(width - edge, 0, width, height)));
+    }
+
     void exitPlayback() {
+        handler.removeCallbacks(checkPin);
+        refreshPinState();
+        if (pinnedByPlayback) {
+            try { activity.stopLockTask(); }
+            catch (IllegalStateException | SecurityException error) {
+                android.util.Log.w("PocketFitStream", "Could not release screen pinning", error);
+            }
+        }
+        pinnedByPlayback = pinRequested = false;
         handler.removeCallbacks(hideHudTask);
         handler.removeCallbacks(hideToastTask);
         inPlayback = false;
+        updateGestureExclusion();
         streamReady = false;
         mouseLayer = MouseMapping.Layer.NORMAL;
         setPreferredRefreshRate(0f);
         touch.stream(null);
         playbackOverlay.animate().cancel();
         playbackToast.animate().cancel();
+        probeProgress.setVisibility(View.GONE);
         container.setVisibility(View.GONE);
         hudHandle.setVisibility(View.GONE);
         miniStats.setVisibility(View.GONE);
@@ -225,6 +329,19 @@ final class PlaybackOverlayController {
     void setStreamStatus(String text) {
         streamState.setText(text);
         if (!streamReady) setHudVisible(true);
+    }
+
+    void showProbeProgress() {
+        probeBar.setProgress(0);
+        probeProgress.setVisibility(View.VISIBLE);
+    }
+
+    void setProbeProgress(int percent) {
+        probeBar.setProgress(Math.max(0, Math.min(100, percent)));
+    }
+
+    void hideProbeProgress() {
+        probeProgress.setVisibility(View.GONE);
     }
 
     void setStreamStats(String full, String compact) {
@@ -253,7 +370,14 @@ final class PlaybackOverlayController {
         updateOverlaysVisibility();
     }
 
+    void setModeBadgeEnabled(boolean enabled) {
+        modeBadgeEnabled = enabled;
+        modeBadgeButton.setText(enabled ? "モード表示:ON" : "モード表示:OFF");
+        updateModeBadge();
+    }
+
     void setHudVisible(boolean visible) {
+        if (visible) refreshPinState();
         handler.removeCallbacks(hideHudTask);
         hudVisible = visible;
         if (visible) {
@@ -318,7 +442,7 @@ final class PlaybackOverlayController {
     }
 
     void updateModeBadge() {
-        boolean show = inPlayback && !hudVisible;
+        boolean show = inPlayback && !hudVisible && modeBadgeEnabled;
         if (!show) {
             modeBadge.setVisibility(View.GONE);
             return;
@@ -347,6 +471,18 @@ final class PlaybackOverlayController {
             params.height = h;
             picture.setLayoutParams(params);
         }
+    }
+
+    private float playbackRefreshRate(int fps) {
+        // Keep an already active 120 Hz mode for 60 fps. Forcing 60 Hz
+        // makes late arrivals wait another full display interval.
+        if (fps == 60 && Build.VERSION.SDK_INT >= 30) {
+            Display display = activity.getDisplay();
+            if (display != null && Math.abs(display.getMode().getRefreshRate() - 120f) < 0.1f) {
+                return 120f;
+            }
+        }
+        return fps;
     }
 
     @SuppressWarnings("deprecation")

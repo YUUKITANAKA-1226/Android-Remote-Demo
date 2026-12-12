@@ -43,6 +43,12 @@ public sealed record ServiceSettings
     public static readonly TuningRange MinButtonHoldMsRange = new(0, 100, 20);
     public static readonly TuningRange AbrMinMbpsRange = new(1, 20, 6);
     public static readonly TuningRange AbrRecoveryDelayMsRange = new(1_000, 60_000, 10_000);
+    // Test hook: simulate a lossy network by dropping this % of outgoing UDP media packets.
+    public static readonly TuningRange UdpDropPercentRange = new(0, 50, 0);
+    // Test hook: cap the UDP media send rate (step 6 bandwidth-limited
+    // testing) so the adaptive tier can be exercised under a narrow pipe.
+    // 0 = no limit. Useful test range is roughly 1,000–20,000 kbps.
+    public static readonly TuningRange UdpBandwidthLimitKbpsRange = new(0, 50_000, 0);
 
     [JsonPropertyName("keyframe_throttle_ms"), JsonConverter(typeof(TuningIntegerConverter))]
     public int? KeyframeThrottleMs { get; init; } = KeyframeThrottleMsRange.Default;
@@ -72,6 +78,18 @@ public sealed record ServiceSettings
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? NvencEventCapture { get; init; }
 
+    [JsonPropertyName("udp_per_packet_pacing"), JsonConverter(typeof(TuningBooleanConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public bool? UdpPerPacketPacing { get; init; }
+
+    [JsonPropertyName("udp_drop_percent"), JsonConverter(typeof(TuningIntegerConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? UdpDropPercent { get; init; }
+
+    [JsonPropertyName("udp_bandwidth_limit_kbps"), JsonConverter(typeof(TuningIntegerConverter))]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public int? UdpBandwidthLimitKbps { get; init; }
+
     [JsonPropertyName("viiper_defer_release"), JsonConverter(typeof(TuningBooleanConverter))]
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? ViiperDeferRelease { get; init; }
@@ -85,7 +103,9 @@ public sealed record ServiceSettings
         UdpPaceThresholdShards = UdpPaceThresholdShardsRange.Clamp(UdpPaceThresholdShards),
         MinButtonHoldMs = MinButtonHoldMsRange.Clamp(MinButtonHoldMs),
         AbrMinMbps = AbrMinMbpsRange.Clamp(AbrMinMbps),
-        AbrRecoveryDelayMs = AbrRecoveryDelayMsRange.Clamp(AbrRecoveryDelayMs)
+        AbrRecoveryDelayMs = AbrRecoveryDelayMsRange.Clamp(AbrRecoveryDelayMs),
+        UdpDropPercent = UdpDropPercentRange.Clamp(UdpDropPercent),
+        UdpBandwidthLimitKbps = UdpBandwidthLimitKbpsRange.Clamp(UdpBandwidthLimitKbps)
     };
 
     internal GamepadTiming ResolveGamepadTiming() => new(

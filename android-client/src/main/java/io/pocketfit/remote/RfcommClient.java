@@ -59,6 +59,9 @@ final class RfcommClient implements AutoCloseable {
 
     private boolean connectSession(int version) throws IOException {
         Thread sender = null;
+        // Secure socket on purpose (Issue #34): it bonds on connect when unbonded,
+        // so no manual pairing setup in Settings is needed. The host listener also
+        // requires authentication, so the link is authenticated/encrypted.
         try (var peer = device.createRfcommSocketToServiceRecord(SERVICE)) {
             socket = peer;
             if (closed) return true;
@@ -109,6 +112,7 @@ final class RfcommClient implements AutoCloseable {
             }
             return true;
         } finally {
+            Log.i("PocketFitInput", "RFCOMM " + controls.waitSummary());
             connected = false;
             if (onRumble != null) onRumble.accept(0, 0);
             synchronized (controls) { controls.notifyAll(); }
@@ -147,29 +151,9 @@ final class RfcommClient implements AutoCloseable {
     }
 
     private void send(OutputStream output) {
-        long nextPing = 0;
         try {
-            while (!closed && connected) {
-                long now = SystemClock.elapsedRealtime();
-                if (now >= nextPing) {
-                    output.write(frame(PING, new byte[0]));
-                    output.flush();
-                    nextPing = now + 500;
-                }
-                byte[] report;
-                synchronized (controls) {
-                    report = controls.poll();
-                    if (report == null && !closed && connected) {
-                        long waitMs = Math.max(1, nextPing - SystemClock.elapsedRealtime());
-                        controls.wait(waitMs);
-                        report = controls.poll();
-                    }
-                }
-                if (report != null) {
-                    output.write(report);
-                    output.flush();
-                }
-            }
+            ControlSender.run(controls, controls::poll, () -> !closed && connected, output,
+                    SystemClock::elapsedRealtime, 500, now -> frame(PING, new byte[0]));
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         } catch (IOException ignored) { close(); }

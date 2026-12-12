@@ -1,0 +1,143 @@
+using System.Diagnostics;
+using System.Net;
+using System.Net.Sockets;
+using System.Reflection;
+using PocketFit.Hosting;
+
+static void Check(bool ok, string reason)
+{
+    if (!ok) throw new Exception(reason);
+}
+
+static string ReadyText(VideoCodec codec, params string[] features) =>
+    System.Text.Encoding.UTF8.GetString(Wire.EncodeReady((1920, 1080), 48000, 2, 60,
+        2, 1, codec, features, "02:00:00:00:00:01"));
+
+const string readyBase = "1920\n1080\n48000\n2\n60\n2\n1";
+Check(ReadyText(VideoCodec.H264) == readyBase, "legacy H264 READY");
+Check(ReadyText(VideoCodec.Hevc) == readyBase + "\nhevc", "codec-only READY");
+Check(ReadyText(VideoCodec.Av1, "abr", "opus", "opus5") ==
+    readyBase + "\nav1\nabr+opus+opus5\nbtaddr=02:00:00:00:00:01", "READY feature and Bluetooth fields");
+await using (var audio = new SessionAudio(false, true, true, false, null, _ => { }))
+{
+    var features = new List<string> { "abr" };
+    audio.AppendReadyFeatures(features);
+    Check(features.SequenceEqual(["abr"]) && !audio.TrySendUdp(new byte[1]), "unavailable audio fallback");
+}
+
+foreach (string method in new[] { "HSYNC", "HSYNC2" })
+{
+    var hello = StreamHello.Parse(Wire.Hello, System.Text.Encoding.UTF8.GetBytes($"PFR2\nclient\n{method}\n-\nkey"));
+    Check(hello?.Method == LoginMethod.HotspotSync, "sync negotiation");
+    foreach (string? mode in new string?[] { null, "wpa2", "wpa3", "transition" })
+    {
+        var response = System.Text.Encoding.UTF8.GetString(hello!.HotspotResponse("ssid", "pass", mode));
+        var suffix = method == "HSYNC2" && mode != null ? "\n" + mode : "";
+        Check(response == "ssid\npass" + suffix, "hotspot response compatibility");
+    }
+}
+Console.WriteLine("Hotspot credential negotiation passed");
+
+var tiers = new AdaptiveTier(1440, 90, 1440, 90, 30);
+var rate = new AdaptiveVideoRate(30, 6, 10000);
+long now = 0;
+void Sample(bool blocked, int loss)
+{
+    now += 2000;
+    int fps = tiers.Current.Fps;
+    rate.Update(now, fps, fps, 5, fps, blocked, 1.8, loss);
+    if (tiers.Update(now, fps, fps, 5, fps, blocked, loss) != null)
+    {
+        rate.SetMaximum(tiers.CurrentBitrateCeiling());
+        Console.WriteLine($"{now/1000}s {tiers.Current} {rate.Target} Mbps");
+        Check(rate.Target <= tiers.CurrentBitrateCeiling(), "tier ceiling exceeded");
+    }
+}
+for (int i = 0; i < 18; i++) Sample(true, 0);
+Check(tiers.Current.Height == 480 && rate.Target == 1, "floor");
+for (int i = 0; i < 14; i++) Sample(false, 0);
+Check(tiers.Current.Height == 480, "premature recovery");
+Sample(false, 0);
+Check(tiers.Current.Height == 540, "missing recovery");
+Sample(true, 0);
+Sample(true, 0);
+Check(rate.Target == 1, "congestion increased rate");
+rate.SetMaximum(10);
+for (int i = 0; i < 10; i++) rate.Update(now += 2000, 30, 30, 5, 30, false, 1, 25);
+Check(rate.Target == 1, "loss allowed probe");
+for (int i = 0; i < 5; i++) rate.Update(now += 2000, 30, 30, 5, 30, false, 1);
+Check(rate.Target == 2, "legacy feedback stalled");
+
+// Use ephemeral ports so a running worker can keep its production socket.
+using var sink = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));
+var endpoint = (IPEndPoint)sink.Client.LocalEndPoint!;
+using var socket = new UdpClient(0);
+const BindingFlags flags = BindingFlags.Instance | BindingFlags.NonPublic;
+var type = typeof(UdpMediaSession);
+using var session = (UdpMediaSession)type.GetConstructors(flags).Single().Invoke(
+    [socket, 0, new byte[8], System.Security.Cryptography.RandomNumberGenerator.GetBytes(32),
+     IPAddress.Loopback, null, (Action<string>)Console.WriteLine, new ServiceSettings { UdpDropPercent = 5 }, false]);
+var send = type.GetMethod("SendEncryptedLocked", flags)!;
+foreach (int limit in new[] { 5000, 2000, 0 })
+{
+    session.SetBandwidthLimit(limit);
+    var timer = Stopwatch.StartNew();
+    for (int i = 0; i < 200; i++)
+        Check((bool)send.Invoke(session, [endpoint, endpoint, 968, false, false, true])!, "send failed");
+    double elapsed = timer.Elapsed.TotalSeconds;
+    double expected = limit == 0 ? 0 : 3200.0 / limit - 0.25;
+    Console.WriteLine($"{limit} kbps: {elapsed:F3}s expected {expected:F3}s");
+    Check(elapsed >= expected - 0.01 && elapsed < expected + 0.25, "dual path throttle");
+}
+
+long Counter(string name) => (long)type.GetField(name, flags)!.GetValue(session)!;
+Check(Counter("limitedBytesSent") == 800000, "duplicate accounting");
+session.SetBandwidthLimit(50000);
+for (int i = 0; i < 10000; i++)
+    Check((bool)send.Invoke(session, [endpoint, endpoint, 68, true, true, true])!, "fallback send failed");
+long dropped = Counter("droppedPackets");
+Check(dropped > 0 && dropped < 10000, "loss simulator inactive");
+long charged = Counter("limitedBytesSent");
+Check(charged == 800000 + (10000 - dropped) * 100, "drop or fallback charged");
+for (int i = 0; i < 1000; i++)
+    Check((bool)send.Invoke(session, [endpoint, null, 68, false, false, false])!, "probe failed");
+Check(Counter("limitedBytesSent") == charged && Counter("droppedPackets") == dropped, "probe affected");
+
+using var stop = new CancellationTokenSource(TimeSpan.FromSeconds(4));
+using var stalled = new StalledStream();
+var replies = new RfcommResponses();
+var sending = replies.SendAsync(stalled, stop.Token);
+replies.Pong(true);
+await stalled.Started.Task.WaitAsync(stop.Token);
+// While the first PONG is blocked, the receive loop can post more replies.
+replies.Rumble(1, 2);
+replies.Rumble(3, 4);
+replies.Pong(false);
+replies.Pong(null);
+stalled.Resume.SetResult();
+await stalled.Done.Task.WaitAsync(stop.Token);
+stop.Cancel();
+try { await sending; } catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+stalled.Position = 0;
+foreach (var (kind, payload) in new (byte, byte[])[]
+    { (Wire.Pong, [1]), (Wire.Rumble, [3,4]), (Wire.Pong, [0]), (Wire.Pong, []) })
+{
+    var packet = await Wire.Read(stalled, 2, CancellationToken.None);
+    Check(packet.Item1 == kind && packet.Item2.SequenceEqual(payload), "RFCOMM response framing");
+}
+Console.WriteLine("RFCOMM stalled write, rumble and v1-v4 replies passed");
+
+sealed class StalledStream : MemoryStream
+{
+    public readonly TaskCompletionSource Started = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public readonly TaskCompletionSource Resume = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    public readonly TaskCompletionSource Done = new(TaskCreationOptions.RunContinuationsAsynchronously);
+    private int writes;
+    public override async ValueTask WriteAsync(ReadOnlyMemory<byte> data, CancellationToken token = default)
+    {
+        Started.TrySetResult();
+        await Resume.Task.WaitAsync(token);
+        await base.WriteAsync(data, token);
+        if (++writes == 4) Done.TrySetResult();
+    }
+}

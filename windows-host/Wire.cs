@@ -1,12 +1,40 @@
 using System.Buffers;
 using System.Buffers.Binary;
+using System.Text;
+using PocketFit.Hosting;
 
 internal static class Wire
 {
     public const byte Hello = 1, Ready = 2, Error = 3, Video = 4, Audio = 5, Pointer = 6, Ping = 7, Pong = 8, Gamepad = 9;
     public const byte Challenge = 10, Proof = 11, PairingRequired = 12, Paired = 13, Keyboard = 14;
     public const byte NetworkFeedback = 15, VideoRate = 16, Rumble = 17, KeyframeRequest = 18, HotspotConfig = 19;
+    public const byte ProbeRequest = 24, ProbeStart = 25, ProbeEnd = 26;
+    public const byte RetransmitRequest = 27;
+    // VideoFormat: the host changed the video format mid-session (dynamic FPS /
+    // dynamic resolution). Payload: width(2B BE) + height(2B BE) + fps(1B) +
+    // bitrateMbps(2B BE). Sent on the TCP control channel before the new
+    // format's first keyframe, so the client can adapt its expectations.
+    public const byte VideoFormat = 28;
     public const int MaxFrame = 4 * 1024 * 1024;
+
+    public static byte[] EncodeReady((int Width, int Height) size, int audioRate, int channels,
+        int fps, int monitorCount, int activeMonitorIndex, VideoCodec videoCodec,
+        IReadOnlyList<string> readyFeatures, string? bluetoothAddress)
+    {
+        string mediaSettings = $"{size.Width}\n{size.Height}\n{audioRate}\n{channels}\n{fps}\n{monitorCount}\n{activeMonitorIndex}";
+        if (videoCodec != VideoCodec.H264 || readyFeatures.Count > 0)
+        {
+            mediaSettings += $"\n{videoCodec.ToWireToken()}";
+            if (readyFeatures.Count > 0) mediaSettings += "\n" + string.Join('+', readyFeatures);
+            // Issue #34: host BT address on its own trailing line (field 9). Old
+            // clients only read fields[0..8], so they ignore it; new clients use
+            // it to connect RFCOMM directly with getRemoteDevice. Only appended
+            // when the feature line exists, so the field positions never shift.
+            if (readyFeatures.Count > 0 && bluetoothAddress != null)
+                mediaSettings += $"\nbtaddr={bluetoothAddress}";
+        }
+        return Encoding.UTF8.GetBytes(mediaSettings);
+    }
 
     public static async Task<(byte Kind, byte[] Payload)> Read(Stream stream, int limit, CancellationToken token)
     {

@@ -26,7 +26,7 @@ final class StreamMedia implements AutoCloseable {
         byte[] data = new byte[INITIAL_SLOT_BYTES];
         int length;
         long generation;
-        long enqueuedAtNs;
+        long enqueuedAtNs, frameId, firstPacketMs;
     }
 
     static String codecName(int codec) {
@@ -39,8 +39,17 @@ final class StreamMedia implements AutoCloseable {
                 : MediaFormat.MIMETYPE_VIDEO_AVC;
     }
 
-    private final int width, height, fps, codec;
-    private final Surface surface;
+    // Current video size (mutable: dynamic resolution changes it mid-session).
+    private volatile int width, height;
+    private final int codec;
+    private volatile int fps;
+    private final Surface displaySurface;
+    private volatile Surface surface;
+    private GlVideoRenderer glRenderer;
+    // Session-start size: the auto-FSR trigger compares the new resolution
+    // against this, not against the ceiling.
+    private final int sessionWidth, sessionHeight;
+    private volatile boolean autoFsr;
     private final MediaCodec.BufferInfo output = new MediaCodec.BufferInfo();
     private final StreamAudio audio;
     private final StreamStats stats;
@@ -52,8 +61,12 @@ final class StreamMedia implements AutoCloseable {
     private final Object queueLock = new Object();
     private final Object decoderLock = new Object();
     private final RemotePrefs.StreamTuning tuning;
-    private final long decodeRetryDeadlineNs;
+    private volatile long decodeRetryDeadlineNs;
     private final int videoQueueCapacity;
+    // Decoder setup and encoder restarts can deliver several dependent
+    // pictures together. Keep the normal low-latency limit outside that burst.
+    private volatile long restartWindowEndNs = SystemClock.elapsedRealtimeNanos() + 1_000_000_000L;
+    private long burstAdmissions;
     private final int videoPoolCapacity;
     private final ArrayDeque<FrameSlot> pendingFrames;
     private final ArrayDeque<FrameSlot> freeSlots;
@@ -64,7 +77,16 @@ final class StreamMedia implements AutoCloseable {
     private volatile IOException feedFailure;
     private volatile boolean needKey = true;
     private volatile boolean closed;
-    private long lossGeneration;
+    // Dynamic resolution (step 3): a VideoFormat notice with a new size
+    // schedules decoder + renderer recreation on the feed thread (under
+    // decoderLock). The notice arrives before the new format's first
+    // keyframe, which carries the new SPS and restarts the decoder.
+    private boolean formatChangePending;
+    private int pendingWidth, pendingHeight;
+    private volatile long lossGeneration;
+    private final FrameTiming timing = new FrameTiming();
+    private final boolean traceFrames = Log.isLoggable(StreamStats.WIFI_DIAGNOSTICS, Log.DEBUG);
+    private long tcpFrameId, expiredOutputs, supersededOutputs;
     private long appliedGeneration;
     private long lastTime;
     private long queuedPictures;
@@ -82,7 +104,29 @@ final class StreamMedia implements AutoCloseable {
         this.height = height;
         this.fps = fps;
         this.codec = codec;
-        this.surface = surface;
+        this.sessionWidth = width;
+        this.sessionHeight = height;
+        this.displaySurface = surface;
+        // Step 4 (FSR integration): when a GL upscale mode is set, the
+        // decoder renders into the renderer's input surface and the renderer
+        // draws to the display surface with a quality upscale. If GL init
+        // fails, fall back to the direct display path.
+        // Interpolation is independent of the upscale mode, so the renderer is
+        // also needed when interpolation is on even with a direct (mode 0) upscale.
+        GlVideoRenderer renderer = null;
+        Surface decoderSurface = surface;
+        if (tuning.glUpscaleMode() != GlVideoRenderer.MODE_DIRECT || tuning.useInterpolation()) {
+            try {
+                renderer = new GlVideoRenderer(surface, width, height, tuning.glUpscaleMode(), tuning.useInterpolation(), timing);
+                decoderSurface = renderer.inputSurface();
+            } catch (RuntimeException e) {
+                Log.w("PocketFitStream", "GL renderer failed, falling back to direct display", e);
+                renderer = null;
+                decoderSurface = surface;
+            }
+        }
+        this.glRenderer = renderer;
+        this.surface = decoderSurface;
         this.explicitDecoderName = explicitDecoderName;
         this.onKeyframeNeeded = onKeyframeNeeded;
         this.onFatalError = onFatalError;
@@ -134,6 +178,11 @@ final class StreamMedia implements AutoCloseable {
     }
 
     private void signalLoss(boolean requestKeyframe) {
+        invalidateQueuedPictures();
+        if (requestKeyframe && onKeyframeNeeded != null) onKeyframeNeeded.run();
+    }
+
+    private void invalidateQueuedPictures() {
         synchronized (queueLock) {
             lossGeneration++;
             while (!pendingFrames.isEmpty()) {
@@ -142,7 +191,6 @@ final class StreamMedia implements AutoCloseable {
             }
             queueLock.notifyAll();
         }
-        if (requestKeyframe && onKeyframeNeeded != null) onKeyframeNeeded.run();
     }
 
     private void returnSlotLocked(FrameSlot slot) {
@@ -150,10 +198,106 @@ final class StreamMedia implements AutoCloseable {
     }
 
     void noteAbrRateChange() {
+        restartWindowEndNs = SystemClock.elapsedRealtimeNanos() + 1_000_000_000L;
         stats.recordAbrChange();
     }
 
+    // Dynamic FPS (step 2) and dynamic resolution (step 3): the host
+    // changed the video format mid-session. A frame-rate change alone needs
+    // no decoder recreation — MediaCodec decodes frames as they arrive
+    // regardless of the configured rate; only the expected rate, the surface
+    // refresh hint, and the decode-retry deadline follow the new value.
+    // A resolution change recreates the decoder (and the GL renderer, whose
+    // FBOs are sized to the input resolution) on the feed thread, before
+    // the new format's first keyframe is decoded. Queued old-format frames
+    // are dropped; the display keeps showing the last frame until the new
+    // keyframe arrives, so the screen never goes black.
+    void noteFormatChange(int width, int height, int fps, int bitrateMbps) {
+        if (width < 320 || height < 240 || fps < 1 || fps > 240) return;
+        restartWindowEndNs = SystemClock.elapsedRealtimeNanos() + 1_000_000_000L;
+        this.fps = fps;
+        decodeRetryDeadlineNs = (long) (1_000_000_000L * tuning.decodeRetryDeadlineFrames() / fps);
+        stats.setFps(fps);
+        if (Build.VERSION.SDK_INT >= 30 && !tuning.maxRefreshRate()) {
+            try { displaySurface.setFrameRate(glRenderer != null && tuning.useInterpolation() && fps == 30 ? 60 : fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE); }
+            catch (RuntimeException ignored) { }
+        }
+        Log.i("PocketFitStream", "Video format changed: " + width + "x" + height + " @" + fps
+                + " fps, " + bitrateMbps + " Mbps");
+        if (width == this.width && height == this.height) return;
+        synchronized (decoderLock) {
+            pendingWidth = width;
+            pendingHeight = height;
+            formatChangePending = true;
+        }
+        // Drop queued old-format frames; the new keyframe restarts decoding.
+        invalidateQueuedPictures();
+        needKey = true;
+    }
+
+    // Runs on the feed thread under decoderLock, before the next picture is
+    // decoded. Stops the render thread, releases the decoder and the GL
+    // renderer, then rebuilds the renderer for the new input size (auto-
+    // enabling FSR 1 when the resolution dropped and no upscale mode was
+    // set) and leaves the decoder to be restarted by the next keyframe's SPS.
+    private void applyFormatChangeLocked() {
+        int newWidth = pendingWidth, newHeight = pendingHeight;
+        formatChangePending = false;
+        if (renderer != null) {
+            renderer.interrupt();
+            try { renderer.join(100); }
+            catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
+            renderer = null;
+        }
+        if (decoder != null) {
+            try { decoder.release(); }
+            catch (RuntimeException ignored) { }
+            decoder = null;
+        }
+        if (glRenderer != null) {
+            glRenderer.release();
+            glRenderer = null;
+        }
+        width = newWidth;
+        height = newHeight;
+        stats.setResolution(newWidth, newHeight);
+        // Step 4: the picture is now smaller than the display, so route it
+        // through the existing FSR 1 upscale (720p -> 1080p was verified on
+        // device as sharper than bicubic/SGSR). Only auto-enables when the
+        // user did not pick an upscale mode; a user choice is kept. Once
+        // auto-enabled it stays on for the session (FSR 1 at 1:1 on recovery
+        // is near-passthrough, and it avoids flapping renderers).
+        int mode = autoFsr ? GlVideoRenderer.MODE_FSR1 : tuning.glUpscaleMode();
+        if (mode == GlVideoRenderer.MODE_DIRECT
+                && (newWidth < sessionWidth || newHeight < sessionHeight)) {
+            mode = GlVideoRenderer.MODE_FSR1;
+            autoFsr = true;
+            Log.i("PocketFitStream", "Resolution dropped to " + newWidth + "x" + newHeight
+                    + "; auto-enabling FSR 1 upscale for the session");
+        }
+        Surface decoderSurface = displaySurface;
+        // Interpolation is independent of the upscale mode: recreate the
+        // renderer when it is on even with a direct (mode 0) upscale, or a
+        // format change would silently drop interpolation mid-session.
+        if (mode != GlVideoRenderer.MODE_DIRECT || tuning.useInterpolation()) {
+            try {
+                glRenderer = new GlVideoRenderer(displaySurface, newWidth, newHeight, mode, tuning.useInterpolation(), timing);
+                decoderSurface = glRenderer.inputSurface();
+            } catch (RuntimeException e) {
+                Log.w("PocketFitStream", "GL renderer failed on format change, falling back to direct display", e);
+                glRenderer = null;
+                decoderSurface = displaySurface;
+            }
+        }
+        surface = decoderSurface;
+        needKey = true;
+    }
+
     boolean video(byte[] packet, int length) throws IOException {
+        return video(packet, length, ++tcpFrameId, SystemClock.elapsedRealtime());
+    }
+
+    boolean video(byte[] packet, int length, long frameId, long firstPacketMs) throws IOException {
         boolean requestKeyframe = false;
         boolean accepted;
         synchronized (ingestLock) {
@@ -182,7 +326,7 @@ final class StreamMedia implements AutoCloseable {
                 accepted = false;
             } else {
                 if (length < 2 || length > Wire.MAX_FRAME_BYTES) throw new IOException("不正な映像フレームです");
-                accepted = enqueuePicture(packet, length);
+                accepted = enqueuePicture(packet, length, frameId, firstPacketMs);
                 if (!accepted) requestKeyframe = true;
             }
         }
@@ -190,10 +334,18 @@ final class StreamMedia implements AutoCloseable {
         return accepted;
     }
 
-    private boolean enqueuePicture(byte[] packet, int length) {
+    private boolean enqueuePicture(byte[] packet, int length, long frameId, long firstPacketMs) {
         synchronized (queueLock) {
             if (closed) return false;
-            if (pendingFrames.size() >= videoQueueCapacity) {
+            boolean full = pendingFrames.size() >= videoQueueCapacity;
+            if (full && pendingFrames.size() < 8) {
+                long now = SystemClock.elapsedRealtimeNanos();
+                if (now < restartWindowEndNs && now - pendingFrames.getFirst().enqueuedAtNs < 80_000_000L) {
+                    full = false;
+                    burstAdmissions++;
+                }
+            }
+            if (full) {
                 queueOverflows++;
                 lossGeneration++;
                 while (!pendingFrames.isEmpty()) {
@@ -215,6 +367,8 @@ final class StreamMedia implements AutoCloseable {
             System.arraycopy(packet, 0, slot.data, 0, length);
             slot.length = length;
             slot.generation = lossGeneration;
+            slot.frameId = frameId;
+            slot.firstPacketMs = firstPacketMs;
             slot.enqueuedAtNs = SystemClock.elapsedRealtimeNanos();
             pendingFrames.addLast(slot);
             queuedPictures++;
@@ -234,6 +388,13 @@ final class StreamMedia implements AutoCloseable {
         try { Process.setThreadPriority(Process.THREAD_PRIORITY_URGENT_DISPLAY); }
         catch (SecurityException | IllegalArgumentException ignored) { }
         try {
+            // AV1 needs no out-of-band parameter sets. Overlap startup with
+            // transport setup so the first burst retains its reference frames.
+            if (codec == CODEC_AV1) {
+                synchronized (decoderLock) {
+                    if (!closed && !formatChangePending) startDecoder(null, null, null);
+                }
+            }
             while (!closed) {
                 FrameSlot slot;
                 long currentGen;
@@ -259,6 +420,7 @@ final class StreamMedia implements AutoCloseable {
                     if (waitUs > maxQueueWaitUs) maxQueueWaitUs = waitUs;
                     synchronized (decoderLock) {
                         if (closed) break;
+                        if (formatChangePending) applyFormatChangeLocked();
                         decodePicture(slot);
                     }
                 } finally {
@@ -373,6 +535,9 @@ final class StreamMedia implements AutoCloseable {
         buffer.put(packet, 0, length);
         long timestamp = Math.max(lastTime + 1, SystemClock.elapsedRealtimeNanos() / 1_000);
         lastTime = timestamp;
+        timing.add(new FrameTiming.Frame(slot.frameId, timestamp, slot.firstPacketMs, slot.enqueuedAtNs, slot.generation));
+        if (traceFrames) Log.d(StreamStats.WIFI_DIAGNOSTICS, timestamp / 1000 + ",decoder_in," + slot.frameId
+                + "," + timestamp + "," + (timestamp - slot.enqueuedAtNs / 1000) + "," + key);
         decoder.queueInputBuffer(index, 0, length, timestamp, key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
         needKey = false;
     }
@@ -416,6 +581,12 @@ final class StreamMedia implements AutoCloseable {
         }
         format.setInteger(MediaFormat.KEY_FRAME_RATE, fps);
         format.setInteger(MediaFormat.KEY_MAX_INPUT_SIZE, Math.max(512 * 1024, width * height));
+        // Adaptive playback (design 5.7): declare the largest size the
+        // decoder may see mid-session (session-start size, at least the
+        // 1080p display) so an in-band SPS change to a recovered resolution
+        // is tolerated even if recreation is racing it.
+        format.setInteger(MediaFormat.KEY_MAX_WIDTH, Math.max(1920, sessionWidth));
+        format.setInteger(MediaFormat.KEY_MAX_HEIGHT, Math.max(1080, sessionHeight));
         if (Build.VERSION.SDK_INT >= 30) format.setInteger(MediaFormat.KEY_LOW_LATENCY, 1);
         return format;
     }
@@ -441,7 +612,7 @@ final class StreamMedia implements AutoCloseable {
             decoder.configure(decoderFormat(vps, sps, pps), surface, null, 0);
         }
         if (Build.VERSION.SDK_INT >= 30 && !tuning.maxRefreshRate()) {
-            try { surface.setFrameRate(fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE); }
+            try { displaySurface.setFrameRate(glRenderer != null && tuning.useInterpolation() && fps == 30 ? 60 : fps, Surface.FRAME_RATE_COMPATIBILITY_FIXED_SOURCE); }
             catch (RuntimeException ignored) { }
         }
         decoder.start();
@@ -460,12 +631,27 @@ final class StreamMedia implements AutoCloseable {
                 long timestamp = output.presentationTimeUs;
                 int next;
                 while ((next = decoder.dequeueOutputBuffer(output, 0)) >= 0) {
+                    supersededOutputs++;
                     decoder.releaseOutputBuffer(latest, false);
                     stats.recordDropped();
                     latest = next;
                     timestamp = output.presentationTimeUs;
                 }
-                long decUs = Math.max(0, SystemClock.elapsedRealtimeNanos() / 1_000 - timestamp);
+                long nowNs = SystemClock.elapsedRealtimeNanos();
+                long decUs = Math.max(0, nowNs / 1_000 - timestamp);
+                var frame = timing.find(timestamp);
+                // Decode references normally, but keep the last good image on
+                // screen instead of playing stale or pre-loss output in a burst.
+                boolean obsolete = frame != null && (frame.generation() != lossGeneration || frame.expired(nowNs));
+                if (traceFrames && frame != null) Log.d(StreamStats.WIFI_DIAGNOSTICS, nowNs / 1_000_000
+                        + (obsolete ? ",hold," : ",decoder_out,") + frame.id() + "," + decUs
+                        + "," + (nowNs / 1_000_000 - frame.firstPacketMs()));
+                if (obsolete) {
+                    decoder.releaseOutputBuffer(latest, false);
+                    expiredOutputs++;
+                    stats.recordDropped();
+                    continue;
+                }
                 decoder.releaseOutputBuffer(latest, true);
                 stats.recordRenderedFrame(decUs, SystemClock.elapsedRealtime(), needKey);
             }
@@ -508,6 +694,7 @@ final class StreamMedia implements AutoCloseable {
 
     @Override public void close() {
         closed = true;
+        if (glRenderer != null) glRenderer.release();
         synchronized (queueLock) {
             while (!pendingFrames.isEmpty()) returnSlotLocked(pendingFrames.removeFirst());
             queueLock.notifyAll();
@@ -529,11 +716,12 @@ final class StreamMedia implements AutoCloseable {
                 if (audio != null) audio.close();
             }
         }
+        Log.i("PocketFitStream", "Video correction: held=" + expiredOutputs + ", superseded=" + supersededOutputs);
         if (queuedPictures > 0) {
             Log.i("PocketFitStream", String.format(java.util.Locale.US,
-                    "Video input queue: pictures=%d, maxDepth=%d/%d, overflows=%d, dequeueTimeouts=%d, maxQueueWait=%.2fms, maxDequeue=%.2fms",
+                    "Video input queue: pictures=%d, maxDepth=%d, normalLimit=%d, overflows=%d, dequeueTimeouts=%d, maxQueueWait=%.2fms, maxDequeue=%.2fms, burstAdmissions=%d",
                     queuedPictures, maxQueueDepth, videoQueueCapacity, queueOverflows, dequeueTimeouts,
-                    maxQueueWaitUs / 1000.0, maxDequeueUs / 1000.0));
+                    maxQueueWaitUs / 1000.0, maxDequeueUs / 1000.0, burstAdmissions));
         }
     }
 }

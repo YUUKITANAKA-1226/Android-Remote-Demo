@@ -19,6 +19,7 @@ final class RemotePrefs {
     static final String KEY_RFCOMM_INPUT = "rfcomm_input";
     static final String KEY_PREFER_LAN_INPUT = "prefer_lan_input";
     static final String KEY_MINI_STATS = "mini_stats";
+    static final String KEY_MODE_BADGE = "mode_badge";
     static final String KEY_LAST_PC = "last_pc";
     static final String KEY_HOSTS = "hosts";
     static final String KEY_HEIGHT = "height";
@@ -55,6 +56,7 @@ final class RemotePrefs {
     static final String KEY_AUDIO_BUFFER_MS = "audio_buffer_ms";
     static final String KEY_PREFER_AUDIO_LEGACY = "prefer_audio";
     static final String KEY_RUMBLE = "rumble";
+    static final String KEY_UDP_INPUT = "udp_input";
     static final String KEY_SPEED = "speed";
     static final String KEY_ACCEL = "accel";
     static final String KEY_DEAD = "dead";
@@ -78,7 +80,14 @@ final class RemotePrefs {
         REORDER_GRACE_MS("reorder_grace_ms", -1, 1, 50),
         VIDEO_QUEUE_CAPACITY("video_queue_capacity", 2, 1, 4),
         MAX_REFRESH_RATE("max_refresh_rate", 1, 0, 1),
-        USE_AAUDIO("use_aaudio", 1, 0, 1);
+        USE_AAUDIO("use_aaudio", 1, 0, 1),
+        // GL upscale mode (Issue #35, GlVideoRenderer): 0 = direct display,
+        // 1 = bicubic, 2 = FSR 1, 3 = SGSR 1. Default is direct; the dynamic
+        // resolution path auto-enables FSR 1 for the session when the
+        // resolution drops and this is still direct (step 4).
+        USE_GL_RENDER("use_gl_render", 0, 0, 3),
+        USE_INTERPOLATION("use_interpolation", 0, 0, 1),
+        LARGE_VBV_BUFFER("large_vbv_buffer", 0, 0, 1);
 
         final String key;
         final int defaultValue, min, max;
@@ -129,7 +138,8 @@ final class RemotePrefs {
 
     record StreamTuning(int decodeFirstWaitUs, double decodeRetryDeadlineFrames, int decodeRetryMax,
                         int audioGapWaitMs, int audioMaxForwardPackets, int keyframeThrottleMs,
-                        int reorderGraceMs, int videoQueueCapacity, boolean maxRefreshRate, boolean useAAudio) { }
+                        int reorderGraceMs, int videoQueueCapacity, boolean maxRefreshRate, boolean useAAudio,
+                        int glUpscaleMode, boolean useInterpolation, boolean largeVbvBuffer) { }
 
     StreamTuning streamTuning() {
         var values = effectiveTuningValues();
@@ -143,7 +153,10 @@ final class RemotePrefs {
                 (int) TuningSetting.REORDER_GRACE_MS.read(values),
                 (int) TuningSetting.VIDEO_QUEUE_CAPACITY.read(values),
                 ((int) TuningSetting.MAX_REFRESH_RATE.read(values)) != 0,
-                ((int) TuningSetting.USE_AAUDIO.read(values)) != 0);
+                ((int) TuningSetting.USE_AAUDIO.read(values)) != 0,
+                (int) TuningSetting.USE_GL_RENDER.read(values),
+                ((int) TuningSetting.USE_INTERPOLATION.read(values)) != 0,
+                ((int) TuningSetting.LARGE_VBV_BUFFER.read(values)) != 0);
     }
 
     private final SharedPreferences prefs;
@@ -285,8 +298,12 @@ final class RemotePrefs {
 
     boolean miniStats() { return prefs.getBoolean(KEY_MINI_STATS, false); }
     void setMiniStats(boolean enabled) { prefs.edit().putBoolean(KEY_MINI_STATS, enabled).apply(); }
+    boolean modeBadge() { return prefs.getBoolean(KEY_MODE_BADGE, true); }
+    void setModeBadge(boolean enabled) { prefs.edit().putBoolean(KEY_MODE_BADGE, enabled).apply(); }
 
     boolean rumble() { return prefs.getBoolean(KEY_RUMBLE, false); }
+
+    boolean udpInput() { return prefs.getBoolean(KEY_UDP_INPUT, true); }
 
     String lastPc() { return prefs.getString(KEY_LAST_PC, ""); }
     String fingerprintForHost(String ip) { return Wire.normalizeFingerprint(prefs.getString("pin_for_" + ip, "")); }
@@ -319,11 +336,15 @@ final class RemotePrefs {
     }
 
     record QualityProfile(int height, int fps, int bitrate, int videoCodec,
-                          boolean preferOpus, boolean preferUdp, boolean adaptiveBitrate, int audioBufferMs) { }
+                          boolean preferOpus, boolean preferUdp, boolean adaptiveBitrate, int audioBufferMs) {
+        QualityProfile withQuality(int height, int fps, int bitrate) {
+            return new QualityProfile(height, fps, bitrate, videoCodec, preferOpus, preferUdp, adaptiveBitrate, audioBufferMs);
+        }
+    }
 
-    static QualityProfile recommendedSingleProfile() {
+    static QualityProfile lowLatencyProfile() {
         return new QualityProfile(
-                1080, 60, 20, defaultVideoCodec(),
+                1080, 60, 25, defaultVideoCodec(),
                 true, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
     }
 
@@ -331,28 +352,6 @@ final class RemotePrefs {
         return new QualityProfile(
                 1080, 90, 30, defaultVideoCodec(),
                 true, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
-    }
-
-    static QualityProfile fullWirelessDualProfile() {
-        return new QualityProfile(
-                1080, 60, 20, defaultVideoCodec(),
-                false, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
-    }
-
-    static QualityProfile ultraLowLatencyProfile() {
-        return new QualityProfile(
-                1080, 90, 30, defaultVideoCodec(),
-                false, true, false, StreamAudio.DEFAULT_ULTRA_LOW_MS);
-    }
-
-    static QualityProfile actionGameProfile(boolean dual) {
-        return dual
-                ? new QualityProfile(
-                        1080, 90, 35, defaultVideoCodec(),
-                        false, true, false, StreamAudio.DEFAULT_ACTION_MS)
-                : new QualityProfile(
-                        1080, 60, 25, defaultVideoCodec(),
-                        true, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
     }
 
     private static int defaultVideoCodec() {
@@ -519,16 +518,47 @@ final class RemotePrefs {
 
     StreamClient.Options buildStreamOptions(String ip, String sha, String code,
                                             int wifiMode, boolean onHotspotSelf, String hotspotIp, String effectiveSsid) {
+        return buildStreamOptions(ip, sha, code, wifiMode, onHotspotSelf, hotspotIp, effectiveSsid,
+                StreamClient.PROBE_MODE_OFF, null);
+    }
+
+    StreamClient.Options buildStreamOptions(String ip, String sha, String code,
+                                            int wifiMode, boolean onHotspotSelf, String hotspotIp, String effectiveSsid,
+                                            int probeMode, QualityProfile override) {
         byte[] hash = sha.isEmpty() ? null : Wire.hexBytes(sha);
         boolean registered = !sha.isEmpty() && isRegistered(sha);
         String ssid = (effectiveSsid != null && !effectiveSsid.trim().isEmpty())
                 ? effectiveSsid.trim() : hotspotSsid().trim();
-        var profile = profileForMode(wifiMode);
+        var profile = override != null ? override : profileForMode(wifiMode);
+        // Dynamic FPS ceiling: the user-specified FPS before any diagnosis
+        // override, so the host may step back up to it on recovery. When
+        // there is no override, the ceiling is the session FPS itself.
+        // Dynamic resolution ceiling (step 3): same idea for the height —
+        // the user-specified height before any diagnosis override.
+        int maxFps = override != null ? profileForMode(wifiMode).fps() : profile.fps();
+        int maxHeight = override != null ? profileForMode(wifiMode).height() : profile.height();
         return new StreamClient.Options(
                 ip, sha, hash, code, registered,
                 profile.height(), profile.fps(), profile.bitrate(), monitor(), profile.videoCodec(),
                 profile.adaptiveBitrate(), profile.preferOpus(), profile.preferUdp(), rumble(), preferSubframes(),
                 wifiMode, onHotspotSelf, hotspotIp == null ? "" : hotspotIp.trim(),
-                ssid, hotspotPass(), hotspotWpa3());
+                ssid, hotspotPass(), hotspotWpa3(), probeMode, maxFps, maxHeight);
+    }
+
+    // Last probe result per host, as a compact reference for the next connection.
+    // Past results do not guarantee current line quality.
+    private static final String KEY_PROBE_PREFIX = "probe_result_";
+
+    void saveProbeResult(String hostKey, NetworkProbe.Result result) {
+        if (hostKey == null || hostKey.isEmpty()) return;
+        String value = result.stableBandwidthKbps() + "," + result.avgRttMs() + "," + result.lossPct() + ","
+                + result.jitterMs() + "," + result.quality() + "," + result.height() + ","
+                + result.fps() + "," + result.bitrateMbps() + "," + System.currentTimeMillis();
+        prefs.edit().putString(KEY_PROBE_PREFIX + hostKey, value).apply();
+    }
+
+    String lastProbeResult(String hostKey) {
+        if (hostKey == null || hostKey.isEmpty()) return null;
+        return prefs.getString(KEY_PROBE_PREFIX + hostKey, null);
     }
 }

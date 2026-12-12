@@ -12,6 +12,12 @@ final class Wire {
     static final int POINTER = 6, PING = 7, PONG = 8, GAMEPAD = 9;
     static final int CHALLENGE = 10, PROOF = 11, PAIRING_REQUIRED = 12, PAIRED = 13, KEYBOARD = 14;
     static final int NETWORK_FEEDBACK = 15, VIDEO_RATE = 16, RUMBLE = 17, KEYFRAME_REQUEST = 18, HOTSPOT_CONFIG = 19;
+    static final int PROBE_REQUEST = 24, PROBE_START = 25, PROBE_END = 26;
+    static final int RETRANSMIT_REQUEST = 27;
+    // VideoFormat: the host changed the video format mid-session (dynamic FPS
+    // / dynamic resolution). Payload: width(2B BE) + height(2B BE) + fps(1B) +
+    // bitrateMbps(2B BE). Sent before the new format's first keyframe.
+    static final int VIDEO_FORMAT = 28;
 
     private Wire() { }
 

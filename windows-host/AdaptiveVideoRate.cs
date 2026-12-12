@@ -2,7 +2,7 @@ internal sealed class AdaptiveVideoRate
 {
     private readonly int minimum;
     private readonly int recoveryDelayMs;
-    private readonly int maximum;
+    private int maximum;
     private int target;
     private int baselineRtt = int.MaxValue;
     private int congestedSamples, healthySamples;
@@ -21,16 +21,29 @@ internal sealed class AdaptiveVideoRate
 
     public int Target => Volatile.Read(ref target);
 
+    public int Maximum => Volatile.Read(ref maximum);
+
+    // Re-base the bitrate ceiling (used by dynamic FPS: a lower frame rate
+    // needs a lower ceiling). The current target is clamped to the new
+    // ceiling; the slow-up probe logic then works from there.
+    public void SetMaximum(int max)
+    {
+        // A low-resolution tier can have a ceiling below the configured ABR floor.
+        max = Math.Max(1, max);
+        Volatile.Write(ref maximum, max);
+        if (Volatile.Read(ref target) > max) Volatile.Write(ref target, max);
+    }
+
     // Samples represent two seconds. Lower the rate sooner than raising it.
     public int Update(long now, int fps, double captureFps, int? rttMs, int? arrivalFps,
-        bool sendBlocked, double sentMbps)
+        bool sendBlocked, double sentMbps, int? lostPermille = null)
     {
         if (rttMs is int rtt && !sendBlocked) baselineRtt = Math.Min(baselineRtt, rtt);
         bool captureHealthy = captureFps >= fps * 0.85;
         bool delayGrowing = baselineRtt != int.MaxValue && rttMs >= Math.Max(50, baselineRtt + 30);
         bool congested = sendBlocked || (captureHealthy && delayGrowing);
         bool healthy = captureHealthy && !sendBlocked && !delayGrowing &&
-            rttMs.HasValue && arrivalFps >= fps * 0.85;
+            (lostPermille is null or <= 10) && rttMs.HasValue && arrivalFps >= fps * 0.85;
 
         congestedSamples = congested ? Math.Min(congestedSamples + 1, 2) : 0;
         healthySamples = healthy ? Math.Min(healthySamples + 1, 5) : 0;
@@ -43,7 +56,9 @@ internal sealed class AdaptiveVideoRate
             // Sustained write backpressure makes completed video writes an estimate of
             // the bandwidth left after audio. Leave headroom for bursts and TCP/TLS.
             if (sendBlocked && sentMbps > 0) next = Math.Min(next, (int)(sentMbps * 0.9));
-            next = Math.Max(minimum, next);
+            // After a tier recovery the current rate may still be below the
+            // normal floor. Never increase it in response to congestion.
+            next = Math.Max(Math.Min(minimum, target), next);
         }
         else if (healthySamples >= 5 && now >= nextProbe)
             next = Math.Min(maximum, target + (target < 10 ? 1 : 2));

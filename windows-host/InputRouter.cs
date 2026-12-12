@@ -1,9 +1,15 @@
+using System.Diagnostics;
 using System.Buffers.Binary;
 
 namespace PocketFit.Hosting;
 
 internal sealed class InputRouter(WindowsInput input, Func<IVirtualGamepad?> getGamepad, bool secureDesktopEnabled, GamepadTiming gamepadTiming)
 {
+    private long gamepadReports, dispatchTicks, maxDispatchTicks;
+    public string TimingSummary => $"gamepad reports={gamepadReports}, dispatchUs(avg/max)=" +
+        $"{Stopwatch.GetElapsedTime(0, dispatchTicks).TotalMicroseconds / Math.Max(1, gamepadReports):F0}/" +
+        $"{Stopwatch.GetElapsedTime(0, maxDispatchTicks).TotalMicroseconds:F0}";
+
     private long nextInteractiveCheck;
     private bool interactive = true;
     private bool releasedForLock;
@@ -55,7 +61,15 @@ internal sealed class InputRouter(WindowsInput input, Func<IVirtualGamepad?> get
         if (kind == Wire.Gamepad && data.Length == 9 && data[2] <= 8)
         {
             var gamepad = getGamepad();
-            if (gamepad != null) await gamepad.UpdateAsync(data, gamepadTiming, token);
+            if (gamepad != null)
+            {
+                long start = Stopwatch.GetTimestamp();
+                await gamepad.UpdateAsync(data, gamepadTiming, token);
+                long elapsed = Stopwatch.GetTimestamp() - start;
+                gamepadReports++;
+                dispatchTicks += elapsed;
+                maxDispatchTicks = Math.Max(maxDispatchTicks, elapsed);
+            }
             return true;
         }
 

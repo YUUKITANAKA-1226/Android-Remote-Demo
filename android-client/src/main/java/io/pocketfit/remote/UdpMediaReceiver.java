@@ -10,12 +10,14 @@ import java.io.IOException;
 import java.net.DatagramPacket;
 import java.net.DatagramSocket;
 import java.net.InetAddress;
+import java.net.SocketException;
 import java.net.SocketTimeoutException;
 import java.util.ArrayDeque;
 import java.util.Arrays;
 import java.util.Map;
 import java.util.TreeMap;
 import java.util.concurrent.atomic.AtomicLong;
+import java.util.function.BiConsumer;
 import java.util.function.Consumer;
 import java.util.function.Supplier;
 
@@ -41,9 +43,11 @@ final class UdpMediaReceiver implements AutoCloseable {
     private static final int KIND_AUDIO = 2;
     private static final int KIND_VIDEO_DATA = 3;
     private static final int KIND_VIDEO_FEC = 4;
+    private static final int KIND_INPUT = 5;
+    private static final int KIND_PROBE = 6;
     private static final int MAX_FREE_VIDEO_BUFFERS = 4;
     private static final int MAX_FREE_VIDEO_BYTES = 2 * 1024 * 1024;
-    private static final long MAX_REORDER_GRACE_MS = 18;
+    private static final long MAX_REORDER_GRACE_MS = 50;
     private static final long MIN_REORDER_GRACE_MS = 5;
     private static final long KEEPALIVE_MS = 2_000;
 
@@ -74,20 +78,37 @@ final class UdpMediaReceiver implements AutoCloseable {
     private final Network primaryNetwork;
     private final InetAddress hostAddress;
     private final Config config;
-    private final long reorderGraceMs;
+    // Adaptive jitter buffer: the reorder grace follows measured packet jitter.
+    // Longer grace tolerates late/out-of-order packets; shorter grace lowers latency.
+    private static final long ADJUST_INTERVAL_MS = 2000;
+    private volatile long reorderGraceMs;
+    private long lastVideoArrivalMs = -1;
+    private long prevGapMs = -1;
+    private double jitterEwmaMs;
+    private long lastAdjustMs;
     private final int unitsPerPicture;
     private final SecretKeySpec secretKey;
     private final StreamMedia media;
     private final Supplier<Float> volumeSupplier;
     private final Runnable onPacketLoss;
+    private final BiConsumer<Long, int[]> onRetransmitRequest;
     private final Consumer<IOException> onFatalError;
     private final AtomicLong receivedBytes = new AtomicLong();
     private final AtomicLong receivedFrames = new AtomicLong();
     private final AtomicLong fecRecovered = new AtomicLong();
+    private final AtomicLong lostFrames = new AtomicLong();
     private final AtomicLong primaryWins = new AtomicLong();
     private final AtomicLong secondaryWins = new AtomicLong();
     private final Object frameLock = new Object();
     private final boolean traceWifi = Log.isLoggable(StreamStats.WIFI_DIAGNOSTICS, Log.DEBUG);
+    private volatile Consumer<ProbePacket> probeListener;
+
+    // Pre-flight probe packet: step(1B) + seq(4B), padded to video-like size.
+    record ProbePacket(int step, int seq, long arrivedAtMs) { }
+
+    void setProbeListener(Consumer<ProbePacket> listener) {
+        probeListener = listener;
+    }
     private long lastTracedLateFrame = -1;
     private long lastReportedFecRecovered;
     private final long[] seenHostCounters = new long[REPLAY_WINDOW];
@@ -103,14 +124,14 @@ final class UdpMediaReceiver implements AutoCloseable {
     private volatile long lastSecondaryPacketMs;
     private Thread thread;
     private Thread secondaryThread;
-    private long clientCounter;
+    private final AtomicLong clientCounter = new AtomicLong();
     private long secondaryClientCounter;
     private long maxHostCounter;
     private long lastDeliveredFrameId = 0;
 
     UdpMediaReceiver(Network primaryNetwork, String hostIp, Config config, int fps, boolean subframes, int reorderGraceMs, StreamMedia media,
                      Supplier<Float> volumeSupplier, Runnable onPacketLoss,
-                     Consumer<IOException> onFatalError) throws IOException {
+                     Consumer<IOException> onFatalError, BiConsumer<Long, int[]> onRetransmitRequest) throws IOException {
         this.primaryNetwork = primaryNetwork;
         this.hostAddress = InetAddress.getByName(hostIp);
         this.config = config;
@@ -124,6 +145,8 @@ final class UdpMediaReceiver implements AutoCloseable {
         this.volumeSupplier = volumeSupplier;
         this.onPacketLoss = onPacketLoss;
         this.onFatalError = onFatalError;
+        this.onRetransmitRequest = onRetransmitRequest;
+        this.lastAdjustMs = SystemClock.elapsedRealtime();
     }
 
     void start() {
@@ -143,6 +166,8 @@ final class UdpMediaReceiver implements AutoCloseable {
     long drainBytes() { return receivedBytes.getAndSet(0); }
     long drainFrames() { return receivedFrames.getAndSet(0); }
     long fecRecoveredCount() { return fecRecovered.get(); }
+    long drainLostFrames() { return lostFrames.getAndSet(0); }
+    long reorderGraceMs() { return reorderGraceMs; }
     long primaryWinCount() { return primaryWins.get(); }
     long secondaryWinCount() { return secondaryWins.get(); }
 
@@ -279,6 +304,7 @@ final class UdpMediaReceiver implements AutoCloseable {
                     try {
                         if (kind == KIND_VIDEO_DATA || kind == KIND_VIDEO_FEC) {
                             handleVideo(kind, plainBuf, plainLen, arrivedAt);
+                            noteVideoArrival(arrivedAt);
                         }
                     } catch (IOException mediaError) {
                         reportMediaError(mediaError);
@@ -292,6 +318,16 @@ final class UdpMediaReceiver implements AutoCloseable {
                     } catch (IOException mediaError) {
                         reportMediaError(mediaError);
                         break;
+                    }
+                }
+
+                if (kind == KIND_PROBE && plainLen >= 6) {
+                    Consumer<ProbePacket> listener = probeListener;
+                    if (listener != null) {
+                        int step = plainBuf[1] & 0xFF;
+                        int seq = ((plainBuf[2] & 0xFF) << 24) | ((plainBuf[3] & 0xFF) << 16)
+                                | ((plainBuf[4] & 0xFF) << 8) | (plainBuf[5] & 0xFF);
+                        listener.accept(new ProbePacket(step, seq, arrivedAt));
                     }
                 }
             }
@@ -330,7 +366,7 @@ final class UdpMediaReceiver implements AutoCloseable {
         try {
             long counter = secondary
                     ? (SECONDARY_CLIENT_FLAG | (++secondaryClientCounter))
-                    : (PRIMARY_CLIENT_FLAG | (++clientCounter));
+                    : (PRIMARY_CLIENT_FLAG | clientCounter.incrementAndGet());
             byte[] out = new byte[HEADER_BYTES + 1 + TAG_BYTES];
             System.arraycopy(config.sessionId(), 0, out, 0, 8);
             writeBe64(out, 8, counter);
@@ -346,6 +382,34 @@ final class UdpMediaReceiver implements AutoCloseable {
             udp.send(new DatagramPacket(out, out.length, targetHost, config.port()));
         } catch (Exception error) {
             if (!closed && (!secondary || !secondaryClosed)) Log.w(TAG, "UDP hello send failed", error);
+        }
+    }
+
+    // Send a Wire-framed input message over UDP (KindInput). Thread-safe: uses its
+    // own Cipher and the atomic client counter, so it can be called from the UI
+    // thread. Returns false when the UDP socket is not ready; the caller then
+    // falls back to TCP. Only absolute pointer input is sent this way.
+    boolean sendInput(byte[] wireFrame) {
+        DatagramSocket udp = socket;
+        if (udp == null || closed || wireFrame == null || wireFrame.length == 0) return false;
+        try {
+            long counter = PRIMARY_CLIENT_FLAG | clientCounter.incrementAndGet();
+            byte[] out = new byte[HEADER_BYTES + 1 + wireFrame.length + TAG_BYTES];
+            System.arraycopy(config.sessionId(), 0, out, 0, 8);
+            writeBe64(out, 8, counter);
+            byte[] nonce = newNonceBuffer();
+            System.arraycopy(out, 8, nonce, 4, 8);
+            Cipher cipher = Cipher.getInstance("AES/GCM/NoPadding");
+            cipher.init(Cipher.ENCRYPT_MODE, secretKey, new GCMParameterSpec(GCM_TAG_BITS, nonce));
+            cipher.updateAAD(out, 0, HEADER_BYTES);
+            byte[] plain = new byte[1 + wireFrame.length];
+            plain[0] = (byte) KIND_INPUT;
+            System.arraycopy(wireFrame, 0, plain, 1, wireFrame.length);
+            cipher.doFinal(plain, 0, plain.length, out, HEADER_BYTES);
+            udp.send(new DatagramPacket(out, out.length, hostAddress, config.port()));
+            return true;
+        } catch (Exception error) {
+            return false;
         }
     }
 
@@ -437,6 +501,37 @@ final class UdpMediaReceiver implements AutoCloseable {
         fecRecovered.incrementAndGet();
     }
 
+    // Adaptive jitter buffer: track video packet inter-arrival variation and move
+    // the reorder grace toward it. Jitter is the EWMA of the absolute change in
+    // consecutive inter-arrival gaps, so it captures variation regardless of rate.
+    private void noteVideoArrival(long arrivedAt) {
+        if (lastVideoArrivalMs >= 0) {
+            long gap = arrivedAt - lastVideoArrivalMs;
+            if (gap >= 0 && gap < 1000) {
+                if (prevGapMs >= 0) {
+                    double deviation = Math.abs(gap - prevGapMs);
+                    jitterEwmaMs = jitterEwmaMs == 0 ? deviation : jitterEwmaMs * 0.875 + deviation * 0.125;
+                }
+                prevGapMs = gap;
+            }
+        }
+        lastVideoArrivalMs = arrivedAt;
+        if (arrivedAt - lastAdjustMs < ADJUST_INTERVAL_MS) return;
+        lastAdjustMs = arrivedAt;
+        long grace = reorderGraceMs;
+        long next = grace;
+        if (jitterEwmaMs > grace * 0.5) next = Math.min(MAX_REORDER_GRACE_MS, grace + 2);
+        else if (jitterEwmaMs < grace * 0.15) next = Math.max(MIN_REORDER_GRACE_MS, grace - 2);
+        if (next == grace) return;
+        reorderGraceMs = next;
+        try {
+            DatagramSocket s = socket;
+            if (s != null) s.setSoTimeout((int) next);
+        } catch (SocketException ignored) {
+        }
+        if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS, arrivedAt + ",jitter_grace," + next + "," + (long) jitterEwmaMs);
+    }
+
     private void drainReadyFrames(long now) throws IOException {
         while (!activeFrames.isEmpty()) {
             Map.Entry<Long, VideoFrame> firstEntry = activeFrames.firstEntry();
@@ -445,7 +540,7 @@ final class UdpMediaReceiver implements AutoCloseable {
             if (first.isComplete()) {
                 if (lastDeliveredFrameId > 0 && first.frameId > lastDeliveredFrameId + 1) {
                     // No shards arrived for one or more units. Allow reordering before requesting a keyframe.
-                    if ((now - first.createdAtMs) < reorderGraceMs && activeFrames.size() <= 2 * unitsPerPicture) {
+                    if ((now - first.createdAtMs) < Math.min(FrameTiming.BUDGET_MS, reorderGraceMs) && activeFrames.size() <= 2 * unitsPerPicture) {
                         break;
                     }
                     if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
@@ -465,8 +560,25 @@ final class UdpMediaReceiver implements AutoCloseable {
             }
             // Wait briefly for slight Wi-Fi packet reordering before declaring packet loss.
             boolean hasNewer = activeFrames.size() > 1;
-            boolean expired = hasNewer && ((now - first.createdAtMs) >= reorderGraceMs || activeFrames.size() > 3 * unitsPerPicture);
+            boolean pastBudget = now - first.createdAtMs >= FrameTiming.BUDGET_MS;
+            boolean expired = pastBudget || (hasNewer && ((now - first.createdAtMs) >= reorderGraceMs
+                    || activeFrames.size() > 3 * unitsPerPicture));
             if (!expired) break;
+            // Selective retransmission: instead of dropping an incomplete frame at once,
+            // ask the host to resend the missing shards and hold it for one more grace
+            // period. Only once per frame, and never when the queue is overfull.
+            if (!pastBudget && activeFrames.size() <= 3 * unitsPerPicture && first.retransmitUntilMs == 0
+                    && onRetransmitRequest != null && first.receivedShards > 0) {
+                int[] missing = first.missingShards(8);
+                if (missing.length > 0) {
+                    first.retransmitUntilMs = FrameTiming.repairDeadline(first.createdAtMs, now, reorderGraceMs);
+                    if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
+                            now + ",repair_request," + first.frameId + "," + missing.length + "," + first.retransmitUntilMs);
+                    onRetransmitRequest.accept(first.frameId, missing);
+                    break;
+                }
+            }
+            if (first.retransmitUntilMs != 0 && now < first.retransmitUntilMs) break;
             if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
                     now + ",incomplete_frame," + first.frameId + "," + (first.totalShards - first.receivedShards));
             activeFrames.pollFirstEntry();
@@ -477,6 +589,7 @@ final class UdpMediaReceiver implements AutoCloseable {
     }
 
     private void notifyPacketLoss() {
+        lostFrames.incrementAndGet();
         media.markPacketLoss();
         if (onPacketLoss != null) onPacketLoss.run();
     }
@@ -484,7 +597,9 @@ final class UdpMediaReceiver implements AutoCloseable {
     private void deliverFrame(VideoFrame frame) throws IOException {
         lastDeliveredFrameId = frame.frameId;
         try {
-            if (media.video(frame.data, frame.totalLen)) receivedFrames.incrementAndGet();
+            if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS, SystemClock.elapsedRealtime()
+                    + ",assembled," + frame.frameId + "," + frame.createdAtMs + "," + (frame.retransmitUntilMs != 0));
+            if (media.video(frame.data, frame.totalLen, frame.frameId, frame.createdAtMs)) receivedFrames.incrementAndGet();
         } finally {
             // StreamMedia copies the bytes into its own queue or subframe buffer before returning.
             recycleVideoBuffer(frame.data);
@@ -561,6 +676,8 @@ final class UdpMediaReceiver implements AutoCloseable {
         final boolean[] present;
         final byte[][] parity;
         int receivedShards;
+        // Extended deadline while waiting for a selective retransmission (0 = not requested).
+        long retransmitUntilMs;
 
         VideoFrame(long frameId, int totalShards, int fecGroupSize, int totalLen, long createdAtMs, byte[] data) {
             this.frameId = frameId;
@@ -589,6 +706,16 @@ final class UdpMediaReceiver implements AutoCloseable {
 
         boolean isComplete() {
             return receivedShards == totalShards;
+        }
+
+        // Missing data shard indices, up to maxCount. Used for selective retransmission.
+        int[] missingShards(int maxCount) {
+            int[] missing = new int[Math.min(maxCount, totalShards - receivedShards)];
+            int n = 0;
+            for (int i = 0; i < totalShards && n < missing.length; i++) {
+                if (!present[i]) missing[n++] = i;
+            }
+            return n == missing.length ? missing : Arrays.copyOf(missing, n);
         }
     }
 

@@ -6,6 +6,7 @@
     <Nullable>enable</Nullable>
   </PropertyGroup>
   <ItemGroup>
+    <InternalsVisibleTo Include="StreamChecks" />
     <PackageReference Include="Concentus" Version="2.2.2" />
     <PackageReference Include="NAudio.Wasapi" Version="3.0.1" />
     <PackageReference Include="Nefarius.ViGEm.Client" Version="1.21.256" />

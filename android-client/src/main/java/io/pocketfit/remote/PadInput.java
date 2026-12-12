@@ -227,6 +227,8 @@ final class PadInput {
         useDevice(event.getDevice());
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         if (event.getRepeatCount() > 0) return true;
+        if (android.util.Log.isLoggable("PocketFitInput", android.util.Log.DEBUG))
+            android.util.Log.d("PocketFitInput", "button deliveryMs=" + (SystemClock.uptimeMillis() - event.getEventTime()));
         if (isMouseMode() && handleUiActionKey(key, down)) return true;
         if ((key == KeyEvent.KEYCODE_BUTTON_START || key == KeyEvent.KEYCODE_BUTTON_SELECT)
                 && shouldHandleModeButtons(key, down) && handleModeButtons(key, down)) return true;

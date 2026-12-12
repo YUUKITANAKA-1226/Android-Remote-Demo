@@ -1,9 +1,6 @@
 using System.Buffers.Binary;
 using System.Diagnostics;
-using System.Runtime.InteropServices;
-using System.Text;
 using System.Threading.Channels;
-using NAudio.Wave;
 using PocketFit.Hosting;
 
 internal sealed record RemoteSessionConfig(
@@ -26,14 +23,28 @@ internal sealed record RemoteSessionConfig(
     bool SupportsRumble = false,
     bool PreferSubframes = false,
     bool UdpPcmAudio = false,
-    bool Opus5Ms = false);
+    bool Opus5Ms = false,
+    bool ProbeOnly = false,
+    // Step-up ceiling for dynamic FPS: the user-specified FPS before any
+    // pre-flight diagnosis override. Defaults to Fps.
+    int MaxFps = 0,
+    // Step-up ceiling for dynamic resolution (step 3): the user-specified
+    // height before any pre-flight diagnosis override. Defaults to Size.Height.
+    int MaxHeight = 0,
+    bool PreferLargeVbv = false,
+    // Issue #34: local Bluetooth adapter address (XX:XX:XX:XX:XX:XX), sent to the
+    // Android client in the READY response so RFCOMM can connect directly with
+    // getRemoteDevice. Null when Bluetooth is off or unavailable.
+    string? BluetoothAddress = null);
 
 internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     SharedVirtualGamepad sharedGamepad, Action<string> log, UdpMediaSession? udpMedia = null) : IAsyncDisposable
 {
     private readonly bool secureDesktopEnabled = config.AllowSecureDesktop && WindowsInput.IsRunningAsSystem();
     private readonly WindowsInput input = new(config.AllowSecureDesktop && WindowsInput.IsRunningAsSystem());
-    private readonly Channel<byte[]> outgoingVideo = Channel.CreateBounded<byte[]>(1);
+    private readonly record struct EncodedUnit(byte[] Data, long AvailableAt, bool Keyframe);
+    private readonly Channel<EncodedUnit> outgoingVideo = Channel.CreateBounded<EncodedUnit>(1);
+    private readonly bool traceFrames = Environment.GetEnvironmentVariable("POCKETFIT_FRAME_TRACE") == "1";
     private readonly Channel<(byte Kind, byte[] Data)> outgoingAudioAndControl = Channel.CreateBounded<(byte, byte[])>(new BoundedChannelOptions(32)
     {
         FullMode = BoundedChannelFullMode.DropOldest
@@ -42,11 +53,43 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private readonly AdaptiveVideoRate? adaptiveRate = config.AdaptiveBitrate ? new(config.Bitrate,
         ServiceSettings.AbrMinMbpsRange.Clamp(config.Tuning.AbrMinMbps),
         ServiceSettings.AbrRecoveryDelayMsRange.Clamp(config.Tuning.AbrRecoveryDelayMs)) : null;
+    // Unified adaptive tier (steps 2, 3 and 5): one ladder for FPS and
+    // resolution, created only when adaptive bitrate is on and the ceiling
+    // allows more than one tier. The current tier is (targetHeight,
+    // targetFps); the encoder is restarted with it, exactly like ABR
+    // restarts the encoder for a bitrate change.
+    private readonly AdaptiveTier? adaptiveTier = config.AdaptiveBitrate
+        ? new AdaptiveTier(config.Size.Height, config.Fps,
+            config.MaxHeight is 0 ? config.Size.Height : config.MaxHeight,
+            config.MaxFps is 0 ? config.Fps : config.MaxFps, config.Bitrate) : null;
+    private int targetFps = config.Fps;
+    private (int Width, int Height) targetSize = config.Size;
+    // Pending VideoFormat notice (width, height, fps): sent by WriteMedia
+    // before the new format's first keyframe so the client can recreate its
+    // decoder and upscale path in time.
+    private (int Width, int Height, int Fps)? pendingFormat;
+    private readonly object pendingFormatLock = new();
+    // Failure recovery (design 5.9): after a tier change, if the encoder
+    // produces no frames for two consecutive capture attempts, the switch
+    // itself failed (a still game still produces frames, so this is not a
+    // game/idle false positive) — revert to the tier before the change.
+    private int tierBeforeChange = -1;
+    private int noFrameAttemptsAfterTierChange;
+    private readonly AdaptiveFec adaptiveFec = new();
     private readonly int keyframeThrottleMs = ServiceSettings.KeyframeThrottleMsRange.Clamp(config.Tuning.KeyframeThrottleMs);
     private readonly int keyframeIntervalMs = ServiceSettings.KeyframeIntervalMsRange.Clamp(config.Tuning.KeyframeIntervalMs);
+    // AMF's large-buffer preset selects constant QP, ignoring ABR targets.
+    private readonly bool largeVbv = config.PreferLargeVbv &&
+        !(config.AdaptiveBitrate && config.Encoder == "amf");
     private readonly bool nvencEventCapture = config.Tuning.NvencEventCapture ??
         (Environment.GetEnvironmentVariable("POCKETFIT_NVENC_EVENT_CAPTURE") == "1");
     private readonly GamepadTiming gamepadTiming = config.Tuning.ResolveGamepadTiming();
+    // Input router shared by the TCP control path and the UDP input path.
+    // UDP input runs on the media receive thread, so it must not bypass the
+    // lock-screen check; the router is only read here for that check.
+    // Initialized in Run(): a field initializer cannot reference other
+    // instance members (CS0236).
+    private InputRouter inputRouter = null!;
     private readonly string? subframeExecutable = config.PreferSubframes &&
         config.Encoder == "nvenc" && config.Monitor?.IsNvidia == true ? NvencSubframe.FindExecutable() : null;
     private readonly object captureGate = new();
@@ -62,16 +105,15 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private uint subframePicture;
     private int subframeProcessId;
     private long nextSubframeKeyframeRequest;
-    private AudioRedirectSession? audioRedirect;
-    private WasapiRecorder? capture;
-    private OpusAudioEncoder? opusEncoder;
-    private PcmAudioFramer? pcmFramer;
-    private bool udpPcmActive;
+    private readonly SessionAudio audio = new(config.MutePcSpeaker, config.OpusAudio,
+        config.Opus5Ms, config.UdpPcmAudio, udpMedia, log);
     private VirtualGamepadLease? gamepadLease;
     private bool gamepadChecked;
     private long ffmpegFrames, sentFrames, droppedVideoFrames, sentVideoBytes, videoQueueWaits, videoWriteTicks;
     private long totalSentFrames, totalDroppedFrames;
+    private long tcpUnit;
     private int abrChanges, abrRestartSamples;
+    private int tierChanges;
     private long abrRestartRequestedAt, abrRestartTotalMs, abrRestartMaxMs;
     private long videoQueueWaitTicks, videoQueueWaitStarted;
     private int pendingRateNotice;
@@ -82,17 +124,15 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private DxgiMonitor? monitor => config.Monitor;
     private (int Left, int Top, int Width, int Height) monitorBounds => config.MonitorBounds;
     private (int Width, int Height) size => config.Size;
-    private int fps => config.Fps;
     private int bitrate => config.Bitrate;
-    private bool mutePcSpeaker => config.MutePcSpeaker;
     private bool eagerVirtualInput => config.EagerVirtualInput;
     private int monitorCount => config.MonitorCount;
     private int activeMonitorIndex => config.ActiveMonitorIndex;
     private VideoCodec videoCodec => config.VideoCodec;
-    private bool opusAudio => config.OpusAudio;
     private bool supportsRumble => config.SupportsRumble;
+    private bool probeOnly => config.ProbeOnly;
 
-    private sealed record NetworkSample(int Rtt, int ArrivalFps, long RecordedAt);
+    private sealed record NetworkSample(int Rtt, int ArrivalFps, long RecordedAt, int? LostPermille = null);
 
     private IVirtualGamepad? EnsureVirtualGamepad()
     {
@@ -105,46 +145,50 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         return gamepadLease?.Gamepad;
     }
 
-    public async Task Run(CancellationToken shutdown)
+    private List<string> ReadyFeatures()
     {
-        using var stop = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
-        if (eagerVirtualInput) EnsureVirtualGamepad();
-        var (audioRate, channels) = StartAudio();
-        string mediaSettings = $"{size.Width}\n{size.Height}\n{audioRate}\n{channels}\n{fps}\n{monitorCount}\n{activeMonitorIndex}";
         var readyFeatures = new List<string>();
         if (adaptiveRate != null) readyFeatures.Add("abr");
-        if (opusAudio && opusEncoder != null)
-        {
-            readyFeatures.Add("opus");
-            if (opusEncoder.FrameDurationMs == 5) readyFeatures.Add("opus5");
-        }
-        else if (udpPcmActive)
-        {
-            readyFeatures.Add("udppcm");
-        }
+        if (udpMedia != null) readyFeatures.Add("adfec");
+        audio.AppendReadyFeatures(readyFeatures);
         if (supportsRumble) readyFeatures.Add("rumble");
         // This token permits fragments. Whole H.264 pictures can still follow if capture falls back to FFmpeg.
         if (subframeExecutable != null) readyFeatures.Add("subframe");
         if (udpMedia?.AltHostIp != null) readyFeatures.Add($"altudp={udpMedia.AltHostIp}");
         if (udpMedia?.FecSplit == true) readyFeatures.Add("fecsplit");
+        if (udpMedia != null) readyFeatures.Add("udpinput");
         if (udpMedia != null) readyFeatures.Add(udpMedia.FormatReadyToken());
-        if (videoCodec != VideoCodec.H264 || readyFeatures.Count > 0)
-        {
-            mediaSettings += $"\n{videoCodec.ToWireToken()}";
-            if (readyFeatures.Count > 0) mediaSettings += "\n" + string.Join('+', readyFeatures);
-        }
-        await Wire.Write(stream, Wire.Ready, Encoding.UTF8.GetBytes(mediaSettings), stop.Token);
+        return readyFeatures;
+    }
+
+    public async Task Run(CancellationToken shutdown)
+    {
+        inputRouter = new(input, EnsureVirtualGamepad, secureDesktopEnabled, gamepadTiming);
+        using var stop = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
+        if (eagerVirtualInput) EnsureVirtualGamepad();
+        var (audioRate, channels) = audio.Start(packet => SendAudioOrControl(Wire.Audio, packet));
+        var payload = Wire.EncodeReady(size, audioRate, channels, config.Fps, monitorCount,
+            activeMonitorIndex, videoCodec, ReadyFeatures(), config.BluetoothAddress);
+        await Wire.Write(stream, Wire.Ready, payload, stop.Token);
 
         if (supportsRumble) sharedGamepad.RumbleChanged += OnRumbleChanged;
+        // Probe-only sessions run no capture: the client measures the path, then disconnects.
         var taskList = new List<Task>
         {
             ReadInput(stop.Token),
-            WatchDesktop(stop.Token),
-            WriteMedia(stop.Token),
-            RunVideo(stop.Token),
-            WatchVideoThroughput(stop.Token)
         };
-        if (udpMedia != null) taskList.Add(udpMedia.ListenForPeerAsync(stop.Token));
+        if (!probeOnly)
+        {
+            taskList.Add(WatchDesktop(stop.Token));
+            taskList.Add(WriteMedia(stop.Token));
+            taskList.Add(RunVideo(stop.Token));
+            taskList.Add(WatchVideoThroughput(stop.Token));
+        }
+        if (udpMedia != null)
+        {
+            udpMedia.OnUdpInput = DispatchUdpInput;
+            taskList.Add(udpMedia.ListenForPeerAsync(stop.Token));
+        }
         Task[] tasks = [.. taskList];
         try
         {
@@ -163,6 +207,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 input.Release();
                 if (gamepadLease != null) await gamepadLease.Gamepad.ReleaseAllAsync(CancellationToken.None);
             }
+            if (inputRouter != null) log($"Stream input: {inputRouter.TimingSummary}");
             LogSessionSummary();
         }
     }
@@ -241,8 +286,34 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             if (gotAnyFrame)
             {
                 consecutiveFailures = 0;
+                // The tier change produced frames: the switch worked.
+                tierBeforeChange = -1;
+                noFrameAttemptsAfterTierChange = 0;
                 await Task.Delay(150, token);
                 continue;
+            }
+
+            // No frames from any capture path after a tier change: the
+            // switch itself failed (design 5.9). A still game still produces
+            // frames, so this is not an idle false positive. Revert to the
+            // tier before the change instead of stepping down further or
+            // falling back to TCP — the line is not the problem here.
+            if (tierBeforeChange >= 0 && adaptiveTier != null)
+            {
+                if (++noFrameAttemptsAfterTierChange >= 2)
+                {
+                    int revertTo = tierBeforeChange;
+                    tierBeforeChange = -1;
+                    noFrameAttemptsAfterTierChange = 0;
+                    var reverted = adaptiveTier.MoveTo(revertTo);
+                    if (reverted)
+                    {
+                        ApplyTier();
+                        log($"Adaptive tier: switch produced no frames; reverting to {targetSize.Width}x{targetSize.Height} @{targetFps} fps.");
+                    }
+                    consecutiveFailures = 0;
+                    continue;
+                }
             }
 
             consecutiveFailures++;
@@ -270,36 +341,36 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         if (supportsDda && monitor is { } target && !token.IsCancellationRequested)
         {
             string captureTarget = $"{target.Label}, adapter {target.AdapterIndex}, output {target.OutputIndex}, desktop {targetDesktop}";
-            if (isDefaultDesktop && size == desktop && encoder == "nvenc" && target.IsNvidia)
+            if (isDefaultDesktop && targetSize == desktop && encoder == "nvenc" && target.IsNvidia)
             {
                 activeCaptureMode = "ddagrab zero-copy";
                 log($"Video capture: DXGI ddagrab zero-copy ({captureTarget})");
                 if (await StreamProcess(
-                    VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec,
-                        keyframeIntervalMs: keyframeIntervalMs),
+                    VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
+                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv),
                     token, firstFrameTimeoutMs: 3000)) return true;
                 if (token.IsCancellationRequested) return false;
                 log("DXGI zero-copy produced no frames; retrying ddagrab with download.");
             }
-            else if (isDefaultDesktop && size != desktop && supportsGpuScale && !gpuScaleDisabled)
+            else if (isDefaultDesktop && targetSize != desktop && supportsGpuScale && !gpuScaleDisabled)
             {
                 string filterName = VideoCapture.GetGpuScaleFilterName(encoder, target) ?? "gpu";
                 activeCaptureMode = $"ddagrab GPU scale ({filterName})";
                 log($"Video capture: DXGI ddagrab GPU scale ({filterName}, {captureTarget})");
                 if (await StreamProcess(
-                    VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec,
-                        keyframeIntervalMs: keyframeIntervalMs),
+                    VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
+                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv),
                     token, firstFrameTimeoutMs: 2000)) return true;
                 if (token.IsCancellationRequested) return false;
                 gpuScaleDisabled = true;
                 log($"DXGI GPU scale ({filterName}) produced no frames; falling back to ddagrab with CPU scaling.");
             }
 
-            activeCaptureMode = size == desktop ? "ddagrab download" : "ddagrab CPU scale";
+            activeCaptureMode = targetSize == desktop ? "ddagrab download" : "ddagrab CPU scale";
             log($"Video capture: DXGI ddagrab ({captureTarget})");
             if (await StreamProcess(
-                VideoCapture.CaptureDda(ffmpeg, encoder, target, false, desktop, size, fps, targetRate, log, explicitDesktop, videoCodec,
-                    keyframeIntervalMs: keyframeIntervalMs),
+                VideoCapture.CaptureDda(ffmpeg, encoder, target, false, desktop, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
+                    keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv),
                 token, firstFrameTimeoutMs: isDefaultDesktop ? 3000 : 1800)) return true;
             if (token.IsCancellationRequested) return false;
             log($"DXGI ddagrab produced no frames on {targetDesktop}; falling back to gdigrab.");
@@ -309,8 +380,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         activeCaptureMode = "gdigrab";
         log($"Video capture: gdigrab ({monitorBounds.Width}x{monitorBounds.Height} at {monitorBounds.Left},{monitorBounds.Top}, desktop {targetDesktop})");
         return await StreamProcess(
-            VideoCapture.CaptureGdi(ffmpeg, encoder, monitorBounds, size, fps, targetRate, log, explicitDesktop, videoCodec,
-                keyframeIntervalMs: keyframeIntervalMs),
+            VideoCapture.CaptureGdi(ffmpeg, encoder, monitorBounds, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
+                keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv),
             token, firstFrameTimeoutMs: 0);
     }
 
@@ -318,9 +389,9 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         CancellationToken token)
     {
         string codecToken = videoCodec.ToWireToken();
-        string[] arguments = [$"{target.AdapterIndex}", $"{target.OutputIndex}", $"{size.Width}", $"{size.Height}",
-            $"{fps}", $"{targetRate}", codecToken,
-            "--gop-frames", $"{VideoCapture.GopFrames(fps, keyframeIntervalMs)}"];
+        string[] arguments = [$"{target.AdapterIndex}", $"{target.OutputIndex}", $"{targetSize.Width}", $"{targetSize.Height}",
+            $"{targetFps}", $"{targetRate}", codecToken,
+            "--gop-frames", $"{VideoCapture.GopFrames(targetFps, keyframeIntervalMs)}"];
         bool eventCapture = adaptiveRate == null && nvencEventCapture;
         if (eventCapture) arguments = [.. arguments, "--event-capture"];
         int processId = 0;
@@ -418,91 +489,6 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         return gotFrame;
     }
 
-    private (int Rate, int Channels) StartAudio()
-    {
-        try
-        {
-            if (mutePcSpeaker) audioRedirect = AudioRouting.TryMutePcSpeakers(log);
-            bool useOpus5 = opusAudio && config.Opus5Ms;
-            udpPcmActive = !opusAudio && config.UdpPcmAudio && udpMedia != null;
-            if (opusAudio)
-            {
-                opusEncoder = new OpusAudioEncoder(useOpus5 ? 5 : 10);
-            }
-            else
-            {
-                pcmFramer = new PcmAudioFramer();
-            }
-            int bufferMs = (udpPcmActive || useOpus5 || !opusAudio) ? 5 : 10;
-            capture = BuildAudioCapture(bufferMs);
-            capture.DataAvailable += (buffer, _, _, _) =>
-            {
-                if (buffer.IsEmpty) return;
-                if (opusEncoder is { } enc)
-                {
-                    // Opus (~80 B / 5 ms or ~160 B / 10 ms) rides UDP (and UDP×2 dual-path) directly from the
-                    // capture callback so video frame pacing cannot stall audio; falls back to TLS/TCP otherwise.
-                    enc.EncodePcm(buffer, packet =>
-                    {
-                        if (udpMedia?.IsClientReady == true && udpMedia.TrySendAudioPacket(packet)) return;
-                        SendAudioOrControl(Wire.Audio, packet);
-                    });
-                }
-                else if (pcmFramer is { } framer)
-                {
-                    // Slice 48 kHz stereo PCM into 5 ms (960 B) packets for low-latency UDP×2 or USB/TCP delivery.
-                    framer.Slice(buffer, slice =>
-                    {
-                        if (udpPcmActive && udpMedia?.IsClientReady == true && udpMedia.TrySendAudioPacket(slice)) return;
-                        SendAudioOrControl(Wire.Audio, slice.ToArray());
-                    });
-                }
-            };
-            capture.RecordingStopped += (_, e) =>
-            {
-                if (e.Exception != null) log($"Audio stopped: {e.Exception.Message}");
-            };
-            capture.StartRecording();
-            return (48000, 2);
-        }
-        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException)
-        {
-            capture?.Dispose();
-            capture = null;
-            opusEncoder?.Dispose();
-            opusEncoder = null;
-            pcmFramer = null;
-            udpPcmActive = false;
-            audioRedirect?.Dispose();
-            audioRedirect = null;
-            log($"Audio unavailable: {ex.Message}");
-            return (0, 0);
-        }
-    }
-
-    private WasapiRecorder BuildAudioCapture(int bufferMs)
-    {
-        try
-        {
-            var builder = new WasapiRecorderBuilder().WithLoopbackCapture()
-                .WithEventSync()
-                .WithMmcssThreadPriority("Pro Audio")
-                .WithFormat(new WaveFormat(48000, 16, 2))
-                .WithBufferLength(bufferMs);
-            if (audioRedirect != null) builder = builder.WithDevice(audioRedirect.SinkDevice);
-            return builder.Build();
-        }
-        catch (Exception ex) when (ex is COMException or InvalidOperationException or ArgumentException or NotSupportedException)
-        {
-            log($"Low-latency WASAPI capture fallback ({ex.Message}); retrying default loopback.");
-            var fallback = new WasapiRecorderBuilder().WithLoopbackCapture()
-                .WithFormat(new WaveFormat(48000, 16, 2))
-                .WithBufferLength(Math.Max(10, bufferMs));
-            if (audioRedirect != null) fallback = fallback.WithDevice(audioRedirect.SinkDevice);
-            return fallback.Build();
-        }
-    }
-
     private async ValueTask SendVideo(byte[] frame, bool isKeyframe, CancellationToken token, bool first = true)
     {
         token.ThrowIfCancellationRequested();
@@ -519,7 +505,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             return;
         }
 
-        if (outgoingVideo.Writer.TryWrite(frame))
+        var unit = new EncodedUnit(frame, Stopwatch.GetTimestamp(), isKeyframe);
+        if (outgoingVideo.Writer.TryWrite(unit))
         {
             NotifyVideoQueued();
             return;
@@ -530,7 +517,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         {
             long waitingSince = Stopwatch.GetTimestamp();
             Volatile.Write(ref videoQueueWaitStarted, waitingSince);
-            try { await outgoingVideo.Writer.WriteAsync(frame, token); }
+            try { await outgoingVideo.Writer.WriteAsync(unit, token); }
             finally
             {
                 Interlocked.Add(ref videoQueueWaitTicks, Stopwatch.GetTimestamp() - waitingSince);
@@ -542,7 +529,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
 
         if (isKeyframe)
         {
-            await outgoingVideo.Writer.WriteAsync(frame, token);
+            await outgoingVideo.Writer.WriteAsync(unit, token);
             NotifyVideoQueued();
             return;
         }
@@ -551,7 +538,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         waitCts.CancelAfter(35);
         try
         {
-            await outgoingVideo.Writer.WriteAsync(frame, waitCts.Token);
+            await outgoingVideo.Writer.WriteAsync(unit, waitCts.Token);
             NotifyVideoQueued();
         }
         catch (OperationCanceledException) when (!token.IsCancellationRequested)
@@ -591,15 +578,38 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                     BinaryPrimitives.WriteInt32BigEndian(notice, rate);
                     await WritePacket(Wire.VideoRate, notice, token);
                 }
-                bool hasAudioOrControl = await writePriority();
-                if (outgoingVideo.Reader.TryRead(out var frame))
+                (int Width, int Height, int Fps)? format;
+                lock (pendingFormatLock) { format = pendingFormat; pendingFormat = null; }
+                if (format is { } next)
                 {
+                    // width(2) + height(2) + fps(1) + bitrateMbps(2). Sent
+                    // before the new format's first keyframe so the client
+                    // can adapt its expectations (stats, surface rate) and
+                    // recreate its decoder / upscale path in time.
+                    var bytes = new byte[7];
+                    BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(0), (ushort)next.Width);
+                    BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(2), (ushort)next.Height);
+                    bytes[4] = (byte)next.Fps;
+                    BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(5), (ushort)(adaptiveRate?.Target ?? bitrate));
+                    await WritePacket(Wire.VideoFormat, bytes, token);
+                }
+                bool hasAudioOrControl = await writePriority();
+                if (outgoingVideo.Reader.TryRead(out var unit))
+                {
+                    byte[] frame = unit.Data;
                     long started = Stopwatch.GetTimestamp();
-                    if (udpMedia?.IsClientReady != true || !await udpMedia.TrySendVideoFrameAsync(frame, writePriority, token))
+                    bool udp = udpMedia?.IsClientReady == true &&
+                        await udpMedia.TrySendVideoFrameAsync(frame, writePriority, token);
+                    if (!udp) await WritePacket(Wire.Video, frame, token);
+                    long finished = Stopwatch.GetTimestamp();
+                    Interlocked.Add(ref videoWriteTicks, finished - started);
+                    if (traceFrames)
                     {
-                        await WritePacket(Wire.Video, frame, token);
+                        var id = udp ? udpMedia!.LastVideoFrameId : ++tcpUnit;
+                        var queueUs = Stopwatch.GetElapsedTime(unit.AvailableAt, started).TotalMicroseconds;
+                        var writeUs = Stopwatch.GetElapsedTime(started, finished).TotalMicroseconds;
+                        log(FormattableString.Invariant($"Video unit: {(udp ? "UDP" : "TCP")} id={id} key={unit.Keyframe} queueUs={queueUs:F0} writeUs={writeUs:F0}"));
                     }
-                    Interlocked.Add(ref videoWriteTicks, Stopwatch.GetTimestamp() - started);
                     Interlocked.Add(ref sentVideoBytes, frame.Length);
                     // A fragment adds bytes to throughput but only the last fragment completes a picture.
                     if (subframeExecutable == null || frame[0] != NvencSubframe.Marker || (frame[1] & NvencSubframe.Last) != 0)
@@ -619,8 +629,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         for (int i = 0; i < 4 && outgoingAudioAndControl.Reader.TryRead(out var packet); i++)
         {
             hasAudioOrControl = true;
-            if (packet.Kind == Wire.Audio && (opusAudio || udpPcmActive) && udpMedia?.IsClientReady == true
-                && udpMedia.TrySendAudioPacket(packet.Data))
+            if (packet.Kind == Wire.Audio && audio.TrySendUdp(packet.Data))
             {
                 continue;
             }
@@ -651,12 +660,12 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             if (captured == 0 && sent == 0) continue;
 
             double sentFps = sent / seconds;
-            bool slow = sentFps < fps * 0.9;
+            bool slow = sentFps < targetFps * 0.9;
             if (slow || dropped > 0 || wasSlow != slow)
             {
                 double writeMs = sent == 0 ? 0 : Stopwatch.GetElapsedTime(0, writeTicks).TotalMilliseconds / sent;
                 string droppedNote = dropped > 0 ? $", dropped {dropped}" : "";
-                log(FormattableString.Invariant($"Video throughput: FFmpeg {captureFps:F1} FPS, sent {sentFps:F1} FPS, {sentMbps:F1} Mbps, queue waits {waits}{droppedNote}, TLS write avg {writeMs:F2} ms."));
+                log(FormattableString.Invariant($"Video throughput: FFmpeg {captureFps:F1} FPS, sent {sentFps:F1} FPS, {sentMbps:F1} Mbps, queue waits {waits}{droppedNote}, media write avg {writeMs:F2} ms."));
             }
             wasSlow = slow;
         }
@@ -673,13 +682,58 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         var sample = Volatile.Read(ref networkSample);
         if (sample != null && current - sample.RecordedAt > 4_000) sample = null;
         int previous = adaptiveRate.Target;
-        int rate = adaptiveRate.Update(current, fps, captureFps, sample?.Rtt, sample?.ArrivalFps, sendBlocked, sentMbps);
-        if (rate == 0) return;
+        int rate = adaptiveRate.Update(current, targetFps, captureFps, sample?.Rtt, sample?.ArrivalFps, sendBlocked, sentMbps, sample?.LostPermille);
+        // ApplyTier publishes the final rate and restarts capture itself.
+        if (UpdateAdaptiveTier(current, captureFps, sample, sendBlocked, rate != 0)) return;
+        if (rate != 0)
+        {
+            Interlocked.Increment(ref abrChanges);
+            Volatile.Write(ref abrRestartRequestedAt, Stopwatch.GetTimestamp());
+            log($"Adaptive video rate: {previous} -> {rate} Mbps (RTT {sample?.Rtt.ToString() ?? "–"} ms, send blocked {sendBlocked}).");
+            Interlocked.Exchange(ref pendingRateNotice, rate);
+            mediaReady.Writer.TryWrite(true);
+            RequestCaptureRestart();
+        }
+    }
 
+    // Unified adaptive tier (steps 2, 3 and 5). Runs on the same 2 s
+    // samples as ABR, with the same congestion signals. A tier change
+    // restarts the encoder with the new size/FPS (the same restart ABR uses
+    // for bitrate), and the client is told the new format before the first
+    // keyframe. The ABR bitrate ceiling is re-based to the new tier so it
+    // does not keep pushing a bitrate the lower tier cannot use (step 5).
+    private bool UpdateAdaptiveTier(long now, double captureFps, NetworkSample? sample, bool sendBlocked, bool rateChanged)
+    {
+        if (adaptiveTier == null || !adaptiveTier.CanStep) return false;
+        int previousIndex = adaptiveTier.Index;
+        var next = adaptiveTier.Update(now, targetFps, captureFps, sample?.Rtt, sample?.ArrivalFps, sendBlocked, sample?.LostPermille);
+        if (next == null) return false;
+
+        tierBeforeChange = previousIndex;
+        noFrameAttemptsAfterTierChange = 0;
+        ApplyTier(rateChanged);
+        log($"Adaptive tier: {targetSize.Width}x{targetSize.Height} @{targetFps} fps"
+            + $" (ceiling {adaptiveTier.Ceiling.Height}p{adaptiveTier.Ceiling.Fps}, RTT {sample?.Rtt.ToString() ?? "–"} ms, dropped {sample?.LostPermille?.ToString() ?? "–"}‰, send blocked {sendBlocked}).");
+        return true;
+    }
+
+    // Applies the tier controller's current rung: new encode size/FPS,
+    // re-based ABR ceiling, VideoFormat notice, encoder restart.
+    private void ApplyTier(bool rateChanged = false)
+    {
+        var tier = adaptiveTier!.Current;
+        targetSize = VideoCapture.Fit(monitorBounds.Width, monitorBounds.Height, tier.Height);
+        targetFps = tier.Fps;
+        int ceiling = adaptiveTier.CurrentBitrateCeiling();
+        if (adaptiveRate != null && (rateChanged || adaptiveRate.Maximum != ceiling))
+        {
+            adaptiveRate.SetMaximum(ceiling);
+            Interlocked.Exchange(ref pendingRateNotice, adaptiveRate.Target);
+        }
         Interlocked.Increment(ref abrChanges);
+        Interlocked.Increment(ref tierChanges);
         Volatile.Write(ref abrRestartRequestedAt, Stopwatch.GetTimestamp());
-        log($"Adaptive video rate: {previous} -> {rate} Mbps (RTT {sample?.Rtt.ToString() ?? "–"} ms, send blocked {sendBlocked}).");
-        Interlocked.Exchange(ref pendingRateNotice, rate);
+        lock (pendingFormatLock) { pendingFormat = (targetSize.Width, targetSize.Height, targetFps); }
         mediaReady.Writer.TryWrite(true);
         RequestCaptureRestart();
     }
@@ -692,10 +746,12 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         long dropped = Volatile.Read(ref totalDroppedFrames);
         double avgFps = sent / seconds;
         int changes = Volatile.Read(ref abrChanges);
+        int tierChangeCount = Volatile.Read(ref tierChanges);
         int samples = Volatile.Read(ref abrRestartSamples);
         long avgRestart = samples > 0 ? Volatile.Read(ref abrRestartTotalMs) / samples : 0;
         long maxRestart = Volatile.Read(ref abrRestartMaxMs);
         string abrNote = changes > 0 ? $", ABR {changes} (restart avg {avgRestart}ms / max {maxRestart}ms)" : "";
+        if (tierChangeCount > 0) abrNote += $", tier {tierChangeCount} (now {targetSize.Width}x{targetSize.Height} @{targetFps})";
         log(FormattableString.Invariant($"Session summary: {(int)seconds}s, {activeCaptureMode}, avg {avgFps:F1} FPS, sent {sent}, dropped {dropped}{abrNote}."));
     }
 
@@ -762,33 +818,89 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         }
     }
 
+    // UDP input handler, called on the UDP media receive thread. Only absolute
+    // pointer input (mode 0/1) is accepted over UDP; it goes through the same
+    // thread-safe input queue as the TCP path. Gamepad and keyboard stay on TCP
+    // because they need the input router's state. The lock-screen check is not bypassed.
+    private void DispatchUdpInput(byte kind, byte[] data)
+    {
+        if (kind != Wire.Pointer || data.Length != 8 || data[0] > 1 || data[1] > 2) return;
+        if (inputRouter.IsBlockedByLockScreen()) return;
+        input.Update(data[0], data[1], BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(2)),
+            BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(4)), BinaryPrimitives.ReadInt16BigEndian(data.AsSpan(6)),
+            monitorBounds);
+    }
+
     private async Task ReadInput(CancellationToken token)
     {
-        var router = new InputRouter(input, EnsureVirtualGamepad, secureDesktopEnabled, gamepadTiming);
+        var router = inputRouter;
         using var deadline = new CancellationTokenSource();
         using var cancelRegistration = token.Register(static state => ((CancellationTokenSource)state!).Cancel(), deadline);
         while (!token.IsCancellationRequested)
         {
             if (!deadline.TryReset()) throw new OperationCanceledException(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(5));
-            var (kind, data) = await Wire.Read(stream, 10, deadline.Token);
+            var (kind, data) = await Wire.Read(stream, 64, deadline.Token);
             if (kind == Wire.Ping && data.Length == 8)
             {
                 if (gamepadLease != null) await gamepadLease.Gamepad.ReleaseIfStaleAsync(deadline.Token);
                 SendAudioOrControl(Wire.Pong, data);
                 continue;
             }
-            if (kind == Wire.NetworkFeedback && data.Length == 8 && adaptiveRate != null)
+            if (kind == Wire.ProbeRequest && probeOnly && udpMedia != null)
+            {
+                var request = NetworkProbe.Request.Parse(data);
+                await NetworkProbe.RunAsync(udpMedia, stream, request, log, token);
+                continue;
+            }
+            // NetworkFeedback: rtt(4) + arrivalFps(4) [+ lostPermille(4) + recoveredPermille(4)].
+            // Old clients send 8 bytes; new clients send 16. Accept both.
+            // lostPermille (frames lost after FEC and retransmit, per 1000)
+            // is kept in the sample so the adaptive tier can treat dropped
+            // frames as congestion; it is null for 8-byte feedback.
+            if (kind == Wire.NetworkFeedback && data.Length is 8 or 16 &&
+                (adaptiveRate != null || udpMedia != null))
             {
                 int rtt = BinaryPrimitives.ReadInt32BigEndian(data);
                 int arrivalFps = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(4));
+                int? lostPermille = null;
+                if (data.Length == 16 && udpMedia != null)
+                {
+                    int lp = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(8));
+                    int recoveredPermille = BinaryPrimitives.ReadInt32BigEndian(data.AsSpan(12));
+                    if (lp is >= 0 and <= 1000 && recoveredPermille is >= 0 and <= 1000)
+                    {
+                        lostPermille = lp;
+                        int groupSize = adaptiveFec.Update(Environment.TickCount64, lp, recoveredPermille);
+                        if (groupSize != 0)
+                        {
+                            udpMedia.SetFecGroupSize(groupSize);
+                            log($"適応型FEC：グループサイズを {groupSize} に変更しました（ロス {lp / 10.0:F1}%、FEC回復 {recoveredPermille / 10.0:F1}%）");
+                        }
+                    }
+                }
                 if (rtt is >= 0 and <= 5_000 && arrivalFps is >= 0 and <= 240)
-                    Volatile.Write(ref networkSample, new(rtt, arrivalFps, Environment.TickCount64));
+                    Volatile.Write(ref networkSample, new(rtt, arrivalFps, Environment.TickCount64, lostPermille));
                 continue;
             }
             if (kind == Wire.KeyframeRequest && data.Length == 0)
             {
                 RequestSubframeKeyframe();
+                continue;
+            }
+            // Selective retransmission: frameId(4) + shardCount(1) + shardIndex(2) each.
+            if (kind == Wire.RetransmitRequest && data.Length >= 5 && udpMedia != null)
+            {
+                int shardCount = data[4];
+                if (data.Length == 5 + shardCount * 2 && shardCount is >= 1 and <= 16)
+                {
+                    uint frameId = BinaryPrimitives.ReadUInt32BigEndian(data);
+                    for (int i = 0; i < shardCount; i++)
+                    {
+                        int shardIndex = BinaryPrimitives.ReadUInt16BigEndian(data.AsSpan(5 + i * 2, 2));
+                        udpMedia.TryResendShard(frameId, shardIndex);
+                    }
+                }
                 continue;
             }
             if (router.IsBlockedByLockScreen()) continue;
@@ -831,11 +943,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     {
         gamepadLease?.Dispose();
         gamepadLease = null;
-        if (capture != null) await capture.DisposeAsync();
-        opusEncoder?.Dispose();
-        opusEncoder = null;
-        audioRedirect?.Dispose();
-        audioRedirect = null;
+        await audio.DisposeAsync();
         input.Dispose();
         lock (captureGate) captureRestart.Dispose();
     }

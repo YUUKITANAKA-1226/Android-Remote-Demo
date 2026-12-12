@@ -11,7 +11,7 @@ public sealed record HostOptions(IPAddress? Address, string Ffmpeg, string Encod
     string? MonitorId = null, bool MutePcSpeaker = false, bool ListenAllLocal = false,
     string? DataDirectory = null, bool UseMachineKeySet = false, bool EnableUsbAdb = true,
     bool AllowSecureDesktop = false, bool Auto1080pSingleMonitor = false,
-    Func<(string Ssid, string Passphrase)?>? HotspotCredentialsProvider = null,
+    Func<(string Ssid, string Passphrase, string? Authentication)?>? HotspotCredentialsProvider = null,
     Func<ServiceSettings>? SessionSettingsProvider = null);
 public sealed record VideoListener(IPAddress Address, int Port, string Fingerprint);
 public sealed record HostApproval(Guid Id, string Device, bool RegistersDevice, string? ConfirmationCode = null);
@@ -214,12 +214,24 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                     using var udpMedia = !isUsb && hello.PreferUdp
                         ? UdpMediaSession.TryCreate(peer.Address, log, altHotspot, tuning, hello.PreferFecSplit)
                         : null;
+                    // Opt in at connection time. Keep polling after an explicit
+                    // zero so the same test session can repeat a bandwidth dip.
+                    int readingLimit = 0;
+                    await using var limitTimer = udpMedia != null && tuning.UdpBandwidthLimitKbps > 0 && !hello.ProbeOnly
+                        ? new System.Threading.Timer(_ =>
+                        {
+                            if (Interlocked.Exchange(ref readingLimit, 1) != 0) return;
+                            try { udpMedia.SetBandwidthLimit(GetSessionSettings().UdpBandwidthLimitKbps); }
+                            finally { Volatile.Write(ref readingLimit, 0); }
+                        }, null, 1000, 1000)
+                        : null;
                     var sessionConfig = new RemoteSessionConfig(
                         options.Ffmpeg, options.Encoder, selectedMonitor, monitorBounds, size,
                         hello.Fps, hello.Bitrate, options.MutePcSpeaker, isUsb,
                         tuning, monitorCount, activeMonitorIndex, options.AllowSecureDesktop, codec,
                         hello.AdaptiveBitrate, hello.PreferOpus, hello.SupportsRumble, hello.PreferSubframes,
-                        hello.PreferUdpPcm, hello.PreferOpus5);
+                        hello.PreferUdpPcm, hello.PreferOpus5, hello.ProbeOnly, hello.MaxFpsOrDefault,
+                        hello.MaxHeightOrDefault, hello.PreferLargeVbv, rfcomm?.LocalAddress);
                     await using var stream = new RemoteSession(ssl, sessionConfig, sharedGamepad, log, udpMedia);
                     streaming.SetStreamingClient(isUsb ? $"{hello.Name} (USB-C)" : device);
                     string codecName = codec.ToDisplayName();
@@ -310,7 +322,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
         }
         string cleanSsid = new string(creds.Ssid.Where(c => !char.IsControl(c)).ToArray()).Trim();
         string cleanPass = new string(creds.Passphrase.Where(c => !char.IsControl(c)).ToArray());
-        byte[] body = System.Text.Encoding.UTF8.GetBytes($"{cleanSsid}\n{cleanPass}");
+        byte[] body = hello.HotspotResponse(cleanSsid, cleanPass, creds.Authentication);
         await Wire.Write(ssl, Wire.HotspotConfig, body, token);
         log($"Synced mobile hotspot credentials over TLS to registered device {hello.Name} ({peerAddress}).");
     }

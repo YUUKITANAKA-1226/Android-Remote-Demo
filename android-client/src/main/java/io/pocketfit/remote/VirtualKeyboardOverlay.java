@@ -57,6 +57,10 @@ final class VirtualKeyboardOverlay {
         static KeyDef ch(String normal, String shifted, int hid, int vk) {
             return new KeyDef(normal, shifted, hid, vk, 1f, KeyRole.CHAR);
         }
+        // 幅指定つき文字キー（行の重み合計をそろえるための端キー用）。
+        static KeyDef chw(String normal, String shifted, int hid, int vk, float weight) {
+            return new KeyDef(normal, shifted, hid, vk, weight, KeyRole.CHAR);
+        }
         static KeyDef special(String label, int hid, int vk, float weight) {
             return new KeyDef(label, label, hid, vk, weight, KeyRole.CHAR);
         }
@@ -68,6 +72,9 @@ final class VirtualKeyboardOverlay {
         }
     }
 
+    // 全行の重み合計を 15.0 にそろえてある。スマホのキーボードのように
+    // キーが縦にきれいに並び、十字キーで真上のキーに移動できるようにするため。
+    // (各行の幅が違うと、同じ列でもX位置がずれて思ったキーに飛ばない)
     private static final KeyDef[][] LAYOUT = {
             // Row 0: JIS numbers & top symbols + BackSpace
             {
@@ -75,30 +82,30 @@ final class VirtualKeyboardOverlay {
                     KeyDef.ch("4", "$", 0x21, 0x34), KeyDef.ch("5", "%", 0x22, 0x35), KeyDef.ch("6", "&", 0x23, 0x36),
                     KeyDef.ch("7", "'", 0x24, 0x37), KeyDef.ch("8", "(", 0x25, 0x38), KeyDef.ch("9", ")", 0x26, 0x39),
                     KeyDef.ch("0", "0", 0x27, 0x30), KeyDef.ch("-", "=", 0x2D, 0xBD), KeyDef.ch("^", "~", 0x2E, 0xDE),
-                    KeyDef.ch("¥", "|", 0x89, 0xDC), KeyDef.special("BS", 0x2A, 0x08, 1.5f)
+                    KeyDef.ch("¥", "|", 0x89, 0xDC), KeyDef.special("BS", 0x2A, 0x08, 2.0f)
             },
             // Row 1: Q-P + JIS @ [ ]
             {
-                    KeyDef.ch("q", "Q", 0x14, 0x51), KeyDef.ch("w", "W", 0x1A, 0x57), KeyDef.ch("e", "E", 0x08, 0x45),
+                    KeyDef.chw("q", "Q", 0x14, 0x51, 2.0f), KeyDef.ch("w", "W", 0x1A, 0x57), KeyDef.ch("e", "E", 0x08, 0x45),
                     KeyDef.ch("r", "R", 0x15, 0x52), KeyDef.ch("t", "T", 0x17, 0x54), KeyDef.ch("y", "Y", 0x1C, 0x59),
                     KeyDef.ch("u", "U", 0x18, 0x55), KeyDef.ch("i", "I", 0x0C, 0x49), KeyDef.ch("o", "O", 0x12, 0x4F),
                     KeyDef.ch("p", "P", 0x13, 0x50), KeyDef.ch("@", "`", 0x2F, 0xC0), KeyDef.ch("[", "{", 0x30, 0xDB),
-                    KeyDef.ch("]", "}", 0x31, 0xDD)
+                    KeyDef.chw("]", "}", 0x31, 0xDD, 2.0f)
             },
             // Row 2: A-L + JIS ; : + Enter
             {
-                    KeyDef.ch("a", "A", 0x04, 0x41), KeyDef.ch("s", "S", 0x16, 0x53), KeyDef.ch("d", "D", 0x07, 0x44),
+                    KeyDef.chw("a", "A", 0x04, 0x41, 2.0f), KeyDef.ch("s", "S", 0x16, 0x53), KeyDef.ch("d", "D", 0x07, 0x44),
                     KeyDef.ch("f", "F", 0x09, 0x46), KeyDef.ch("g", "G", 0x0A, 0x47), KeyDef.ch("h", "H", 0x0B, 0x48),
                     KeyDef.ch("j", "J", 0x0D, 0x4A), KeyDef.ch("k", "K", 0x0E, 0x4B), KeyDef.ch("l", "L", 0x0F, 0x4C),
-                    KeyDef.ch(";", "+", 0x33, 0xBB), KeyDef.ch(":", "*", 0x34, 0xBA), KeyDef.special("Enter", 0x28, 0x0D, 2.0f)
+                    KeyDef.ch(";", "+", 0x33, 0xBB), KeyDef.ch(":", "*", 0x34, 0xBA), KeyDef.special("Enter", 0x28, 0x0D, 3.0f)
             },
             // Row 3: Shift + Z-M + , . / \ + Up
             {
-                    KeyDef.mod("Shift", KeyRole.MOD_SHIFT, 1.5f),
+                    KeyDef.mod("Shift", KeyRole.MOD_SHIFT, 2.0f),
                     KeyDef.ch("z", "Z", 0x1D, 0x5A), KeyDef.ch("x", "X", 0x1B, 0x58), KeyDef.ch("c", "C", 0x06, 0x43),
                     KeyDef.ch("v", "V", 0x19, 0x56), KeyDef.ch("b", "B", 0x05, 0x42), KeyDef.ch("n", "N", 0x11, 0x4E),
                     KeyDef.ch("m", "M", 0x10, 0x4D), KeyDef.ch(",", "<", 0x36, 0xBC), KeyDef.ch(".", ">", 0x37, 0xBE),
-                    KeyDef.ch("/", "?", 0x38, 0xBF), KeyDef.ch("\\", "_", 0x87, 0xE2), KeyDef.special("↑", 0x52, 0x26, 1.1f)
+                    KeyDef.ch("/", "?", 0x38, 0xBF), KeyDef.ch("\\", "_", 0x87, 0xE2), KeyDef.special("↑", 0x52, 0x26, 2.0f)
             },
             // Row 4: IME, modifiers, Tab, Muhenkan, Space, Henkan, Esc, arrows, Close
             {
@@ -107,7 +114,7 @@ final class VirtualKeyboardOverlay {
                     KeyDef.mod("Alt", KeyRole.MOD_ALT, 1.0f),
                     KeyDef.special("Tab", 0x2B, 0x09, 1.0f),
                     KeyDef.special("無変", 0x8B, 0x1D, 1.2f),
-                    KeyDef.special("Space", 0x2C, 0x20, 2.3f),
+                    KeyDef.special("Space", 0x2C, 0x20, 3.0f),
                     KeyDef.special("変換", 0x8A, 0x1C, 1.3f),
                     KeyDef.special("Esc", 0x29, 0x1B, 1.0f),
                     KeyDef.special("←", 0x50, 0x25, 0.95f),
@@ -425,15 +432,41 @@ final class VirtualKeyboardOverlay {
 
     private void moveFocus(int dx, int dy) {
         if (dy != 0) {
-            float oldRatio = LAYOUT[focusRow].length <= 1 ? 0f : focusCol / (float) (LAYOUT[focusRow].length - 1);
+            // 縦移動はキーの中心X位置で合わせる。行ごとにキーの幅・個数が違うため、
+            // 列番号の比率では真上のキーに飛ばない。スマホのキーボードのように、
+            // 中心が一番近いキーを選ぶ。
+            float centerX = keyCenterX(focusRow, focusCol);
             focusRow = (focusRow + dy + LAYOUT.length) % LAYOUT.length;
-            focusCol = Math.round(oldRatio * (LAYOUT[focusRow].length - 1));
+            focusCol = nearestKeyByCenterX(focusRow, centerX);
         }
         if (dx != 0) {
             int cols = LAYOUT[focusRow].length;
             focusCol = (focusCol + dx + cols) % cols;
         }
         refreshVisuals();
+    }
+
+    // 指定キーの中心X位置（行幅に対する割合 0〜1）。
+    private float keyCenterX(int row, int col) {
+        float total = 0f;
+        for (var d : LAYOUT[row]) total += d.weight;
+        float before = 0f;
+        for (int i = 0; i < col; i++) before += LAYOUT[row][i].weight;
+        return (before + LAYOUT[row][col].weight / 2f) / total;
+    }
+
+    // 指定行で、中心Xが target に一番近いキーの列番号。
+    private int nearestKeyByCenterX(int row, float target) {
+        int best = 0;
+        float bestDist = Float.MAX_VALUE;
+        for (int c = 0; c < LAYOUT[row].length; c++) {
+            float dist = Math.abs(keyCenterX(row, c) - target);
+            if (dist < bestDist) {
+                bestDist = dist;
+                best = c;
+            }
+        }
+        return best;
     }
 
     private void activateKey(KeyDef key) {

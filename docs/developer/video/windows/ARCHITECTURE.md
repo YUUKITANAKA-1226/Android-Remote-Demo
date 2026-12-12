@@ -60,14 +60,14 @@ flowchart LR
 
 - **キャプチャ**: `ddagrab`（DXGI Desktop Duplication）を優先します。等倍かつ NVIDIA GPU のときは D3D11 のゼロコピー、縮小時は NV12 転送で PCIe の負荷を減らします。`ddagrab` が使えない環境では `gdigrab` へフォールバックします（`gdigrab` は出力レートを制限しないため、`fps` フィルターで要求 FPS に固定します）。配信するモニターは、DXGI で列挙して選びます。NVENC でエンコーダーが NVIDIA ではないアダプター 0 のモニター（内蔵 GPU + NVIDIA のノート PC）を取るときは、`-init_hw_device` / `-filter_hw_device` を渡しません。渡すと NVENC に別ベンダーの D3D11 デバイスが渡り、`OpenEncodeSessionEx failed: no encode device` で失敗するためです（`VideoCapture.DdaNeedsOwnDevice`）。この経路は映像を CPU メモリへダウンロードします。
 - **エンコード**: NVENC / AMF / QSV / CPU で、**AV1（IVF）/ HEVC / H.264（FLV）** を、フレーム単位で即時に送出します。AV1 は NVENC のみ、HEVC は `hevc_nvenc` / `hevc_amf` / `hevc_qsv` に対応します（`VideoCapture.HevcEncoderName`）。`av1_nvenc` と HEVC エンコーダーは、自動プローブしてフォールバックします。キーフレーム間隔は `keyframe_interval_ms`（既定 1000 ms）から GOP 長を計算します。
-- **自動ビットレート**: `AdaptiveVideoRate` が、回線状況に応じてビットレートを調整します。
+- **自動ビットレート**: `AdaptiveVideoRate` が、回線状況に応じてビットレートを調整します。さらに混雑が続くときは、適応ティア（`AdaptiveTier`、§7 参照）が FPS・解像度を一段ずつ下げます。
 - **NVENC サブフレーム転送**: 試験設定を有効にしたセッションで、NVIDIA GPU の DXGI Desktop Duplication と NVENC のサブフレーム読み出しを使います（H.264 / HEVC / AV1 に対応）。
   - DXGI のハードウェアカーソル情報（`COLOR` / `MASKED_COLOR` / `MONOCHROME`）を、D3D11 のピクセルシェーダーでフレームに合成します。
   - H.264 / HEVC は 4 スライス、AV1 は 1×4 タイルで圧縮し、読み出せた分から転送します。
   - イベント駆動キャプチャ（`--event-capture`）では、周期の 85% ガードの後に `AcquireNextFrame(16)` で画面の更新を待ち、描画完了からの位相ずれを抑えます。
   - 対応するヘルパー（`PocketFitNvenc.exe`）を起動できない場合や、セキュアデスクトップでは、FFmpeg のフレーム転送を使います。
   - UDP では、読み出しのたびに既存のシャードと FEC の処理を適用し、UDP×2 では両回線へ送ります。
-- **UDP メディア転送**: 映像フレームを 1280B のシャードに分け、8:1 のインターリーブ XOR FEC とマイクロペーシングを適用します。ホストは、大きな映像データの UDP 送信をバーストで区切ります。UDP が未確立のとき、または UDP の送信に失敗したときは、TLS/TCP にフォールバックします。USB-C 直接接続では、全通信が TLS/TCP を通ります。
+- **UDP メディア転送**: 映像フレームを 1280B のシャードに分け、インターリーブ XOR FEC とマイクロペーシングを適用します。FEC のグループサイズは適応型 FEC（§7 参照）で 4〜16 のあいだで変わります。ホストは、大きな映像データの UDP 送信をバーストで区切ります。UDP が未確立のとき、または UDP の送信に失敗したときは、TLS/TCP にフォールバックします。USB-C 直接接続では、全通信が TLS/TCP を通ります。
 - **キーフレーム要求**: Android からの要求を、直接 NVENC で配信中は、サブフレームヘルパーへ伝えてキーフレームを作らせます。
 
 ## 4. 音声パイプライン
@@ -88,8 +88,55 @@ flowchart LR
 ## 6. 主要モジュール
 
 - **配信・コア**: `HostRuntime`、`HostState` + `PeerThrottleTable`、`RemoteSession`、`AudioRouting`、`OpusAudioEncoder`
-- **映像・転送**: `VideoCapture` + `VideoStreamDemuxer`、`DxgiDisplay`、`AdaptiveVideoRate`、`UdpMediaSession`、`DesktopProcess`、`StreamHelpers`、`Wire`、`windows-host/nvenc-subframe/main.cpp`
+- **映像・転送**: `VideoCapture` + `VideoStreamDemuxer`、`DxgiDisplay`、`AdaptiveVideoRate`、`AdaptiveTier`、`AdaptiveFec`、`NetworkProbe`、`UdpMediaSession`、`DesktopProcess`、`StreamHelpers`、`Wire`、`windows-host/nvenc-subframe/main.cpp`
 - **サービス・IPC・セキュリティ**: `ServiceProtocol`（DTO/定数）、`ServiceIpc`（Server/Client、パイプ ACL）、`CallerIdentity`（トークン/PID/実行ファイルの検査）、`WindowsServiceHost`、`ServiceInstaller`、`HostStorage`、`TrustedDevices`、`FirewallSetup`、`UsbAdbBridge`
 - **トレイ（`windows-tray/`）**: `Program`、`ServiceWorker`、`HostForm`（`.cs` / `.Settings.cs` / `.Hosting.cs` / `.Status.cs`: 上部のステータスヘッダー、承認バナー、4 タブ構成）、`MobileHotspot`、`UiBuilder`、`TrayDialogs`、`EncoderPresentation`、`BinaryUpdateWatcher`、`TrayHelpers`、`TraySettings`、`FfmpegSetup`、`ViiperSetup`
 
 配信開始時に、Android の `RemotePrefs` と Windows の `ServiceSettings` を読み込み、再試行、並べ替え、UDP 送信、ABR、VIIPER の設定を適用します。サービスモードの Windows 設定は、`%ProgramData%\PocketFitRemote\service-settings.json` に保存します。設定値と診断ログの見方は、[USER_GUIDE](../../../user/USER_GUIDE.md#詳細調整) を参照してください。
+
+## 7. 弱い回線での配信品質維持
+
+プロトコル全体の概要は [protocol/ARCHITECTURE.md](../../protocol/ARCHITECTURE.md#8-弱い回線での配信品質維持) を参照してください。ここではホスト側の実装をまとめます。
+
+### 適応ティア（`AdaptiveTier.cs`）
+
+配信中に回線が混雑したら、FPS と解像度を一段ずつ下げる仕組みです。ABR（ビットレートのみ）では足りない大幅な回線悪化に対応します。
+
+- **はしご**: 上限（事前診断適用前のユーザー指定値）から一段ずつ下がります。1080p60 → 1080p30 → 900p30 → 720p30 → 540p30 → 480p30（1080p30 開始なら 1080p30 から、720p60 開始なら 720p60 → 720p30 → 540p30 → 480p30、1440p60 開始なら 1440p60 → 1440p30 → 1080p30 → …）。下限は 480p30 です。
+- **信号**: Android の `NetworkFeedback`（16 バイト形式）にある `lostPermille`（FEC・再送のあとで復元できなかったフレームの割合、1000 分率）が主信号です。10‰超が軽度、100‰超が深刻です。到着 FPS が目標の 80% 未満、RTT が 50 ms 以上または基準値より 30 ms 以上の増加、送信キューの詰まりも信号になります。ゲーム自体の描画 FPS が低いことを混雑と誤認しないよう、ロス率・到着・RTT の判定はキャプチャ FPS が目標の 85% 以上のときだけ有効です。ABR が有効なときだけ動きます。
+- **タイミング**: 軽度は 2 標本連続（約 4 秒）で 1 段階下げ、深刻は 1 標本（約 2 秒）で最大 2 段階下げます。段階を変えたあとは 4 秒のクールダウンがあります。回復は 15 標本連続（約 30 秒）安定してから 1 段階上げます。上げるには `lostPermille` が 10‰以下に戻っていることも条件です。段階上げから 30 秒以内にまた混雑したら、1 段階ではなく 2 段階下げます。
+- **切り替え**: `VideoCapture.Fit` で取り込みサイズを変え、エンコーダーを再起動します（キャプチャは止めません）。切り替え前に `VideoFormat (28)` を送り、新しいフォーマットの最初のキーフレームから始めます。送信カウンタ（nonce の元）は再構成時もリセットしません。
+- **失敗時の復帰**: 切り替え後に 2 回連続でフレームが出なければ、前の段階に戻します。戻した段階上げは、再発の記録から消します（往復を防ぐため）。
+- **ABR との統合**: ABR のビットレート上限を、現在の段階のビットレートに付け替えます（段階表どおり）。段階が変わると ABR もその段階から始めます。
+
+なぜ `lostPermille` を主信号にしたか：適応型 FEC と選択的再送が効くと、到着 FPS は下がらないまま欠けたフレームだけが増えます。2026-12-12 の実機確認では、ロス 5% で到着 43〜60 fps・RTT 3〜6 ms のまま、欠が 1 分で 1258→3353 に増えました。到着 FPS だけでは混雑を検知できません。
+
+なぜ上げるのを遅くしたか：以前は約 10 秒で上げていましたが、ロス 5%・1440p90 の実機確認でハンチングが起きました。1 段下がると欠率が 0‰ になり、約 10 秒でまた上がって、また下がる、を約 3.5 分で 16 回繰り返し、解像度まで下がりませんでした。回復を約 30 秒に延ばし、再発時は 2 段階下げるようにしてからは、欠の増加が約 9 分の 1 になりました。
+
+### 事前回線診断（`NetworkProbe.cs`）
+
+接続前に、実際の配信経路を測ります。HELLO の `probe` トークンでプローブ専用セッションを開始します。ホストは READY を返しますが、映像キャプチャは行わず、入力・プローブ処理だけを動かします。
+
+- **測定**: 段階は 1 / 2 / 4 / 6 / 8 / 10 / 15 / 20 / 30 Mbps、各 2 秒（約 18 秒）。1200B のパケットをペーシング送信します。ロス率 1% 未満を満たす最高の段階を安定帯域とし、映像ビットレートは安定帯域の 67% を推奨します。
+- **注意**: 診断パケットはロス再現・帯域制限の対象外です。診断中はホストがプローブ処理で TCP をブロックするため、RTT が「-」になることがあります。Tailscale の P2P／DERP 判別は未実装です。
+
+### 適応型 FEC（`AdaptiveFec.cs`）
+
+FEC のグループサイズを 4・6・8・12・16 のあいだで調整します。`lostPermille` が 10‰超で 1 段階小さく（冗長度を上げ）、5 標本連続でクリーンなら 1 段階大きくします。最大で 4 秒に 1 段階まで。Android はホストが `adfec` を広告しているときだけ、16 バイトの `NetworkFeedback`（RTT + 到着 FPS + `lostPermille` + `recoveredPermille`）を送ります。
+
+### 選択的再送
+
+ホストが直近 16 フレームを保持し、Android の `RetransmitRequest (27)`（TCP 経由、最大 8 シャード）に応じて、要求されたシャードだけ通常の暗号化 UDP 経路で再送します。
+
+### パケットペーシング
+
+映像のバースト送信を、1 パケットずつ均等間隔に切り替えられます（`udp_per_packet_pacing`、既定オフ）。平均速度は同じです。トレイ UI にはありません。
+
+### 検証用の設定（ロス再現・帯域制限）
+
+`%ProgramData%\PocketFitRemote\service-settings.json` に書くテスト専用設定です。接続のたびに読み直します（サービスの再起動は不要）。
+
+- **`udp_drop_percent`**（0〜50、既定 0）: 送信する UDP メディアパケットを、指定した割合でランダムに落とします。パケットを落としてもシーケンスと nonce は進むため、ロスとして検出されます。診断パケットは落としません。
+- **`udp_bandwidth_limit_kbps`**（0〜50000、既定 0＝制限なし）: 送信量に上限を設けます。トークンバケット方式で、足りない分はパケットを落とさず待ちます。送信キューが詰まるため、適応ティアが段を下げます。診断パケットは制限の対象外です。実用範囲は 1000〜20000 kbps です。
+
+ロス再現はランダムな単発ロスで、FEC と再送が直しやすいため、段が解像度まで下がりにくいことが実機で確認されています。解像度まで下げるには、帯域制限で送れる量そのものを絞るのが確実です。

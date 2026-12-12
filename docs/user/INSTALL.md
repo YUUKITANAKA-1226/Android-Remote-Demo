@@ -2,7 +2,7 @@
 
 対象は Windows 11 x64 と KONKR Pocket Fit（または一般的な Android 9 以降のスマートフォン／タブレット＋Bluetooth／USB-C コントローラー）です。GitHub Releases などで用意した `PocketFitRemote-x64.msi`（または `PocketFitRemote.exe`）と `android-client-debug.apk` をそのまま持ち込んでインストールできます。配布ファイルが手元にない場合は [ソースからビルド](#ソースからビルド) を参照してください。
 
-このブランチのソースは **Windows 1.3.22** と **Android 0.36** です。更新する場合も、Windows は MSI、Pocket Fit は APK を上書きインストールできます（APK は同じ署名が必要です）。
+このブランチのソースは **Windows 1.3.23** と **Android 0.36** です。更新する場合も、Windows は MSI、Pocket Fit は APK を上書きインストールできます（APK は同じ署名が必要です）。
 
 詳細調整は使用するビルドに応じて表示されます。Windows ホストと Android アプリを更新したら、[詳細調整](USER_GUIDE.md#詳細調整) と [配信ログと診断](USER_GUIDE.md#配信ログと診断) を参照してください。
 

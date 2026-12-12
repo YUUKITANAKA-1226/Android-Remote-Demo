@@ -6,8 +6,11 @@ import java.util.ArrayDeque;
 // The transport locks this queue while checking readiness, enqueuing, or waiting for input.
 final class ControlQueue {
     private static final int MAX_URGENT_EVENTS = 64;
-    private final ArrayDeque<byte[]> urgent = new ArrayDeque<>();
+    private record Queued(byte[] frame, long queuedNs) {}
+    private long count, totalNs, maxNs;
+    private final ArrayDeque<Queued> urgent = new ArrayDeque<>();
     private byte[] pendingGamepad;
+    private long pendingGamepadNs, polledGamepadNs;
     private int lastGamepadDigital = -1;
     private int dx, dy, wheel, heldButtons;
     private boolean pendingMove;
@@ -46,6 +49,7 @@ final class ControlQueue {
             addUrgent(Wire.frame(Wire.GAMEPAD, report));
         } else {
             pendingGamepad = report.clone();
+            pendingGamepadNs = System.nanoTime();
         }
     }
 
@@ -67,17 +71,34 @@ final class ControlQueue {
     }
 
     byte[] poll() {
-        if (!urgent.isEmpty()) return urgent.pollFirst();
+        if (!urgent.isEmpty()) {
+            Queued item = urgent.removeFirst();
+            long wait = System.nanoTime() - item.queuedNs();
+            count++;
+            totalNs += wait;
+            maxNs = Math.max(maxNs, wait);
+            if (item.frame()[0] == Wire.GAMEPAD) polledGamepadNs = item.queuedNs();
+            return item.frame();
+        }
         if (pendingMove) return takeMove();
         if (pendingGamepad == null) return null;
         byte[] frame = Wire.frame(Wire.GAMEPAD, pendingGamepad);
+        polledGamepadNs = pendingGamepadNs;
         pendingGamepad = null;
         return frame;
     }
 
+    // Read under the transport lock immediately after polling a GAMEPAD.
+    long polledGamepadNs() { return polledGamepadNs; }
+
     private void addUrgent(byte[] frame) {
         if (urgent.size() >= MAX_URGENT_EVENTS) urgent.pollFirst();
-        urgent.addLast(frame);
+        urgent.addLast(new Queued(frame, System.nanoTime()));
+    }
+
+    synchronized String waitSummary() {
+        return "urgent reports=" + count + " queueUs(avg/max)="
+                + totalNs / Math.max(1, count) / 1000 + "/" + maxNs / 1000;
     }
 
     private byte[] takeMove() {
@@ -87,7 +108,7 @@ final class ControlQueue {
         return frame;
     }
 
-    private static byte[] pointerFrame(int mode, int buttons, int x, int y, int wheel) {
+    static byte[] pointerFrame(int mode, int buttons, int x, int y, int wheel) {
         byte[] payload = ByteBuffer.allocate(8).put((byte) mode).put((byte) buttons)
                 .putShort((short) x).putShort((short) y).putShort((short) wheel).array();
         return Wire.frame(Wire.POINTER, payload);

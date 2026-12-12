@@ -12,7 +12,7 @@ internal sealed class MobileHotspot(Action<string> log)
     private bool requested;
     private long nextRecheckAtMs;
 
-    public static (string Ssid, string Passphrase)? TryGetCredentials()
+    public static (string Ssid, string Passphrase, string? Authentication)? TryGetCredentials()
     {
         try
         {
@@ -22,7 +22,27 @@ internal sealed class MobileHotspot(Action<string> log)
             var cfg = manager.GetCurrentAccessPointConfiguration();
             string ssid = cfg.Ssid?.Trim() ?? "";
             string pass = cfg.Passphrase ?? "";
-            return ssid.Length > 0 ? (ssid, pass) : null;
+            if (ssid.Length == 0) return null;
+            // Older Windows builds expose SSID and passphrase but not the auth mode.
+            string? auth = null;
+            if (OperatingSystem.IsWindowsVersionAtLeast(10, 0, 26100))
+            {
+                try
+                {
+                    auth = cfg.AuthenticationKind switch
+                    {
+                        TetheringWiFiAuthenticationKind.Wpa2 => "wpa2",
+                        TetheringWiFiAuthenticationKind.Wpa3 => "wpa3",
+                        TetheringWiFiAuthenticationKind.Wpa3TransitionMode => "transition",
+                        _ => null
+                    };
+                }
+                catch (Exception e) when (e is COMException or NotSupportedException or InvalidOperationException or UnauthorizedAccessException)
+                {
+                    // Preserve the legacy two-field sync if only the new getter fails.
+                }
+            }
+            return (ssid, pass, auth);
         }
         catch (Exception error) when (error is COMException or UnauthorizedAccessException or InvalidOperationException or NotSupportedException)
         {

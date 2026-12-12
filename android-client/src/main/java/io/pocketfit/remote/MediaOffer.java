@@ -1,0 +1,201 @@
+package io.pocketfit.remote;
+
+import android.bluetooth.BluetoothAdapter;
+
+import java.io.IOException;
+import java.util.ArrayList;
+
+// The same offer drives HELLO serialization and READY validation. Each retry
+// builds a fresh offer after the caller has removed unsupported features.
+record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOpus,
+                  boolean requestOpus5, boolean requestUdp, boolean requestUdpPcm,
+                  boolean requestDualUdp, boolean requestFecSplit, boolean requestRumble,
+                  boolean requestSubframes, boolean requestLargeVbv) {
+    enum Fallback { OPTIONAL, COMPATIBLE, FIXED_RATE, H264, EXHAUSTED }
+
+    // State is local to one connection. Authentication retries reuse it;
+    // only an explicit rejection of optional features advances the fallback.
+    static final class Attempts {
+        private final boolean hasHevc;
+        private int codec;
+        private boolean adaptive, opus, udp, dualUdp, fecSplit, rumble, subframes, largeVbv;
+        private boolean lowLatencyAudio = true;
+
+        Attempts(StreamClient.Options options, boolean hasAv1, boolean hasHevc,
+                 boolean opus, boolean udp, boolean dualUdp, boolean largeVbv) {
+            this.hasHevc = hasHevc;
+            codec = options.videoCodec() == StreamMedia.CODEC_AV1 && hasAv1 ? StreamMedia.CODEC_AV1
+                    : options.videoCodec() >= StreamMedia.CODEC_HEVC && hasHevc ? StreamMedia.CODEC_HEVC
+                    : StreamMedia.CODEC_H264;
+            adaptive = options.adaptiveBitrate();
+            this.opus = opus;
+            this.udp = udp;
+            this.dualUdp = dualUdp;
+            fecSplit = dualUdp && options.wifiMode() == RemotePrefs.WIFI_MODE_FEC_SPLIT;
+            rumble = options.enableRumble();
+            subframes = options.preferSubframes();
+            this.largeVbv = largeVbv;
+        }
+
+        MediaOffer offer(boolean legacy) {
+            boolean sendOpus = opus && !legacy;
+            boolean sendUdp = udp && !legacy;
+            boolean dual = dualUdp && sendUdp;
+            return new MediaOffer(legacy ? StreamMedia.CODEC_H264 : codec, adaptive && !legacy,
+                    sendOpus, sendOpus && lowLatencyAudio, sendUdp, !sendOpus && sendUdp && lowLatencyAudio,
+                    dual, dual && fecSplit, rumble && !legacy, subframes && !legacy, largeVbv && !legacy);
+        }
+
+        Fallback fallback() {
+            if (fecSplit) fecSplit = false;
+            else if (largeVbv) largeVbv = false;
+            else if (lowLatencyAudio && (opus || udp)) lowLatencyAudio = false;
+            else if (subframes) subframes = false;
+            else if (dualUdp) dualUdp = false;
+            else if (opus || udp || rumble || codec == StreamMedia.CODEC_AV1) {
+                opus = udp = rumble = false;
+                if (codec == StreamMedia.CODEC_AV1)
+                    codec = hasHevc ? StreamMedia.CODEC_HEVC : StreamMedia.CODEC_H264;
+                return Fallback.COMPATIBLE;
+            } else if (adaptive) {
+                adaptive = false;
+                return Fallback.FIXED_RATE;
+            } else if (codec == StreamMedia.CODEC_HEVC) {
+                codec = StreamMedia.CODEC_H264;
+                return Fallback.H264;
+            } else return Fallback.EXHAUSTED;
+            return Fallback.OPTIONAL;
+        }
+    }
+
+    record Hello(String quality, boolean hasFeatures) {}
+
+    Hello hello(StreamClient.Options options) {
+        var features = new ArrayList<String>();
+        if (requestedCodec == StreamMedia.CODEC_AV1) features.add("av1");
+        else if (requestedCodec == StreamMedia.CODEC_HEVC) features.add("hevc");
+        if (requestAdaptive) features.add("abr");
+        if (requestOpus) features.add("opus");
+        if (requestOpus5) features.add("opus5");
+        if (requestUdp) features.add("udp");
+        if (requestUdpPcm) features.add("udppcm");
+        if (requestDualUdp) features.add("dualudp");
+        if (requestFecSplit) features.add("fecsplit");
+        if (requestRumble) features.add("rumble");
+        if (requestSubframes) features.add("subframe");
+        if (options.probeMode() != StreamClient.PROBE_MODE_OFF) features.add("probe");
+        // Dynamic FPS ceiling: tell the host the user-specified FPS before a
+        // diagnosis override, so it may step back up to it on recovery.
+        // Only sent when it differs from the session FPS.
+        if (options.maxFps() != 0 && options.maxFps() != options.fps()) features.add("maxfps" + options.maxFps());
+        if (options.maxHeight() != 0 && options.maxHeight() != options.height()) features.add("maxh" + options.maxHeight());
+        if (requestLargeVbv) features.add("vbvbig");
+
+        String quality = options.height() + "\n" + options.fps() + "\n" + options.bitrate();
+        if (!features.isEmpty() || options.monitor() >= 0) quality += "\n" + options.monitor();
+        if (!features.isEmpty()) quality += "\n" + String.join("+", features);
+        return new Hello(quality, !features.isEmpty());
+    }
+
+    record Ready(int width, int height, int audioRate, int fps, int monitorCount,
+                 int activeMonitor, int videoCodec, boolean adaptive, boolean opus, boolean opus5,
+                 boolean udpPcm, boolean subframes,
+                 UdpMediaReceiver.Config udpConfig, String altUdpHost, boolean fecSplit,
+                 boolean adaptiveFec, boolean udpInput, String bluetoothAddress) {}
+
+    Ready parseReady(String response, boolean hasHevcDecoder) throws IOException {
+        String[] fields = response.split("\n");
+        if (fields.length != 5 && fields.length < 7) throw new IOException("配信設定が無効です");
+        int width, height, audioRate, channels, fps;
+        try {
+            width = Integer.parseInt(fields[0]);
+            height = Integer.parseInt(fields[1]);
+            audioRate = Integer.parseInt(fields[2]);
+            channels = Integer.parseInt(fields[3]);
+            fps = Integer.parseInt(fields[4]);
+        } catch (NumberFormatException error) {
+            throw new IOException("配信設定の数値が無効です", error);
+        }
+        int videoCodec = StreamMedia.CODEC_H264;
+        if (fields.length >= 8) {
+            switch (fields[7]) {
+                case "av1" -> videoCodec = StreamMedia.CODEC_AV1;
+                case "hevc" -> videoCodec = StreamMedia.CODEC_HEVC;
+                case "h264" -> videoCodec = StreamMedia.CODEC_H264;
+                default -> throw new IOException("未知の映像コーデックです");
+            }
+        }
+
+        boolean adaptive = false, opus = false, opus5 = false, udpPcm = false, rumble = false, subframes = false;
+        UdpMediaReceiver.Config udpConfig = null;
+        String altUdpHost = null;
+        boolean fecSplit = false;
+        boolean adaptiveFec = false;
+        boolean udpInput = false;
+        if (fields.length >= 9 && !fields[8].isEmpty()) {
+            String featureLine = fields[8];
+            // Extract trailing udp=... token first so legacy standard-Base64 keys containing '+' cannot split it.
+            int udpIdx = featureLine.startsWith("udp=") ? 0 : featureLine.indexOf("+udp=");
+            if (udpIdx >= 0) {
+                int valueStart = udpIdx == 0 ? 4 : udpIdx + 5;
+                udpConfig = UdpMediaReceiver.Config.parse(featureLine.substring(valueStart));
+                featureLine = udpIdx == 0 ? "" : featureLine.substring(0, udpIdx);
+            }
+            if (!featureLine.isEmpty()) {
+                for (String token : featureLine.split("\\+")) {
+                    if (token.equals("abr")) adaptive = true;
+                    else if (token.equals("opus")) opus = true;
+                    else if (token.equals("opus5")) { opus = true; opus5 = true; }
+                    else if (token.equals("udppcm")) udpPcm = true;
+                    else if (token.equals("rumble")) rumble = true;
+                    else if (token.equals("subframe")) subframes = true;
+                    else if (token.equals("fecsplit")) fecSplit = true;
+                    else if (token.equals("adfec")) adaptiveFec = true;
+                    else if (token.equals("udpinput")) udpInput = true;
+                    else if (token.startsWith("altudp=")) {
+                        String candidate = token.substring("altudp=".length());
+                        if (!Wire.validIp(candidate)) throw new IOException("副経路のIPv4が無効です");
+                        altUdpHost = candidate;
+                    }
+                    else if (!token.isEmpty()) throw new IOException("配信オプションが無効です");
+                }
+            }
+        }
+
+        boolean codecAllowed = videoCodec == StreamMedia.CODEC_H264
+                || (videoCodec == StreamMedia.CODEC_AV1 && requestedCodec == StreamMedia.CODEC_AV1)
+                || (videoCodec == StreamMedia.CODEC_HEVC && (requestedCodec == StreamMedia.CODEC_HEVC
+                        || (requestedCodec == StreamMedia.CODEC_AV1 && hasHevcDecoder)));
+
+        if (width < 2 || width > 2560 || height < 2 || height > 1440 ||
+                (fps != 30 && fps != 40 && fps != 60 && fps != 90 && fps != 120) ||
+                !codecAllowed ||
+                (adaptive && !requestAdaptive) ||
+                (opus && !requestOpus) ||
+                (opus5 && !requestOpus5) ||
+                (udpPcm && (!requestUdpPcm || opus)) ||
+                (udpConfig != null && !requestUdp) ||
+                (altUdpHost != null && !requestDualUdp) ||
+                (fecSplit && (!requestFecSplit || altUdpHost == null || udpConfig == null)) ||
+                (rumble && !requestRumble) ||
+                (subframes && !requestSubframes) ||
+                !((audioRate == 0 && channels == 0) || (audioRate == 48000 && channels == 2)))
+            throw new IOException("配信設定が無効です");
+        int monitorCount, activeMonitor;
+        try {
+            monitorCount = fields.length >= 7 ? Math.max(1, Integer.parseInt(fields[5])) : 1;
+            activeMonitor = fields.length >= 7 ? Math.max(0, Integer.parseInt(fields[6])) : 0;
+        } catch (NumberFormatException error) {
+            throw new IOException("モニター情報が無効です", error);
+        }
+        // Issue #34: host Bluetooth address on its own trailing line (field 9).
+        // Old hosts never send it; a malformed value is ignored, never fatal.
+        String bluetoothAddress = null;
+        if (fields.length >= 10 && fields[9].startsWith("btaddr=")) {
+            String candidate = fields[9].substring("btaddr=".length());
+            if (BluetoothAdapter.checkBluetoothAddress(candidate)) bluetoothAddress = candidate;
+        }
+        return new Ready(width, height, audioRate, fps, monitorCount, activeMonitor,
+                videoCodec, adaptive, opus, opus5, udpPcm, subframes, udpConfig, altUdpHost, fecSplit, adaptiveFec, udpInput, bluetoothAddress);
+    }
+}

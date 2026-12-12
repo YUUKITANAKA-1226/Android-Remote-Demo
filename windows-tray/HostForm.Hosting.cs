@@ -47,11 +47,7 @@ internal sealed partial class HostForm
             }
             if (serviceConnected)
             {
-                serviceConnected = false;
-                serviceSnapshot = null;
-                serviceSettingsSynced = false;
-                ShowTuning(localTuning);
-                StopServiceUsbBridge();
+                DisconnectFromService();
             }
             return false;
         }
@@ -59,6 +55,15 @@ internal sealed partial class HostForm
         {
             pollingService = false;
         }
+    }
+
+    private void DisconnectFromService()
+    {
+        serviceConnected = false;
+        serviceSnapshot = null;
+        serviceSettingsSynced = false;
+        ShowTuning(localTuning);
+        StopServiceUsbBridge();
     }
 
     private void EnsureServiceUsbBridge()
@@ -105,11 +110,7 @@ internal sealed partial class HostForm
             }
             else if (await RunElevatedSelfAsync("--uninstall-service"))
             {
-                serviceConnected = false;
-                serviceSnapshot = null;
-                serviceSettingsSynced = false;
-                ShowTuning(localTuning);
-                StopServiceUsbBridge();
+                DisconnectFromService();
                 Log("Windows サービスを解除しました。一般ユーザーモードへ切り替えます。");
                 await hotspot.SetRequestedAsync(false);
                 await StartHostWithHotspotAsync();

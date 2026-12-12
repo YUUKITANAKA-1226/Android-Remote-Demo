@@ -48,6 +48,36 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private int effectiveWifiMode = RemotePrefs.WIFI_MODE_NORMAL;
     private int activeMonitorIndex, activeMonitorCount = 1;
     private boolean inPlayback, inControllerOnly, streamReady, scanningHosts, resumed;
+    // Auto-reconnect: retry an unexpected disconnect up to 5 times with backoff.
+    private static final int MAX_RECONNECT_ATTEMPTS = 5;
+    private int reconnectAttempts;
+    // True while a probe result dialog is on screen. The probe session ends
+    // right after the result arrives, so the closed callback must not hide
+    // the dialog by returning to the home screen.
+    private boolean probeResultShown;
+    private long probeProgressStartMs, probeProgressTotalMs;
+    private final Runnable probeProgressTask = new Runnable() {
+        @Override public void run() {
+            long elapsed = System.currentTimeMillis() - probeProgressStartMs;
+            int percent = probeProgressTotalMs > 0
+                    ? (int) Math.min(100, elapsed * 100 / probeProgressTotalMs) : 0;
+            playbackUi.setProbeProgress(percent);
+            if (percent < 100) handler.postDelayed(this, 100);
+        }
+    };
+
+    private void startProbeProgress(long totalMs) {
+        probeProgressStartMs = System.currentTimeMillis();
+        probeProgressTotalMs = totalMs;
+        playbackUi.showProbeProgress();
+        handler.removeCallbacks(probeProgressTask);
+        handler.post(probeProgressTask);
+    }
+
+    private void stopProbeProgress() {
+        handler.removeCallbacks(probeProgressTask);
+        playbackUi.hideProbeProgress();
+    }
 
     private final Runnable showBluetooth = new Runnable() {
         @Override public void run() {
@@ -128,6 +158,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 new HomeScreenController.Callbacks() {
                     @Override public void onConnectWifiMode(int mode) { connectWithMode(mode); }
                     @Override public void onConnectUsb() { startPlayback(Wire.USB_LOOPBACK_HOST, "", "", RemotePrefs.WIFI_MODE_NORMAL); }
+                    @Override public void onProbeNetwork() { openProbeMethodDialog(); }
                     @Override public void onScanHosts() { scanHosts(); }
                     @Override public void onSelectDiscoveredHost(HostDiscovery.FoundHost host) { selectDiscoveredHost(host); }
                     @Override public void onOpenQuality() { openQualityDialog(); }
@@ -149,7 +180,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 });
         root.addView(homeUi.view(), new FrameLayout.LayoutParams(-1, -1));
 
-        playbackUi = new PlaybackOverlayController(this, ui, handler, pad, prefs.miniStats(),
+        playbackUi = new PlaybackOverlayController(this, ui, handler, pad, prefs.miniStats(), prefs.modeBadge(),
                 new PlaybackOverlayController.Callbacks() {
                     @Override public void onSurfaceCreated(SurfaceHolder holder) { startStream(holder); }
                     @Override public void onSurfaceDestroyed() { if (inPlayback) showControls("映像の表示が終了しました"); }
@@ -158,6 +189,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     @Override public void onSwitchMonitor() { switchMonitor(); }
                     @Override public void onOpenMapping() { openMouseMappingDialog(); }
                     @Override public void onToggleMiniStats(boolean enabled) { prefs.setMiniStats(enabled); }
+                    @Override public void onToggleModeBadge(boolean enabled) { prefs.setModeBadge(enabled); }
                     @Override public void onStopPlayback() { showControls("配信を停止しました"); }
                 });
         root.addView(playbackUi.view(), new FrameLayout.LayoutParams(-1, -1));
@@ -194,6 +226,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void selectDiscoveredHost(HostDiscovery.FoundHost host) {
+        // A manually selected Bluetooth PC need not match the highlighted LAN PC.
+        bluetooth.clearRfcommSelection();
         prefs.raw().edit().putString("pin_for_" + host.address(), host.fingerprintId()).apply();
         selectedIp = host.address();
         selectedFingerprint = host.fingerprintId();
@@ -204,6 +238,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void applySelectedIp(String ip) {
+        bluetooth.clearRfcommSelection();
         selectedIp = ip == null ? "" : ip.trim();
         selectedFingerprint = prefs.fingerprintForHost(selectedIp);
         prefs.setActiveHostFingerprint(selectedFingerprint);
@@ -235,6 +270,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             }
             @Override public void onOpenManualPair() {
                 dialogs.showManualPair(selectedFingerprint, manualPin, (fp, pin) -> {
+                    if (!fp.equals(selectedFingerprint)) bluetooth.clearRfcommSelection();
                     selectedFingerprint = fp;
                     prefs.setActiveHostFingerprint(selectedFingerprint);
                     manualPin = pin;
@@ -270,7 +306,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         pad.setForwardingEnabled(true);
         homeUi.setVisible(false);
         controllerOnlyUi.setVisible(true);
-        bluetooth.reconnectIfNeededForSession(true);
+        bluetooth.enterControllerOnly();
     }
 
     private void exitControllerOnly() {
@@ -386,6 +422,18 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         homeUi.updateWifiModeButtons(effectiveWifiMode, normalEnabled, hotspotEnabled, dualEnabled, text, accent);
     }
 
+    private boolean validManualCredentials() {
+        if (!selectedFingerprint.isEmpty() && !selectedFingerprint.matches("[0-9a-f]{64}")) {
+            homeUi.setNetworkState("SHA-256指紋の形式が正しくありません（手動設定を確認してください）");
+            return false;
+        }
+        if (!manualPin.isEmpty() && !manualPin.matches("[0-9]{6}")) {
+            homeUi.setNetworkState("PINは6桁の数字で入力してください");
+            return false;
+        }
+        return true;
+    }
+
     private void connectWithMode(int mode) {
         String ip = selectedIp.trim();
         if (!Wire.validIp(ip)) {
@@ -393,14 +441,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             openConnectionToolsDialog();
             return;
         }
-        if (!selectedFingerprint.isEmpty() && !selectedFingerprint.matches("[0-9a-f]{64}")) {
-            homeUi.setNetworkState("SHA-256指紋の形式が正しくありません（手動設定を確認してください）");
-            return;
-        }
-        if (!manualPin.isEmpty() && !manualPin.matches("[0-9]{6}")) {
-            homeUi.setNetworkState("PINは6桁の数字で入力してください");
-            return;
-        }
+        if (!validManualCredentials()) return;
         prefs.setWifiMode(mode);
         refreshWifiModeUi();
         var host = currentDiscoveredHost();
@@ -426,15 +467,24 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void startPlayback(String ip, String sha, String code, int requestedMode) {
+        startPlayback(ip, sha, code, requestedMode, StreamClient.PROBE_MODE_OFF, null);
+    }
+
+    private void startPlayback(String ip, String sha, String code, int requestedMode, int probeMode,
+                               RemotePrefs.QualityProfile overrideProfile) {
         menuNavigation.cancel();
         boolean isUsb = Wire.USB_LOOPBACK_HOST.equals(ip);
+        if (isUsb || !ip.equals(selectedIp) || !sha.equals(selectedFingerprint))
+            bluetooth.clearRfcommSelection();
         var host = isUsb ? null : discoveredByIp.get(ip);
         int mode = isUsb ? RemotePrefs.WIFI_MODE_NORMAL : requestedMode;
         boolean onHotspotSelf = host != null && host.onHotspotSelf();
         String hotspotIp = host != null ? host.hotspotIp() : "";
         String hotspotSsid = effectiveHotspotSsid(host);
         prefs.setActiveHostFingerprint(sha);
-        pending = prefs.buildStreamOptions(ip, sha, code, mode, onHotspotSelf, hotspotIp, hotspotSsid);
+        probeResultShown = false;
+        pending = prefs.buildStreamOptions(ip, sha, code, mode, onHotspotSelf, hotspotIp, hotspotSsid,
+                probeMode, overrideProfile);
         homeUi.clearFocus();
         inPlayback = true;
         streamReady = false;
@@ -443,8 +493,86 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         homeUi.setVisible(false);
         String initialStatus = isUsb ? "USB-C で接続中…" : "接続中 · " + ip;
         playbackUi.enterPlayback(pending.fps(), prefs.streamTuning().maxRefreshRate(), initialStatus);
-        if (!isUsb) bluetooth.reconnectIfNeededForSession(false);
         if (playbackUi.surfaceHolder().getSurface().isValid()) startStream(playbackUi.surfaceHolder());
+    }
+
+    private void openProbeMethodDialog() {
+        String ip = selectedIp.trim();
+        if (!Wire.validIp(ip)) {
+            homeUi.setNetworkState("接続先PCが未選択です（「PCを探す」または「接続詳細・IP入力」から設定）");
+            openConnectionToolsDialog();
+            return;
+        }
+        String last = prefs.lastProbeResult(ip);
+        String message = "自宅PCとの実際の配信経路を約15秒かけて測定し、推奨設定を表示します。";
+        if (last != null) message += "\n\n前回の測定：" + formatProbeSummary(last);
+        new AlertDialog.Builder(this)
+                .setTitle("回線診断")
+                .setMessage(message)
+                .setPositiveButton("診断して接続", (d, w) -> startProbe(StreamClient.PROBE_MODE_DIAGNOSE_AND_CONNECT))
+                .setNeutralButton("回線診断のみ", (d, w) -> startProbe(StreamClient.PROBE_MODE_DIAGNOSE))
+                .setNegativeButton("キャンセル", null)
+                .show();
+    }
+
+    private void startProbe(int probeMode) {
+        String ip = selectedIp.trim();
+        if (!Wire.validIp(ip)) return;
+        if (!validManualCredentials()) return;
+        startPlayback(ip, selectedFingerprint, manualPin, prefs.wifiMode(), probeMode, null);
+    }
+
+    private static String formatProbeSummary(String saved) {
+        String[] parts = saved.split(",");
+        if (parts.length < 9) return saved;
+        return parts[4] + " · " + parts[0] + "kbps · RTT " + parts[1] + "ms · 推奨 "
+                + parts[5] + "p" + parts[6] + "fps " + parts[7] + "Mbps";
+    }
+
+    private void connectAfterProbe(String ip, NetworkProbe.Result result) {
+        var profile = prefs.profileForMode(prefs.wifiMode())
+                .withQuality(result.height(), result.fps(), result.bitrateMbps());
+        stream = null; // Old probe client already closed; allow the new connection to start.
+        startPlayback(ip, selectedFingerprint, manualPin, prefs.wifiMode(),
+                StreamClient.PROBE_MODE_OFF, profile);
+    }
+
+    private void showProbeResult(NetworkProbe.Result result, int probeMode) {
+        stopProbeProgress();
+        String ip = selectedIp.trim();
+        prefs.saveProbeResult(ip, result);
+        probeResultShown = true;
+        if (!result.udpOk()) {
+            new AlertDialog.Builder(this)
+                    .setTitle("回線診断")
+                    .setMessage("UDP 経路が使えませんでした。TCP フォールバックのみで接続します。")
+                    .setPositiveButton("接続する", (d, w) -> {
+                        stream = null; // Old probe client already closed; allow the new connection to start.
+                        startPlayback(ip, selectedFingerprint, manualPin, prefs.wifiMode());
+                    })
+                    .setNegativeButton("閉じる", (d, w) -> showControls(""))
+                    .setOnDismissListener(d -> probeResultShown = false)
+                    .show();
+            return;
+        }
+        String text = "回線状態：" + result.quality() + "\n"
+                + "安定通信帯域：" + (result.stableBandwidthKbps() / 1000.0) + " Mbps\n"
+                + "平均RTT：" + (result.avgRttMs() < 0 ? "-" : result.avgRttMs() + " ms") + "\n"
+                + "パケットロス：" + String.format(java.util.Locale.ROOT, "%.1f", result.lossPct()) + "%\n"
+                + "ジッター：" + String.format(java.util.Locale.ROOT, "%.1f", result.jitterMs()) + " ms\n\n"
+                + "推奨設定：" + result.height() + "p" + result.fps() + "fps " + result.bitrateMbps() + "Mbps（HEVC）";
+        if (probeMode == StreamClient.PROBE_MODE_DIAGNOSE_AND_CONNECT) {
+            Toast.makeText(this, text, Toast.LENGTH_LONG).show();
+            connectAfterProbe(ip, result);
+            return;
+        }
+        new AlertDialog.Builder(this)
+                .setTitle("回線診断結果")
+                .setMessage(text)
+                .setPositiveButton("この設定で接続", (d, w) -> connectAfterProbe(ip, result))
+                .setNegativeButton("閉じる", (d, w) -> showControls(""))
+                .setOnDismissListener(d -> probeResultShown = false)
+                .show();
     }
 
     private void startStream(SurfaceHolder holder) {
@@ -476,6 +604,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 handler.post(() -> {
                     if (pending != options) return;
                     streamReady = true;
+                    reconnectAttempts = 0;
                     activeMonitorCount = Math.max(1, monitorCount);
                     activeMonitorIndex = Math.max(0, activeMonitor);
                     playbackUi.markStreamReady(width, height, activeMonitorCount, activeMonitorIndex);
@@ -490,6 +619,24 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             @Override public void rumble(int left, int right) {
                 if (haptics != null) haptics.rumble(left, right);
             }
+            @Override public void hostBluetoothAddress(String address) {
+                // Issue #34: host BT address arrived over the LAN session; hand it to
+                // the Bluetooth controller so RFCOMM can connect without manual pairing.
+                if (options.probeMode() != StreamClient.PROBE_MODE_OFF
+                        || Wire.USB_LOOPBACK_HOST.equals(options.address())) return;
+                handler.post(() -> {
+                    if (pending == options && streamReady && !isDestroyed())
+                        bluetooth.onHostBluetoothAddress(address);
+                });
+            }
+            @Override public void probeResult(NetworkProbe.Result result, int probeMode) {
+                handler.post(() -> { if (pending == options) showProbeResult(result, probeMode); });
+            }
+            @Override public void probeStarted(int stepCount, int stepDurationMs) {
+                handler.post(() -> {
+                    if (pending == options) startProbeProgress((long) stepCount * stepDurationMs);
+                });
+            }
             @Override public void wifiScanActive(boolean scanning) {
                 runOnUiThread(() -> {
                     if (stream == null || !inPlayback) return;
@@ -497,15 +644,44 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     else acquireWifiLowLatencyLock();
                 });
             }
-            @Override public void hotspotCredentialsSynced(String ssid, String passphrase) {
-                prefs.saveHotspotConfig(ssid, passphrase, prefs.hotspotWpa3());
-                handler.post(MainActivity.this::refreshWifiModeUi);
+            @Override public void hotspotCredentialsSynced(String ssid, String passphrase, boolean wpa3) {
+                handler.post(() -> {
+                    if (pending != options) return;
+                    prefs.saveHotspotConfig(ssid, passphrase, wpa3);
+                    refreshWifiModeUi();
+                });
             }
             @Override public void sessionSummary(String summary) {
                 SessionLogStore.append(MainActivity.this, summary);
             }
             @Override public void closed(String reason) {
-                handler.post(() -> { if (pending == options) showControls(reason); });
+                handler.post(() -> {
+                    if (pending != options) return;
+                    // Probe sessions end on purpose; return home without an error message.
+                    // But if the probe result dialog is on screen, leave it alone so
+                    // the user can read it (its buttons return home when dismissed).
+                    // If the probe ended without a result, say so instead of going
+                    // home silently. Probe sessions never auto-reconnect.
+                    if (options.probeMode() != StreamClient.PROBE_MODE_OFF) {
+                        if (probeResultShown) return;
+                        showControls("回線診断が完了しませんでした（結果が届きませんでした）");
+                        return;
+                    }
+                    if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
+                        reconnectAttempts++;
+                        long delayMs = Math.min(2000L * reconnectAttempts, 10000L);
+                        playbackUi.setStreamStatus("再接続中…（" + reconnectAttempts + "/" + MAX_RECONNECT_ATTEMPTS + "）");
+                        if (stream != null) { stream.close(); stream = null; }
+                        handler.postDelayed(() -> {
+                            if (inPlayback && pending == options && stream == null
+                                    && playbackUi.surfaceHolder().getSurface().isValid()) {
+                                startStream(playbackUi.surfaceHolder());
+                            }
+                        }, delayMs);
+                        return;
+                    }
+                    showControls(reason);
+                });
             }
         });
         playbackUi.touch().stream(stream);
@@ -559,11 +735,14 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void showControls(String status) {
+        stopProbeProgress();
         releaseWifiLowLatencyLock();
         inPlayback = false;
+        reconnectAttempts = 0;
         resetLanInputPrompt();
         streamReady = false;
         pending = null;
+        bluetooth.endStream();
         if (virtualKeyboard != null) virtualKeyboard.hide();
         if (haptics != null) haptics.stop();
         pad.setPlaybackActive(false);
@@ -645,7 +824,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     @Override protected void onDestroy() {
         releaseWifiLowLatencyLock();
         if (haptics != null) haptics.stop();
-        bluetooth.disconnectRfcomm();
+        bluetooth.clearRfcommSelection();
         getSystemService(InputManager.class).unregisterInputDeviceListener(this);
         super.onDestroy();
     }
@@ -655,6 +834,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         if (!focused) {
             if (menuNavigation != null) menuNavigation.cancel();
             if (pad != null) { pad.release(); playbackUi.touch().cancel(); }
+        } else if (inPlayback && resumed) {
+            playbackUi.onPlaybackFocus();
         }
     }
 
@@ -663,13 +844,10 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             virtualKeyboard.hide();
             return;
         }
-        if (inPlayback) {
-            if (streamReady && !playbackUi.isHudVisible()) {
-                playbackUi.showHudTemporarily(PlaybackOverlayController.AUTO_HIDE_MANUAL_MS);
-            } else {
-                showControls("配信を停止しました");
-            }
-        } else if (inControllerOnly) {
+        // Android can still deliver Back outside the granted gesture exclusion
+        // area. Only the explicit exit control should stop playback here.
+        if (inPlayback) return;
+        if (inControllerOnly) {
             exitControllerOnly();
         } else {
             finish();

@@ -19,6 +19,7 @@ final class HomeScreenController {
     interface Callbacks {
         void onConnectWifiMode(int mode);
         void onConnectUsb();
+        void onProbeNetwork();
         void onScanHosts();
         void onSelectDiscoveredHost(HostDiscovery.FoundHost host);
         void onOpenQuality();
@@ -171,6 +172,7 @@ final class HomeScreenController {
 
         var subConnRow = ui.actions(connCard);
         addHomeAction(subConnRow, "USB接続", callbacks::onConnectUsb, false, wide);
+        addHomeAction(subConnRow, "回線診断", callbacks::onProbeNetwork, false, wide);
         addHomeAction(subConnRow, "接続詳細・IP入力", callbacks::onOpenConnectionTools, false, wide);
 
         // Right top card: Quality & Audio

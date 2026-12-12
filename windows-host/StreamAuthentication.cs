@@ -27,19 +27,35 @@ internal static class VideoCodecExtensions
 internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, string PublicKey, int Height, int Fps, int Bitrate,
     int MonitorIndex = -1, VideoCodec RequestedCodec = VideoCodec.H264, bool AdaptiveBitrate = false,
     bool PreferOpus = false, bool PreferUdp = false, bool SupportsRumble = false, bool PreferDualUdp = false,
-    bool PreferSubframes = false, bool PreferUdpPcm = false, bool PreferOpus5 = false, bool PreferFecSplit = false)
+    bool PreferSubframes = false, bool PreferUdpPcm = false, bool PreferOpus5 = false, bool PreferFecSplit = false,
+    bool ProbeOnly = false, int MaxFps = 0, int MaxHeight = 0, bool PreferLargeVbv = false, bool SyncAuthentication = false)
 {
+    // Step-up ceiling for dynamic FPS: the user-specified FPS before any
+    // pre-flight diagnosis override. Defaults to the session FPS when the
+    // client does not send a maxfps token (no diagnosis override).
+    public int MaxFpsOrDefault => MaxFps is 30 or 40 or 60 or 90 or 120 ? MaxFps : Fps;
+    // Step-up ceiling for dynamic resolution (step 3): the user-specified
+    // height before any diagnosis override. Defaults to the session height.
+    public int MaxHeightOrDefault => MaxHeight is 720 or 1080 or 1440 ? MaxHeight : Height;
     public bool PreferHevc => RequestedCodec == VideoCodec.Hevc;
     public bool PreferAv1 => RequestedCodec == VideoCodec.Av1;
+
+    public byte[] HotspotResponse(string ssid, string passphrase, string? authentication)
+    {
+        // Legacy clients interpret everything after the first LF as password.
+        string suffix = SyncAuthentication && authentication is "wpa2" or "wpa3" or "transition"
+            ? "\n" + authentication : "";
+        return Encoding.UTF8.GetBytes($"{ssid}\n{passphrase}{suffix}");
+    }
 
     public static StreamHello? Parse(byte kind, byte[] payload)
     {
         if (kind != Wire.Hello) return null;
         string[] fields = Encoding.UTF8.GetString(payload).Split('\n');
-        if (fields is ["PFR2", _, "HSYNC", "-", _])
+        if (fields is ["PFR2", _, "HSYNC" or "HSYNC2", "-", _])
         {
             if (fields[1].Length is < 1 or > 60 || fields[1].Any(char.IsControl)) return null;
-            return new StreamHello(fields[1], LoginMethod.HotspotSync, "", fields[4], 1080, 60, 20);
+            return new StreamHello(fields[1], LoginMethod.HotspotSync, "", fields[4], 1080, 60, 20, SyncAuthentication: fields[2] == "HSYNC2");
         }
 
         var codec = VideoCodec.H264;
@@ -52,6 +68,10 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
         bool preferUdpPcm = false;
         bool preferOpus5 = false;
         bool preferFecSplit = false;
+        bool probeOnly = false;
+        int maxFps = 0;
+        int maxHeight = 0;
+        bool preferLargeVbv = false;
         bool hasFeatureField = false;
 
         if (fields is ["PFR2", _, _, _, _, _, _, _, _, _])
@@ -74,10 +94,33 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
                     case "fecsplit": preferFecSplit = true; break;
                     case "subframe": preferSubframes = true; break;
                     case "rumble": supportsRumble = true; break;
-                    default: return null;
+                    case "probe": probeOnly = true; break;
+                    case "vbvbig": preferLargeVbv = true; break;
+                    default:
+                        // maxfps<N>: step-up ceiling for dynamic FPS (the
+                        // user-specified FPS before a diagnosis override).
+                        if (token.StartsWith("maxfps", StringComparison.Ordinal) &&
+                            int.TryParse(token.AsSpan(6), out int parsedMax) &&
+                            parsedMax is 30 or 40 or 60 or 90 or 120)
+                        {
+                            maxFps = parsedMax;
+                            break;
+                        }
+                        // maxh<N>: step-up ceiling for dynamic resolution
+                        // (the user-specified height before a diagnosis
+                        // override).
+                        if (token.StartsWith("maxh", StringComparison.Ordinal) &&
+                            int.TryParse(token.AsSpan(4), out int parsedMaxH) &&
+                            parsedMaxH is 720 or 1080 or 1440)
+                        {
+                            maxHeight = parsedMaxH;
+                            break;
+                        }
+                        return null;
                 }
             }
             if (preferFecSplit && (!preferUdp || !preferDualUdp)) return null;
+            if (probeOnly && !preferUdp) return null;
             hasFeatureField = true;
         }
 
@@ -100,11 +143,11 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
         int qOffset = baseLen - 3;
         if (!int.TryParse(fields[qOffset], out int height) || height is not (720 or 1080 or 1440) ||
             !int.TryParse(fields[qOffset + 1], out int fps) || fps is not (30 or 40 or 60 or 90 or 120) ||
-            !int.TryParse(fields[qOffset + 2], out int bitrate) || bitrate is < 10 or > 50) return null;
+            !int.TryParse(fields[qOffset + 2], out int bitrate) || bitrate is < 1 or > 50) return null;
         return new StreamHello(fields[1], method.Value, fields[method == LoginMethod.LegacyPin ? 2 : 3],
             method == LoginMethod.LegacyPin ? "" : fields[4], height, fps, bitrate, monitorIndex,
             codec, adaptiveBitrate, preferOpus, preferUdp, supportsRumble, preferDualUdp, preferSubframes,
-            preferUdpPcm, preferOpus5, preferFecSplit);
+            preferUdpPcm, preferOpus5, preferFecSplit, probeOnly, maxFps, maxHeight, preferLargeVbv);
     }
 
     public ECDsa? ReadKey(out string keyId)
