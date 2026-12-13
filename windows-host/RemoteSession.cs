@@ -45,6 +45,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private readonly record struct EncodedUnit(byte[] Data, long AvailableAt, bool Keyframe);
     private readonly Channel<EncodedUnit> outgoingVideo = Channel.CreateBounded<EncodedUnit>(1);
     private readonly bool traceFrames = Environment.GetEnvironmentVariable("POCKETFIT_FRAME_TRACE") == "1";
+    private readonly bool tracePadFlash = Environment.GetEnvironmentVariable("POCKETFIT_FRAME_TRACE") == "1"
+        && Environment.GetEnvironmentVariable("POCKETFIT_PAD_FLASH") == "1";
     private readonly Channel<(byte Kind, byte[] Data)> outgoingAudioAndControl = Channel.CreateBounded<(byte, byte[])>(new BoundedChannelOptions(32)
     {
         FullMode = BoundedChannelFullMode.DropOldest
@@ -56,8 +58,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     // Unified adaptive tier (steps 2, 3 and 5): one ladder for FPS and
     // resolution, created only when adaptive bitrate is on and the ceiling
     // allows more than one tier. The current tier is (targetHeight,
-    // targetFps); the encoder is restarted with it, exactly like ABR
-    // restarts the encoder for a bitrate change.
+    // targetFps). A tier change always restarts capture.
     private readonly AdaptiveTier? adaptiveTier = config.AdaptiveBitrate
         ? new AdaptiveTier(config.Size.Height, config.Fps,
             config.MaxHeight is 0 ? config.Size.Height : config.MaxHeight,
@@ -104,6 +105,9 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private bool subframeFailed;
     private uint subframePicture;
     private int subframeProcessId;
+    private readonly NvencRateControl nvencRateControl = new();
+    private volatile NvencRateTest? rateTest = NvencRateTest.Create(config);
+    private int testKeyframeRequests;
     private long nextSubframeKeyframeRequest;
     private readonly SessionAudio audio = new(config.MutePcSpeaker, config.OpusAudio,
         config.Opus5Ms, config.UdpPcmAudio, udpMedia, log);
@@ -112,7 +116,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private long ffmpegFrames, sentFrames, droppedVideoFrames, sentVideoBytes, videoQueueWaits, videoWriteTicks;
     private long totalSentFrames, totalDroppedFrames;
     private long tcpUnit;
-    private int abrChanges, abrRestartSamples;
+    private int abrChanges, abrRestartSamples, abrReconfigurations;
     private int tierChanges;
     private long abrRestartRequestedAt, abrRestartTotalMs, abrRestartMaxMs;
     private long videoQueueWaitTicks, videoQueueWaitStarted;
@@ -231,6 +235,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
 
     private async Task RunVideo(CancellationToken token)
     {
+        if (traceFrames) log($"Video trace: frequency={Stopwatch.Frequency}");
         bool supportsDda = await VideoCapture.SupportsDdaGrabAsync(ffmpeg, token);
         string? gpuScaleFilter = monitor != null ? VideoCapture.GetGpuScaleFilterName(encoder, monitor) : null;
         bool supportsGpuScale = supportsDda && gpuScaleFilter != null &&
@@ -247,7 +252,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
 
             string targetDesktop = currentDesktop;
             var restartToken = CaptureRestartToken();
-            int targetRate = adaptiveRate?.Target ?? bitrate;
+            int targetRate = rateTest?.Target ?? adaptiveRate?.Target ?? bitrate;
             using var attemptCts = CancellationTokenSource.CreateLinkedTokenSource(token, restartToken);
             bool gotAnyFrame = false;
 
@@ -329,19 +334,28 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         bool isDefaultDesktop = string.Equals(targetDesktop, "Default", StringComparison.OrdinalIgnoreCase);
         string? explicitDesktop = secureDesktopEnabled ? targetDesktop : null;
 
-        if (isDefaultDesktop && !subframeFailed && subframeExecutable is { } executable &&
+        // PadFlash identifies the first changed frame from FFmpeg's pre-scale BGRA mean.
+        if (!tracePadFlash && isDefaultDesktop && !subframeFailed && subframeExecutable is { } executable &&
             monitor is { } subframeTarget && !token.IsCancellationRequested)
         {
             await CaptureSubframes(executable, subframeTarget, explicitDesktop, targetRate, token);
             if (token.IsCancellationRequested) return false;
             subframeFailed = true;
+            if (rateTest != null)
+            {
+                rateTest = null;
+                targetRate = adaptiveRate!.Target;
+                Interlocked.Exchange(ref pendingRateNotice, targetRate);
+                mediaReady.Writer.TryWrite(true);
+                log("NVENC rate test stopped, restoring normal ABR for FFmpeg.");
+            }
             log("NVENC subframe capture stopped; continuing with FFmpeg.");
         }
 
         if (supportsDda && monitor is { } target && !token.IsCancellationRequested)
         {
             string captureTarget = $"{target.Label}, adapter {target.AdapterIndex}, output {target.OutputIndex}, desktop {targetDesktop}";
-            if (isDefaultDesktop && targetSize == desktop && encoder == "nvenc" && target.IsNvidia)
+            if (!tracePadFlash && isDefaultDesktop && targetSize == desktop && encoder == "nvenc" && target.IsNvidia)
             {
                 activeCaptureMode = "ddagrab zero-copy";
                 log($"Video capture: DXGI ddagrab zero-copy ({captureTarget})");
@@ -352,7 +366,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 if (token.IsCancellationRequested) return false;
                 log("DXGI zero-copy produced no frames; retrying ddagrab with download.");
             }
-            else if (isDefaultDesktop && targetSize != desktop && supportsGpuScale && !gpuScaleDisabled)
+            else if (!tracePadFlash && isDefaultDesktop && targetSize != desktop && supportsGpuScale && !gpuScaleDisabled)
             {
                 string filterName = VideoCapture.GetGpuScaleFilterName(encoder, target) ?? "gpu";
                 activeCaptureMode = $"ddagrab GPU scale ({filterName})";
@@ -400,6 +414,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             using var process = DesktopProcess.Start(executable, arguments,
                 desktopName == null ? null : $"winsta0\\{desktopName}", aboveNormalPriority: true, log);
             processId = process.Id;
+            if (traceFrames) log($"NVENC trace: base={subframePicture}");
             Volatile.Write(ref subframeProcessId, processId);
             using var frameCts = CancellationTokenSource.CreateLinkedTokenSource(token);
             frameCts.CancelAfter(TimeSpan.FromSeconds(3));
@@ -454,6 +469,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         try
         {
             dropUntilKeyframe = false;
+            var pacer = new FfmpegFramePacer(targetFps);
             Func<byte[], bool, ValueTask> onFrame = async (data, isKeyframe) =>
             {
                 if (!gotFrame)
@@ -462,7 +478,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                     if (firstFrameTimeoutMs > 0) frameCts.CancelAfter(Timeout.Infinite);
                     RecordCaptureResumed();
                 }
-                await SendVideo(data, isKeyframe, token);
+                await SendVideo(data, isKeyframe, token, pacer: pacer);
             };
             if (videoCodec == VideoCodec.Av1)
                 await VideoStreamDemuxer.ReadIvfFrames(process.StandardOutput, onFrame, frameCts.Token);
@@ -489,7 +505,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         return gotFrame;
     }
 
-    private async ValueTask SendVideo(byte[] frame, bool isKeyframe, CancellationToken token, bool first = true)
+    private async ValueTask SendVideo(byte[] frame, bool isKeyframe, CancellationToken token, bool first = true,
+        FfmpegFramePacer? pacer = null)
     {
         token.ThrowIfCancellationRequested();
         if (first) Interlocked.Increment(ref ffmpegFrames);
@@ -506,6 +523,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         }
 
         var unit = new EncodedUnit(frame, Stopwatch.GetTimestamp(), isKeyframe);
+        if (pacer != null) await pacer.WaitAsync(unit.AvailableAt, token);
         if (outgoingVideo.Writer.TryWrite(unit))
         {
             NotifyVideoQueued();
@@ -590,7 +608,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                     BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(0), (ushort)next.Width);
                     BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(2), (ushort)next.Height);
                     bytes[4] = (byte)next.Fps;
-                    BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(5), (ushort)(adaptiveRate?.Target ?? bitrate));
+                    BinaryPrimitives.WriteUInt16BigEndian(bytes.AsSpan(5), (ushort)(rateTest?.Target ?? adaptiveRate?.Target ?? bitrate));
                     await WritePacket(Wire.VideoFormat, bytes, token);
                 }
                 bool hasAudioOrControl = await writePriority();
@@ -608,7 +626,10 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                         var id = udp ? udpMedia!.LastVideoFrameId : ++tcpUnit;
                         var queueUs = Stopwatch.GetElapsedTime(unit.AvailableAt, started).TotalMicroseconds;
                         var writeUs = Stopwatch.GetElapsedTime(started, finished).TotalMicroseconds;
-                        log(FormattableString.Invariant($"Video unit: {(udp ? "UDP" : "TCP")} id={id} key={unit.Keyframe} queueUs={queueUs:F0} writeUs={writeUs:F0}"));
+                        bool fragment = subframeExecutable != null && frame.Length >= 7 && frame[0] == NvencSubframe.Marker;
+                        uint picture = fragment ? BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(3, 4)) : 0;
+                        bool last = !fragment || (frame[1] & NvencSubframe.Last) != 0;
+                        log(FormattableString.Invariant($"Video unit: {(udp ? "UDP" : "TCP")} id={id} key={unit.Keyframe} queueUs={queueUs:F0} writeUs={writeUs:F0} picture={picture} last={last} available={unit.AvailableAt} start={started} end={finished}"));
                     }
                     Interlocked.Add(ref sentVideoBytes, frame.Length);
                     // A fragment adds bytes to throughput but only the last fragment completes a picture.
@@ -616,6 +637,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                     {
                         Interlocked.Increment(ref sentFrames);
                         Interlocked.Increment(ref totalSentFrames);
+                        rateTest?.Sent(finished);
                     }
                 }
                 else if (!hasAudioOrControl) break;
@@ -656,7 +678,14 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             long writeTicks = Interlocked.Exchange(ref videoWriteTicks, 0);
             double captureFps = captured / seconds;
             double sentMbps = bytes * 0.000008 / seconds;
-            UpdateVideoRate(captureFps, waits, now, sentMbps);
+            var test = rateTest;
+            if (test == null) await UpdateVideoRate(captureFps, waits, now, sentMbps, token);
+            else if (Volatile.Read(ref subframeProcessId) != 0 && sent > 0)
+            {
+                log(FormattableString.Invariant($"NVENC rate test: {activeCaptureMode}, target {test.Target} Mbps, sent {sentMbps:F2} Mbps, {sent / seconds:F1} FPS, dropped {dropped}, keyframe requests {Interlocked.Exchange(ref testKeyframeRequests, 0)}."));
+                int nextRate = test.Sample();
+                if (nextRate != 0) await ApplyBitrate(nextRate, test, token);
+            }
             if (captured == 0 && sent == 0) continue;
 
             double sentFps = sent / seconds;
@@ -671,7 +700,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         }
     }
 
-    private void UpdateVideoRate(double captureFps, long waits, long now, double sentMbps)
+    private async Task UpdateVideoRate(double captureFps, long waits, long now, double sentMbps, CancellationToken token)
     {
         if (adaptiveRate == null) return;
         long waitTicks = Interlocked.Exchange(ref videoQueueWaitTicks, 0);
@@ -687,20 +716,38 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         if (UpdateAdaptiveTier(current, captureFps, sample, sendBlocked, rate != 0)) return;
         if (rate != 0)
         {
-            Interlocked.Increment(ref abrChanges);
-            Volatile.Write(ref abrRestartRequestedAt, Stopwatch.GetTimestamp());
             log($"Adaptive video rate: {previous} -> {rate} Mbps (RTT {sample?.Rtt.ToString() ?? "–"} ms, send blocked {sendBlocked}).");
-            Interlocked.Exchange(ref pendingRateNotice, rate);
-            mediaReady.Writer.TryWrite(true);
-            RequestCaptureRestart();
+            await ApplyBitrate(rate, null, token);
         }
+    }
+
+    private async Task ApplyBitrate(int rate, NvencRateTest? test, CancellationToken token)
+    {
+        int pid = Volatile.Read(ref subframeProcessId);
+        bool applied = test?.UseDynamic != false && pid != 0 &&
+            await nvencRateControl.TryApply(pid, rate, token, log) &&
+            pid == Volatile.Read(ref subframeProcessId);
+        // A failed test capture may have restored the normal ABR target while awaiting the helper.
+        if (test != null && rateTest == null) return;
+        Interlocked.Increment(ref abrChanges);
+        Interlocked.Exchange(ref pendingRateNotice, rate);
+        mediaReady.Writer.TryWrite(true);
+        if (test != null)
+            log($"NVENC rate test: {rate} Mbps, pid {pid}, {(applied ? "reconfigured" : "restart")}.");
+        if (applied)
+        {
+            Interlocked.Increment(ref abrReconfigurations);
+            if (test == null) log($"NVENC bitrate reconfigured: {rate} Mbps, pid {pid}.");
+            return;
+        }
+        Volatile.Write(ref abrRestartRequestedAt, Stopwatch.GetTimestamp());
+        RequestCaptureRestart();
     }
 
     // Unified adaptive tier (steps 2, 3 and 5). Runs on the same 2 s
     // samples as ABR, with the same congestion signals. A tier change
-    // restarts the encoder with the new size/FPS (the same restart ABR uses
-    // for bitrate), and the client is told the new format before the first
-    // keyframe. The ABR bitrate ceiling is re-based to the new tier so it
+    // restarts the encoder with the new size/FPS. The client is told the new
+    // format before the first keyframe. ABR is re-based to the new tier so it
     // does not keep pushing a bitrate the lower tier cannot use (step 5).
     private bool UpdateAdaptiveTier(long now, double captureFps, NetworkSample? sample, bool sendBlocked, bool rateChanged)
     {
@@ -740,6 +787,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
 
     private void LogSessionSummary()
     {
+        if (rateTest is { } test) log(test.Summary());
         double seconds = Stopwatch.GetElapsedTime(sessionStartedTick).TotalSeconds;
         if (seconds < 2.0) return;
         long sent = Volatile.Read(ref totalSentFrames);
@@ -750,7 +798,10 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         int samples = Volatile.Read(ref abrRestartSamples);
         long avgRestart = samples > 0 ? Volatile.Read(ref abrRestartTotalMs) / samples : 0;
         long maxRestart = Volatile.Read(ref abrRestartMaxMs);
-        string abrNote = changes > 0 ? $", ABR {changes} (restart avg {avgRestart}ms / max {maxRestart}ms)" : "";
+        string abrNote = changes > 0 ? $", ABR {changes}" : "";
+        int reconfigured = Volatile.Read(ref abrReconfigurations);
+        if (reconfigured > 0) abrNote += $", NVENC reconfigured {reconfigured}";
+        if (samples > 0) abrNote += $" (restart avg {avgRestart}ms / max {maxRestart}ms)";
         if (tierChangeCount > 0) abrNote += $", tier {tierChangeCount} (now {targetSize.Width}x{targetSize.Height} @{targetFps})";
         log(FormattableString.Invariant($"Session summary: {(int)seconds}s, {activeCaptureMode}, avg {avgFps:F1} FPS, sent {sent}, dropped {dropped}{abrNote}."));
     }
@@ -841,8 +892,10 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             if (!deadline.TryReset()) throw new OperationCanceledException(token);
             deadline.CancelAfter(TimeSpan.FromSeconds(5));
             var (kind, data) = await Wire.Read(stream, 64, deadline.Token);
+            long received = tracePadFlash ? Stopwatch.GetTimestamp() : 0;
             if (kind == Wire.Ping && data.Length == 8)
             {
+                if (tracePadFlash) log($"sync,{BinaryPrimitives.ReadInt64BigEndian(data)},{received}");
                 if (gamepadLease != null) await gamepadLease.Gamepad.ReleaseIfStaleAsync(deadline.Token);
                 SendAudioOrControl(Wire.Pong, data);
                 continue;
@@ -885,6 +938,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             }
             if (kind == Wire.KeyframeRequest && data.Length == 0)
             {
+                if (rateTest != null) Interlocked.Increment(ref testKeyframeRequests);
                 RequestSubframeKeyframe();
                 continue;
             }
@@ -914,6 +968,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             {
                 throw new IOException("Invalid control message.");
             }
+            if (tracePadFlash && kind == Wire.Gamepad && data.Length == 9)
+                log($"pad,{data[0] & 1},{received},{Stopwatch.GetTimestamp()}");
         }
     }
 

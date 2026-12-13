@@ -58,12 +58,20 @@ public sealed class UsbAdbBridge : IDisposable
         }
     }
 
+    // A device can be listed twice. Wireless ADB shares the device's reverse table
+    // and would silently replace the USB transport for the same listening port.
+    internal static bool IsUsbCandidate(string serial) =>
+        serial.Length > 0 && !serial.Contains(':') &&
+        !serial.StartsWith("emulator-", StringComparison.OrdinalIgnoreCase) &&
+        !serial.Contains("._adb", StringComparison.OrdinalIgnoreCase);
+
     internal static bool HasReverseTunnel(string output, string spec)
     {
         foreach (string rawLine in output.Split(['\r', '\n'], StringSplitOptions.RemoveEmptyEntries))
         {
             string[] parts = rawLine.Trim().Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 3 && parts[1] == spec && parts[2] == spec) return true;
+            if (parts.Length >= 3 && !parts[0].StartsWith("host-", StringComparison.OrdinalIgnoreCase)
+                && parts[1] == spec && parts[2] == spec) return true;
         }
         return false;
     }
@@ -84,7 +92,7 @@ public sealed class UsbAdbBridge : IDisposable
             string line = rawLine.Trim();
             if (line.Length == 0 || line.StartsWith("List of devices", StringComparison.OrdinalIgnoreCase) || line.StartsWith('*')) continue;
             string[] parts = line.Split(['\t', ' '], StringSplitOptions.RemoveEmptyEntries);
-            if (parts.Length >= 2 && parts[1] == "device") online.Add(parts[0]);
+            if (parts.Length >= 2 && parts[1] == "device" && IsUsbCandidate(parts[0])) online.Add(parts[0]);
         }
 
         // Remove disconnected serials so replugging automatically re-applies adb reverse.

@@ -270,8 +270,10 @@ final class RemotePrefs {
     }
 
     RemotePrefs(Context context) {
-        this.prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE);
+        this(context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE));
     }
+
+    private RemotePrefs(SharedPreferences prefs) { this.prefs = prefs; }
 
     SharedPreferences raw() { return prefs; }
 
@@ -407,7 +409,19 @@ final class RemotePrefs {
         return isDualWifiMode(wifiMode) ? dualProfile() : singleProfile();
     }
 
-    void saveQualitySettings(QualityProfile single, QualityProfile dual, int monitor, int volume, boolean miniStats,
+    // USB negotiates before the peer is known. Older builds used the global single profile.
+    QualityProfile usbProfile() {
+        var old = new RemotePrefs(prefs).singleProfile();
+        return new QualityProfile(prefs.getInt("usb_height", old.height()),
+                prefs.getInt("usb_fps", old.fps()), prefs.getInt("usb_bitrate", old.bitrate()),
+                validCodecOr(prefs.getInt("usb_video_codec", old.videoCodec()), old.videoCodec()),
+                prefs.getBoolean("usb_opus", old.preferOpus()), false,
+                prefs.getBoolean("usb_abr", old.adaptiveBitrate()),
+                StreamAudio.clampBufferMs(prefs.getInt("usb_audio_buffer_ms", old.audioBufferMs())));
+    }
+
+    void saveQualitySettings(QualityProfile single, QualityProfile dual, QualityProfile usb,
+                             int monitor, int volume, boolean miniStats,
                              boolean preferSubframes, Map<TuningSetting, String> tuning) {
         int sAudio = StreamAudio.clampBufferMs(single.audioBufferMs());
         int dAudio = StreamAudio.clampBufferMs(dual.audioBufferMs());
@@ -430,6 +444,10 @@ final class RemotePrefs {
         putBoolPc(editor, KEY_DUAL_ADAPTIVE_BITRATE, dual.adaptiveBitrate());
         putIntPc(editor, KEY_DUAL_AUDIO_BUFFER_MS, dAudio);
         putIntPc(editor, KEY_MONITOR, monitor);
+        editor.putInt("usb_height", usb.height()).putInt("usb_fps", usb.fps())
+                .putInt("usb_bitrate", usb.bitrate()).putInt("usb_video_codec", usb.videoCodec())
+                .putBoolean("usb_opus", usb.preferOpus()).putBoolean("usb_abr", usb.adaptiveBitrate())
+                .putInt("usb_audio_buffer_ms", StreamAudio.clampBufferMs(usb.audioBufferMs()));
         editor.putInt(KEY_VOLUME, volume)
                 .putBoolean(KEY_MINI_STATS, miniStats)
                 .putBoolean(KEY_PREFER_SUBFRAMES, preferSubframes);
@@ -496,8 +514,8 @@ final class RemotePrefs {
                 : StreamAudio.DEFAULT_VIDEO_PRIORITY_MS;
     }
 
-    int audioBufferMs(int wifiMode) {
-        return profileForMode(wifiMode).audioBufferMs();
+    QualityProfile connectionProfile(String address, int wifiMode) {
+        return Wire.USB_LOOPBACK_HOST.equals(address) ? usbProfile() : profileForMode(wifiMode);
     }
 
     private static String formatProfileLine(String label, QualityProfile p, boolean dual) {
@@ -512,7 +530,8 @@ final class RemotePrefs {
     String formatQualitySummary() {
         int mon = monitor();
         String monLabel = mon < 0 ? "" : " · モニター" + (mon + 1);
-        return formatProfileLine("1回線", singleProfile(), false) + monLabel + "\n"
+        return formatProfileLine("USB", usbProfile(), false) + "\n"
+                + formatProfileLine("1回線", singleProfile(), false) + monLabel + "\n"
                 + formatProfileLine("2回線", dualProfile(), true);
     }
 
@@ -529,14 +548,15 @@ final class RemotePrefs {
         boolean registered = !sha.isEmpty() && isRegistered(sha);
         String ssid = (effectiveSsid != null && !effectiveSsid.trim().isEmpty())
                 ? effectiveSsid.trim() : hotspotSsid().trim();
-        var profile = override != null ? override : profileForMode(wifiMode);
+        var configured = connectionProfile(ip, wifiMode);
+        var profile = override != null ? override : configured;
         // Dynamic FPS ceiling: the user-specified FPS before any diagnosis
         // override, so the host may step back up to it on recovery. When
         // there is no override, the ceiling is the session FPS itself.
         // Dynamic resolution ceiling (step 3): same idea for the height —
         // the user-specified height before any diagnosis override.
-        int maxFps = override != null ? profileForMode(wifiMode).fps() : profile.fps();
-        int maxHeight = override != null ? profileForMode(wifiMode).height() : profile.height();
+        int maxFps = configured.fps();
+        int maxHeight = configured.height();
         return new StreamClient.Options(
                 ip, sha, hash, code, registered,
                 profile.height(), profile.fps(), profile.bitrate(), monitor(), profile.videoCodec(),

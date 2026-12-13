@@ -448,7 +448,7 @@ final class StreamClient implements AutoCloseable {
                 int audioPacketMs = settings.opus() ? (settings.opus5() ? 5 : 10) : 5;
                 try (var media = new StreamMedia(settings.width(), settings.height(), settings.fps(), surface,
                         settings.audioRate(), audioBufferMs, settings.videoCodec(), decoderName,
-                        settings.opus(), settings.udpPcm(), audioPacketMs, settings.subframes(), tuning,
+                        settings.opus(), settings.udpPcm(), audioPacketMs, settings.subframes(), tuning, isUsb(),
                         this::requestKeyframe, err -> { mediaFailure = err; close(); });
                      var udpReceiver = settings.udpConfig() != null
                              ? new UdpMediaReceiver(primaryNetwork, connectAddress, settings.udpConfig(), settings.fps(),
@@ -475,7 +475,10 @@ final class StreamClient implements AutoCloseable {
                             requestProbe();
                         }
                     }
-                    receive(in, media, udpReceiver, settings.adaptive(), settings.fecSplit(), settings.adaptiveFec());
+                    try (UsbQuickAck quickAck = isUsb() ? UsbQuickAck.open(raw) : null) {
+                        receive(in, media, udpReceiver, settings.adaptive(), settings.fecSplit(),
+                                settings.adaptiveFec(), quickAck);
+                    }
                 } finally {
                     activeMedia.set(null);
                     activeUdpReceiverField.set(null);
@@ -582,7 +585,7 @@ final class StreamClient implements AutoCloseable {
     private static final class OptionalHelloRejected extends IOException { }
 
     private void receive(DataInputStream in, StreamMedia media, UdpMediaReceiver udpReceiver, boolean adaptive,
-                         boolean fecSplit, boolean adaptiveFec) throws IOException {
+                         boolean fecSplit, boolean adaptiveFec, UsbQuickAck quickAck) throws IOException {
         long updated = SystemClock.elapsedRealtime();
         long rtt = -1, bytes = 0;
         long lastPong = 0;
@@ -592,8 +595,10 @@ final class StreamClient implements AutoCloseable {
         boolean everUdpActive = false;
         int receivedFrames = 0, targetRate = options.bitrate();
         byte[] packetBuffer = new byte[128 * 1024];
+        boolean traceReads = Log.isLoggable(StreamStats.WIFI_DIAGNOSTICS, Log.DEBUG);
         try {
             while (!closed) {
+                long readStartNs = traceReads ? SystemClock.elapsedRealtimeNanos() : 0;
                 int kind = in.readUnsignedByte();
                 int size = in.readInt();
                 if (size < 0 || size > MAX_FRAME_BYTES) throw new IOException("配信データのサイズが無効です");
@@ -601,11 +606,13 @@ final class StreamClient implements AutoCloseable {
                     packetBuffer = new byte[Math.min(MAX_FRAME_BYTES, Math.max(size, packetBuffer.length * 2))];
                 }
                 in.readFully(packetBuffer, 0, size);
+                if (quickAck != null) quickAck.afterRead();
+                long readEndNs = traceReads && kind == VIDEO ? SystemClock.elapsedRealtimeNanos() : 0;
                 long now = SystemClock.elapsedRealtime();
                 bytes += size + 5;
                 switch (kind) {
                     case VIDEO -> {
-                        if (media.video(packetBuffer, size)) {
+                        if (media.tcpVideo(packetBuffer, size, readStartNs, readEndNs)) {
                             receivedFrames++;
                             totalReceivedFrames++;
                         }
@@ -615,7 +622,7 @@ final class StreamClient implements AutoCloseable {
                         if (size != 8) throw new IOException("RTT応答の形式が無効です");
                         rtt = now - ByteBuffer.wrap(packetBuffer, 0, 8).getLong();
                         lastPong = now;
-                        if (traceInput) Log.d("PocketFitInput", "rttMs=" + rtt);
+                        if (traceInput) Log.d("PocketFitInput", "rttMs=" + rtt + " pingMs=" + (now - rtt));
                         if (rtt >= 0 && rtt <= 5_000) {
                             rttSum += rtt;
                             rttSamples++;
@@ -744,7 +751,9 @@ final class StreamClient implements AutoCloseable {
     private byte[] pollControlLocked() {
         byte[] control = controls.poll();
         if (traceInput && control != null && control[0] == GAMEPAD) {
-            Log.d("PocketFitInput", "padWaitNs=" + (System.nanoTime() - controls.polledGamepadNs()));
+            long polled = System.nanoTime();
+            Log.d("PocketFitInput", "padWaitNs=" + (polled - controls.polledGamepadNs())
+                    + " pollNs=" + polled + " a=" + (control[5] & 1));
         }
         if (control != null) return control;
         byte[] feedback = pendingFeedback;

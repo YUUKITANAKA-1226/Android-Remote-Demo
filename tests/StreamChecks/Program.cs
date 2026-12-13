@@ -14,6 +14,8 @@ static string ReadyText(VideoCodec codec, params string[] features) =>
         2, 1, codec, features, "02:00:00:00:00:01"));
 
 const string readyBase = "1920\n1080\n48000\n2\n60\n2\n1";
+await NvencRateChecks.Run();
+await FramePacingChecks.Run();
 Check(ReadyText(VideoCodec.H264) == readyBase, "legacy H264 READY");
 Check(ReadyText(VideoCodec.Hevc) == readyBase + "\nhevc", "codec-only READY");
 Check(ReadyText(VideoCodec.Av1, "abr", "opus", "opus5") ==
@@ -126,6 +128,14 @@ foreach (var (kind, payload) in new (byte, byte[])[]
     Check(packet.Item1 == kind && packet.Item2.SequenceEqual(payload), "RFCOMM response framing");
 }
 Console.WriteLine("RFCOMM stalled write, rumble and v1-v4 replies passed");
+
+Check(UsbAdbBridge.IsUsbCandidate("ABC123"), "physical ADB serial");
+Check(!UsbAdbBridge.IsUsbCandidate("192.168.0.2:5555") &&
+      !UsbAdbBridge.IsUsbCandidate("adb-ABC123-xyz._adb-tls-connect._tcp") &&
+      !UsbAdbBridge.IsUsbCandidate("emulator-5554"), "wireless or virtual ADB transport");
+const string usbSpec = "tcp:47990";
+Check(UsbAdbBridge.HasReverseTunnel("UsbFfs tcp:47990 tcp:47990", usbSpec) &&
+      !UsbAdbBridge.HasReverseTunnel("host-24 tcp:47990 tcp:47990", usbSpec), "ADB reverse owner");
 
 sealed class StalledStream : MemoryStream
 {

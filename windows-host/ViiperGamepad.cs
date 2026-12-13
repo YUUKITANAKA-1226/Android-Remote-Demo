@@ -1,9 +1,7 @@
 using System.Diagnostics;
 using System.Net;
 using System.Net.Sockets;
-using System.Runtime.InteropServices;
 using Microsoft.Win32;
-using Microsoft.Win32.SafeHandles;
 using Viiper.Client;
 using Viiper.Client.Devices.Keyboard;
 using Viiper.Client.Devices.Mouse;
@@ -366,44 +364,7 @@ internal sealed class ViiperGamepad : IVirtualGamepad
     }
 
     private static Task DelayPadTransitionAsync(long ticks, CancellationToken token) =>
-        PadTransitionTimer.DelayAsync(Stopwatch.GetElapsedTime(0, ticks), token);
-
-    private sealed class PadTransitionTimer : WaitHandle
-    {
-        private const uint HighResolution = 0x00000002;
-        private const uint ModifyStateAndSynchronize = 0x00100002;
-
-        public static async Task DelayAsync(TimeSpan delay, CancellationToken token)
-        {
-            token.ThrowIfCancellationRequested();
-            using var timer = new PadTransitionTimer
-            {
-                SafeWaitHandle = CreateWaitableTimerExW(IntPtr.Zero, IntPtr.Zero, HighResolution, ModifyStateAndSynchronize)
-            };
-            long due = -Math.Max(1, delay.Ticks);
-            if (timer.SafeWaitHandle.IsInvalid ||
-                !SetWaitableTimer(timer.SafeWaitHandle, in due, 0, IntPtr.Zero, IntPtr.Zero, 0))
-            {
-                await Task.Delay(Math.Max(1, (int)Math.Ceiling(delay.TotalMilliseconds)), token);
-                return;
-            }
-
-            var elapsed = new TaskCompletionSource(TaskCreationOptions.RunContinuationsAsynchronously);
-            var wait = ThreadPool.RegisterWaitForSingleObject(timer,
-                static (state, _) => ((TaskCompletionSource)state!).TrySetResult(),
-                elapsed, Timeout.Infinite, executeOnlyOnce: true);
-            try { await elapsed.Task.WaitAsync(token); }
-            finally { wait.Unregister(null); }
-        }
-
-        [DllImport("kernel32.dll", ExactSpelling = true)]
-        private static extern SafeWaitHandle CreateWaitableTimerExW(IntPtr attributes, IntPtr name, uint flags, uint access);
-
-        [DllImport("kernel32.dll", ExactSpelling = true)]
-        [return: MarshalAs(UnmanagedType.Bool)]
-        private static extern bool SetWaitableTimer(SafeWaitHandle timer, in long dueTime, int period,
-            IntPtr completion, IntPtr argument, int resume);
-    }
+        HighResolutionTimer.DelayAsync(Stopwatch.GetElapsedTime(0, ticks), token);
 
     private uint HeldPadBits(uint mask, long now)
     {

@@ -1,0 +1,222 @@
+--- a/android-client/src/main/java/io/pocketfit/remote/StreamAudio.java
++++ b/android-client/src/main/java/io/pocketfit/remote/StreamAudio.java
+@@ -74,6 +74,7 @@
+     private int lastUnderrunCount;
+     private final boolean traceAudio = Log.isLoggable("PocketFitAudioTrace", Log.DEBUG);
+     private long previousTcpAudioNs;
++    private long tcpAudioPackets;
+     private long lastUnderrunReprimeMs;
+     private long highBufferSinceMs;
+     private long lastTrimMs;
+@@ -270,8 +271,10 @@
+     void enqueue(byte[] packet, int length, float gain) throws IOException {
+         if (traceAudio) {
+             long now = SystemClock.elapsedRealtimeNanos();
++            tcpAudioPackets++;
+             if (previousTcpAudioNs != 0 && now - previousTcpAudioNs >= 20_000_000L)
+-                Log.d(StreamStats.WIFI_DIAGNOSTICS, now + ",audio_gap," + (now - previousTcpAudioNs));
++                Log.d(StreamStats.WIFI_DIAGNOSTICS, now + ",audio_gap," + (now - previousTcpAudioNs)
++                        + "," + tcpAudioPackets + "," + length);
+             previousTcpAudioNs = now;
+         }
+         if (opus) {
+--- a/android-client/src/main/java/io/pocketfit/remote/StreamClient.java
++++ b/android-client/src/main/java/io/pocketfit/remote/StreamClient.java
+@@ -475,7 +475,11 @@
+                             requestProbe();
+                         }
+                     }
+-                    receive(in, media, udpReceiver, settings.adaptive(), settings.fecSplit(), settings.adaptiveFec());
++                    boolean quick = isUsb() && Log.isLoggable("PFQuickAck",Log.DEBUG);
++                    Log.i("PocketFitStream","quick="+quick+" slow="+Log.isLoggable("PFSlowPing",Log.DEBUG));
++                    try (var fd=quick?android.os.ParcelFileDescriptor.fromSocket(raw):null) {
++                        receive(in, media, udpReceiver, settings.adaptive(), settings.fecSplit(), settings.adaptiveFec(),fd);
++                    }
+                 } finally {
+                     activeMedia.set(null);
+                     activeUdpReceiverField.set(null);
+@@ -582,7 +586,7 @@
+     private static final class OptionalHelloRejected extends IOException { }
+
+     private void receive(DataInputStream in, StreamMedia media, UdpMediaReceiver udpReceiver, boolean adaptive,
+-                         boolean fecSplit, boolean adaptiveFec) throws IOException {
++                         boolean fecSplit, boolean adaptiveFec, android.os.ParcelFileDescriptor fd) throws IOException {
+         long updated = SystemClock.elapsedRealtime();
+         long rtt = -1, bytes = 0;
+         long lastPong = 0;
+@@ -603,8 +607,19 @@
+                     packetBuffer = new byte[Math.min(MAX_FRAME_BYTES, Math.max(size, packetBuffer.length * 2))];
+                 }
+                 in.readFully(packetBuffer, 0, size);
++                if (fd != null) {
++                    try {
++                        // Linux TCP_QUICKACK is transient. Reapply after each complete message.
++                        android.system.Os.setsockoptInt(fd.getFileDescriptor(), android.system.OsConstants.IPPROTO_TCP, 12, 1);
++                    }
++                    catch (android.system.ErrnoException ex) {
++                        Log.w("PocketFitStream", "quickack failed", ex);
++                        fd = null;
++                    }
++                }
+                 long readEndNs = traceReads && kind == VIDEO ? SystemClock.elapsedRealtimeNanos() : 0;
+                 long now = SystemClock.elapsedRealtime();
++                if(traceReads && SystemClock.elapsedRealtimeNanos()-readStartNs>15000000L) Log.d("PocketFitInput","readNs="+readStartNs+","+SystemClock.elapsedRealtimeNanos()+","+kind);
+                 bytes += size + 5;
+                 switch (kind) {
+                     case VIDEO -> {
+@@ -674,7 +689,7 @@
+                     default -> throw new IOException("不明な配信データです");
+                 }
+                 if (now - updated >= 1_000) {
+-                    long elapsed = now - updated;
++                    long statsStart=SystemClock.elapsedRealtimeNanos(); long elapsed = now - updated;
+                     long udpBytes = udpReceiver != null ? udpReceiver.drainBytes() : 0;
+                     long udpFrames = udpReceiver != null ? udpReceiver.drainFrames() : 0;
+                     long totalBytes = bytes + udpBytes;
+@@ -710,7 +725,7 @@
+                     }
+                     lastFecCount = fecCount;
+                     receivedFrames = 0;
+-                    updated = now;
++                    Log.d("PocketFitInput","statsNs="+statsStart+","+SystemClock.elapsedRealtimeNanos()); updated = now;
+                     bytes = 0;
+                 }
+             }
+@@ -736,7 +751,7 @@
+         if (traceInput) Log.d("PocketFitInput", "offsetNs=" + (SystemClock.elapsedRealtimeNanos() - System.nanoTime()));
+         try {
+             ControlSender.run(controls, this::pollControlLocked, () -> !closed, out,
+-                    SystemClock::elapsedRealtime, 1_000, now -> frame(PING, ByteBuffer.allocate(8).putLong(now).array()));
++                    SystemClock::elapsedRealtime, isUsb() && Log.isLoggable("PFSlowPing",Log.DEBUG) ? 1700 : 1000, now -> frame(PING, ByteBuffer.allocate(8).putLong(now).array()));
+         } catch (InterruptedException ignored) {
+             Thread.currentThread().interrupt();
+         } catch (IOException error) {
+--- a/windows-host/SessionAudio.cs
++++ b/windows-host/SessionAudio.cs
+@@ -31,7 +31,7 @@
+     public bool TrySendUdp(ReadOnlySpan<byte> packet) =>
+         (opusAudio || udpPcmActive) && udpMedia?.IsClientReady == true && udpMedia.TrySendAudioPacket(packet);
+
+-    public (int Rate, int Channels) Start(Action<byte[]> enqueue)
++    public (int Rate, int Channels) Start(Action<byte[], long> enqueue)
+     {
+         try
+         {
+@@ -50,6 +50,7 @@
+             capture = BuildAudioCapture(bufferMs);
+             capture.DataAvailable += (buffer, _, _, _) =>
+             {
++                long captured = System.Diagnostics.Stopwatch.GetTimestamp();
+                 if (buffer.IsEmpty) return;
+                 if (opusEncoder is { } enc)
+                 {
+@@ -57,7 +58,7 @@
+                     // capture callback so video frame pacing cannot stall audio; falls back to TLS/TCP otherwise.
+                     enc.EncodePcm(buffer, packet =>
+                     {
+-                        if (!TrySendUdp(packet)) enqueue(packet);
++                        if (!TrySendUdp(packet)) enqueue(packet, captured);
+                     });
+                 }
+                 else if (pcmFramer is { } framer)
+@@ -65,7 +66,7 @@
+                     // Slice 48 kHz stereo PCM into 5 ms (960 B) packets for low-latency UDP×2 or USB/TCP delivery.
+                     framer.Slice(buffer, slice =>
+                     {
+-                        if (!TrySendUdp(slice)) enqueue(slice.ToArray());
++                        if (!TrySendUdp(slice)) enqueue(slice.ToArray(), captured);
+                     });
+                 }
+             };
+--- a/windows-host/RemoteSession.cs
++++ b/windows-host/RemoteSession.cs
+@@ -47,7 +47,7 @@
+     private readonly bool traceFrames = Environment.GetEnvironmentVariable("POCKETFIT_FRAME_TRACE") == "1";
+     private readonly bool tracePadFlash = Environment.GetEnvironmentVariable("POCKETFIT_FRAME_TRACE") == "1"
+         && Environment.GetEnvironmentVariable("POCKETFIT_PAD_FLASH") == "1";
+-    private readonly Channel<(byte Kind, byte[] Data)> outgoingAudioAndControl = Channel.CreateBounded<(byte, byte[])>(new BoundedChannelOptions(32)
++    private readonly Channel<(byte Kind, byte[] Data, long Capture, long Queue, long Seq)> outgoingAudioAndControl = Channel.CreateBounded<(byte, byte[], long, long, long)>(new BoundedChannelOptions(32)
+     {
+         FullMode = BoundedChannelFullMode.DropOldest
+     });
+@@ -170,7 +170,7 @@
+         inputRouter = new(input, EnsureVirtualGamepad, secureDesktopEnabled, gamepadTiming);
+         using var stop = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
+         if (eagerVirtualInput) EnsureVirtualGamepad();
+-        var (audioRate, channels) = audio.Start(packet => SendAudioOrControl(Wire.Audio, packet));
++        var (audioRate, channels) = audio.Start((packet, captured) => SendAudioOrControl(Wire.Audio, packet, captured));
+         var payload = Wire.EncodeReady(size, audioRate, channels, config.Fps, monitorCount,
+             activeMonitorIndex, videoCodec, ReadyFeatures(), config.BluetoothAddress);
+         await Wire.Write(stream, Wire.Ready, payload, stop.Token);
+@@ -335,7 +335,7 @@
+         string? explicitDesktop = secureDesktopEnabled ? targetDesktop : null;
+
+         // PadFlash identifies the first changed frame from FFmpeg's pre-scale BGRA mean.
+-        if (!tracePadFlash && isDefaultDesktop && !subframeFailed && subframeExecutable is { } executable &&
++        if (Environment.GetEnvironmentVariable("POCKETFIT_AUDIO_TRACE") != "1" && !tracePadFlash && isDefaultDesktop && !subframeFailed && subframeExecutable is { } executable &&
+             monitor is { } subframeTarget && !token.IsCancellationRequested)
+         {
+             await CaptureSubframes(executable, subframeTarget, explicitDesktop, targetRate, token);
+@@ -355,7 +355,7 @@
+         if (supportsDda && monitor is { } target && !token.IsCancellationRequested)
+         {
+             string captureTarget = $"{target.Label}, adapter {target.AdapterIndex}, output {target.OutputIndex}, desktop {targetDesktop}";
+-            if (!tracePadFlash && isDefaultDesktop && targetSize == desktop && encoder == "nvenc" && target.IsNvidia)
++            if (Environment.GetEnvironmentVariable("POCKETFIT_AUDIO_TRACE") != "1" && !tracePadFlash && isDefaultDesktop && targetSize == desktop && encoder == "nvenc" && target.IsNvidia)
+             {
+                 activeCaptureMode = "ddagrab zero-copy";
+                 log($"Video capture: DXGI ddagrab zero-copy ({captureTarget})");
+@@ -366,7 +366,7 @@
+                 if (token.IsCancellationRequested) return false;
+                 log("DXGI zero-copy produced no frames; retrying ddagrab with download.");
+             }
+-            else if (!tracePadFlash && isDefaultDesktop && targetSize != desktop && supportsGpuScale && !gpuScaleDisabled)
++            else if (Environment.GetEnvironmentVariable("POCKETFIT_AUDIO_TRACE") != "1" && !tracePadFlash && isDefaultDesktop && targetSize != desktop && supportsGpuScale && !gpuScaleDisabled)
+             {
+                 string filterName = VideoCapture.GetGpuScaleFilterName(encoder, target) ?? "gpu";
+                 activeCaptureMode = $"ddagrab GPU scale ({filterName})";
+@@ -575,9 +575,11 @@
+         mediaReady.Writer.TryWrite(true);
+     }
+
+-    private void SendAudioOrControl(byte kind, byte[] data)
+-    {
+-        outgoingAudioAndControl.Writer.TryWrite((kind, data));
++    private long produced;
++    private readonly List<string> marks = new();
++    private void SendAudioOrControl(byte kind, byte[] data, long captured = 0)
++    {
++        outgoingAudioAndControl.Writer.TryWrite((kind, data, captured, Stopwatch.GetTimestamp(), kind == Wire.Audio ? ++produced : 0));
+         mediaReady.Writer.TryWrite(true);
+     }
+
+@@ -655,7 +657,11 @@
+             {
+                 continue;
+             }
++            long start = Stopwatch.GetTimestamp();
+             await WritePacket(packet.Kind, packet.Data, token);
++            long done = Stopwatch.GetTimestamp();
++            if (packet.Kind == Wire.Audio && marks.Count < 24000)
++                marks.Add($"aud,{packet.Seq},{packet.Capture},{packet.Queue},{start},{done},{packet.Data.Length}");
+         }
+         return hasAudioOrControl;
+     }
+@@ -1000,6 +1006,7 @@
+         gamepadLease?.Dispose();
+         gamepadLease = null;
+         await audio.DisposeAsync();
++        foreach (var mark in marks) log(mark);
+         input.Dispose();
+         lock (captureGate) captureRestart.Dispose();
+     }
+--- a/windows-host/HostRuntime.cs
++++ b/windows-host/HostRuntime.cs
+@@ -211,6 +211,7 @@
+                         ? FirewallSetup.FindActiveMobileHotspot()
+                         : null;
+                     var tuning = GetSessionSettings();
++                    if (isUsb) hello = hello with { Bitrate = 25 };
+                     using var udpMedia = !isUsb && hello.PreferUdp
+                         ? UdpMediaSession.TryCreate(peer.Address, log, altHotspot, tuning, hello.PreferFecSplit)
+                         : null;

@@ -15,7 +15,7 @@
 - `usbip-win2` のデバイスアタッチには、数秒かかります（デバイスごとに 2〜7 秒）。これは、VIIPER の既定のタイムアウト（5 秒）や、RFCOMM のハンドシェイクの待ちと干渉して、接続が切れる原因になりました。
 - そこで、RFCOMM は先に接続を完了して、入力を始めます。VIIPER は、バックグラウンドで、`--api.device-handler-connect-timeout=30s` を付けて、Xbox 360 → USB マウス → USB キーボードの順に接続します。
 - RFCOMM の読み取りタイムアウトは、2 秒だと厳しすぎたので、8 秒に緩めました。
-- RFCOMM が意図せず切れたときは、Android が前回の PC へ自動で再接続します（明示的な切断では止まります）。
+- RFCOMM が意図せず切れたときは、ユーザーが明示選択した PC または現在認証済みの配信から `READY`（`btaddr=`）で通知された PC（`selectedRfcommAddress`）に対してのみ、Android が最大 3 回（2 / 4 / 6 秒間隔）自動再接続します（明示的な切断では止まり、履歴から無断で再接続はしません）。
 
 ## 3. 過去の不具合と対策
 
@@ -35,6 +35,6 @@
 
 ## 4. 入力経路の方針
 
-- USB-C の接続では、Bluetooth を使わず、USB-C の 1 本へ入力をまとめます。Wi-Fi では、Bluetooth を優先します。Bluetooth が未接続または切断のときは、配信経路へ自動で切り替えます。
-- 配信の経路では、ホストが、`Gamepad (9)`、相対の `Pointer (mode=2)`、`Keyboard (14)` を受け取って、VIIPER または `WindowsInput` へ渡します。
+- USB-C の接続では、Bluetooth を使わず、USB-C の 1 本へ入力をまとめます（USB 切断時は証明書指紋が一致する同一 PC の Wi-Fi 1 回線へ自動フォールバック）。Wi-Fi では、LAN 入力優先設定でない限り Bluetooth を優先し、Bluetooth が未接続のときはユーザーが許可したセッションに限り配信経路へ切り替えます。
+- 配信の経路では、ホストが、`Gamepad (9)`、相対の `Pointer (mode=2)`、`Keyboard (14)` を受け取って、VIIPER または `WindowsInput` へ渡します。絶対ポインタ（`Pointer (mode=0/1)`）は TCP または UDP（`KindInput = 5`）で受け取り、直接 `WindowsInput` へ渡します。
 - モニターを切り替えても、仮想デバイスは維持します（`SharedVirtualGamepad` の猶予タイマー）。

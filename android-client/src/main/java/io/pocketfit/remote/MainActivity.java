@@ -579,7 +579,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         if (!inPlayback || pending == null || stream != null) return;
         var options = pending;
         stream = new StreamClient(getApplicationContext(), options, holder.getSurface(), prefs.volume() / 100f,
-                prefs.audioBufferMs(options.wifiMode()), new StreamClient.Listener() {
+                prefs.connectionProfile(options.address(), options.wifiMode()).audioBufferMs(), new StreamClient.Listener() {
+            private String usbPeer;
             @Override public void status(String value) {
                 handler.post(() -> { if (pending == options) playbackUi.setStreamStatus(value); });
             }
@@ -604,6 +605,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 handler.post(() -> {
                     if (pending != options) return;
                     streamReady = true;
+                    if (Wire.USB_LOOPBACK_HOST.equals(options.address())) usbPeer = fingerprintId;
                     reconnectAttempts = 0;
                     activeMonitorCount = Math.max(1, monitorCount);
                     activeMonitorIndex = Math.max(0, activeMonitor);
@@ -667,6 +669,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                         showControls("回線診断が完了しませんでした（結果が届きませんでした）");
                         return;
                     }
+                    if (usbPeer != null && switchToSingleWifi(usbPeer)) return;
                     if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
                         reconnectAttempts++;
                         long delayMs = Math.min(2000L * reconnectAttempts, 10000L);
@@ -713,19 +716,39 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         } catch (RuntimeException ignored) { }
     }
 
+    private boolean switchToSingleWifi(String peer) {
+        if (!prefs.isRegistered(peer)) return false;
+        var candidates = new java.util.LinkedHashSet<>(discoveredByIp.keySet());
+        candidates.addAll(prefs.savedHosts());
+        String ip = UsbFallback.target(peer, selectedIp, prefs.lastPc(), candidates, address -> {
+            var host = discoveredByIp.get(address);
+            return host == null ? prefs.fingerprintForHost(address) : host.fingerprintId();
+        });
+        if (ip == null) return false;
+        prefs.setActiveHostFingerprint(peer);
+        var nextOptions = prefs.buildStreamOptions(ip, peer, "", RemotePrefs.WIFI_MODE_NORMAL,
+                false, "", "");
+        selectedIp = ip;
+        restartPlayback(nextOptions, "USB 切断 · Wi-Fi 1回線へ切替中…");
+        return true;
+    }
+
     private void switchMonitor() {
         if (!inPlayback || pending == null) return;
         int next = (activeMonitorIndex + 1) % Math.max(2, activeMonitorCount);
         prefs.setMonitor(next);
         showQuality();
-        var nextOptions = pending.withMonitor(next);
+        restartPlayback(pending.withMonitor(next), "モニター" + (next + 1) + "へ切替中…");
+    }
+
+    private void restartPlayback(StreamClient.Options nextOptions, String status) {
         pending = nextOptions;
         streamReady = false;
         resetLanInputPrompt();
         playbackUi.touch().stream(null);
         pad.setStreamClient(null, false);
         if (stream != null) { stream.close(); stream = null; }
-        playbackUi.prepareMonitorSwitch("モニター" + (next + 1) + "へ切替中…");
+        playbackUi.prepareMonitorSwitch(status);
         handler.postDelayed(() -> {
             if (inPlayback && pending == nextOptions && stream == null
                     && playbackUi.surfaceHolder().getSurface().isValid()) {

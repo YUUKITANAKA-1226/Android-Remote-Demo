@@ -38,6 +38,17 @@ def main():
     gaps = [(b - a) / 1e6 for a, b in zip(times, times[1:])]
     print(f"shown={len(times)} ids={frames[max(shown)] - frames[min(shown)] + 1} "
           f"fps={1000 / mean(gaps):.2f}")
+    # Unit IDs may advance several times per picture with subframe transport.
+    # Count actual decoder outputs and match by PTS inside the sampled window.
+    decode_us = {int(fid): int(us) for fid, us in re.findall(r",decoder_out,(\d+),(\d+)", log)}
+    first, last = min(shown), max(shown)
+    outputs = [(pts, pts / 1000 + decode_us[fid]) for pts, fid in sorted(frames.items())
+               if first <= pts <= last and fid in decode_us]
+    if outputs:
+        unshown = [next_us - us for (pts, us), (_, next_us) in zip(outputs, outputs[1:])
+                   if pts not in shown]
+        print(f"decoder outputs={len(outputs)} unshown={len(unshown)} "
+              f"next output <8ms={sum(0 <= gap < 8000 for gap in unshown)}")
     describe("display intervals ms", gaps)
     describe("decoder input to present ms", [(t - pts) / 1e6 for pts, t in shown.items()])
     describe("first packet to present ms", [t / 1e6 - packets[frames[p]]

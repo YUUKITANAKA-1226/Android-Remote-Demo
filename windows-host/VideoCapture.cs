@@ -138,6 +138,7 @@ internal static class VideoCapture
         // Poll slightly faster at 60 fps so short DXGI waits do not lower cadence, and always apply
         // the hardware fps filter so ddagrab never bursts above the requested frame rate (e.g. 120 fps).
         int captureFps = fps == 60 ? 90 : fps;
+        bool traceDownload = !allowZeroCopy && Environment.GetEnvironmentVariable("POCKETFIT_FRAME_TRACE") == "1";
         string filterGraph = $"ddagrab=output_idx={target.OutputIndex}:framerate={captureFps}:draw_mouse=1:dup_frames=1:output_fmt=bgra,fps={fps}";
         if (gpuScaleStep != null)
         {
@@ -147,7 +148,10 @@ internal static class VideoCapture
         {
             string scaleStep = size == desktop ? "" : $"scale={size.Width}:{size.Height}:flags=fast_bilinear,";
             string pixelTail = encoder == "nvenc" ? "format=nv12,setsar=1" : "setsar=1,format=yuv420p";
-            filterGraph += $",hwdownload,format=bgra,{scaleStep}{pixelTail}";
+            // Observe frames after fps selection and download, before scaling or encoding.
+            string trace = traceDownload ? (Environment.GetEnvironmentVariable("POCKETFIT_PAD_FLASH") == "1"
+                ? "showinfo=checksum=1," : "showinfo=checksum=0,") : "";
+            filterGraph += $",hwdownload,format=bgra,{trace}{scaleStep}{pixelTail}";
         }
 
         var source = new List<string>
@@ -165,9 +169,16 @@ internal static class VideoCapture
         // while reducing the CPU time spent by FFmpeg's default filter worker pool.
         if (encoder == "amf" && target.IsAmd && size == desktop && size == (1920, 1080) && fps == 60)
             source.AddRange(["-filter_complex_threads", "2"]);
+        if (traceDownload) source.AddRange(["-loglevel", "info", "-nostats"]);
         source.AddRange(["-filter_complex", filterGraph, "-an"]);
         AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv);
-        return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
+        void TraceLine(string line)
+        {
+            if (!line.Contains("Parsed_showinfo_", StringComparison.Ordinal)) log(line);
+            else if (line.Contains("] n:", StringComparison.Ordinal)) log($"ff={Stopwatch.GetTimestamp()} {line}");
+        }
+        return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true,
+            traceDownload ? TraceLine : log);
     }
 
     internal static bool DdaNeedsOwnDevice(string encoder, DxgiMonitor target) =>

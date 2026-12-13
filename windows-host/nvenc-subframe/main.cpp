@@ -10,6 +10,7 @@
 #include <array>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <io.h>
@@ -24,6 +25,18 @@ using Clock = std::chrono::steady_clock;
 using namespace std::chrono_literals;
 
 namespace {
+const bool traceFrames = [] {
+    const char* value = std::getenv("POCKETFIT_FRAME_TRACE");
+    return value && std::strcmp(value, "1") == 0;
+}();
+long long lastOutputTicks = 0;
+
+long long traceTicks() {
+    LARGE_INTEGER ticks{};
+    QueryPerformanceCounter(&ticks);
+    return ticks.QuadPart;
+}
+
 constexpr unsigned SliceCount = 4;
 constexpr size_t MaxFrameBytes = 4 * 1024 * 1024;
 constexpr unsigned First = 1, Last = 2, Keyframe = 4;
@@ -578,6 +591,7 @@ bool beginsWith(std::span<const uint8_t> data, std::span<const uint8_t> prefix) 
 }
 
 void emit(std::span<const uint8_t> bytes, unsigned flags) {
+    if (traceFrames && (flags & Last)) lastOutputTicks = traceTicks();
     const auto size = bytes.size();
     const uint8_t header[] = {static_cast<uint8_t>(size), static_cast<uint8_t>(size >> 8),
         static_cast<uint8_t>(size >> 16), static_cast<uint8_t>(size >> 24), static_cast<uint8_t>(flags)};
@@ -607,7 +621,7 @@ public:
         if (library) FreeLibrary(library);
     }
 
-    void open(DesktopCapture& input, int width, int height, int fps, int bitrate, Codec selectedCodec, int gopFrames = -1) {
+    void open(auto& input, int width, int height, int fps, int bitrate, Codec selectedCodec, int gopFrames = -1) {
         codec = selectedCodec;
         const GUID guid = codecGuid(codec);
         if (!library) throw std::runtime_error("NVIDIA encoder driver unavailable");
@@ -678,6 +692,9 @@ public:
         if (codec != Codec::H264) init.splitEncodeMode = NV_ENC_SPLIT_DISABLE_MODE;
         init.encodeConfig = &config;
         checkNvenc(api.nvEncInitializeEncoder(session, &init), "Initialize NVENC subframe encoder");
+        initial = init;
+        active = config;
+        initial.encodeConfig = &active;
         NV_ENC_REGISTER_RESOURCE resource{};
         resource.version = NV_ENC_REGISTER_RESOURCE_VER;
         resource.resourceType = NV_ENC_INPUT_RESOURCE_TYPE_DIRECTX;
@@ -727,6 +744,28 @@ public:
         readPicture(picture.outputBitstream, frame);
         checkNvenc(api.nvEncUnmapInputResource(session, mapped), "Unmap NVENC texture");
         mapped = nullptr;
+    }
+
+private:
+    NV_ENC_INITIALIZE_PARAMS initial{};
+    NV_ENC_CONFIG active{};
+
+public:
+    void changeRate(int mbps) {
+        NV_ENC_CAPS_PARAM caps{};
+        caps.version = NV_ENC_CAPS_PARAM_VER;
+        caps.capsToQuery = NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE;
+        int supported = 0;
+        checkNvenc(api.nvEncGetEncodeCaps(session, initial.encodeGUID, &caps, &supported), "Dynamic bitrate caps");
+        if (!supported || !api.nvEncReconfigureEncoder) throw std::runtime_error("Dynamic bitrate unavailable");
+        auto candidate = active;
+        candidate.rcParams.averageBitRate = candidate.rcParams.maxBitRate = mbps * 1'000'000;
+        NV_ENC_RECONFIGURE_PARAMS request{};
+        request.version = NV_ENC_RECONFIGURE_PARAMS_VER;
+        request.reInitEncodeParams = initial;
+        request.reInitEncodeParams.encodeConfig = &candidate;
+        checkNvenc(api.nvEncReconfigureEncoder(session, &request), "Reconfigure bitrate");
+        active = candidate;
     }
 
 private:
@@ -835,10 +874,45 @@ private:
         throw std::runtime_error("NVENC did not finish the picture");
     }
 };
+
+// One outstanding request. Positive values are Mbps, zero acknowledges
+// success, and -1 tells the host to restart at the requested rate.
+class RateSignal {
+    HANDLE mapping = nullptr;
+    LONG* slot = nullptr;
+public:
+    explicit RateSignal(bool enabled) {
+        if (!enabled) return;
+        const auto name = L"Local\\PocketFitNvencRate." + std::to_wstring(GetCurrentProcessId());
+        mapping = CreateFileMappingW(INVALID_HANDLE_VALUE, nullptr, PAGE_READWRITE, 0, sizeof(LONG), name.c_str());
+        if (mapping && GetLastError() != ERROR_ALREADY_EXISTS)
+            slot = static_cast<LONG*>(MapViewOfFile(mapping, FILE_MAP_WRITE, 0, 0, sizeof(LONG)));
+    }
+    ~RateSignal() {
+        if (slot) UnmapViewOfFile(slot);
+        if (mapping) CloseHandle(mapping);
+    }
+    void apply(Encoder& encoder) {
+        if (!slot) return;
+        const LONG rate = InterlockedCompareExchange(slot, 0, 0);
+        if (rate <= 0) return;
+        try {
+            if (rate > 50) throw std::runtime_error("Invalid rate");
+            encoder.changeRate(rate);
+            InterlockedExchange(slot, 0);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "NVENC bitrate change: %s\n", e.what());
+            InterlockedExchange(slot, -1);
+        }
+    }
+};
 }
 
+#ifndef BITRATE_PROBE
 int main(int argc, char** argv) {
     try {
+        const bool rateTest = argc > 7 && std::strcmp(argv[argc - 1], "--rate-test") == 0;
+        if (rateTest) --argc;
         const bool eventCapture = argc > 7 && std::strcmp(argv[argc - 1], "--event-capture") == 0;
         if (eventCapture) --argc;
         int gopFrames = -1;
@@ -853,7 +927,7 @@ int main(int argc, char** argv) {
         const int width = argument(argv[3], 2, 4096);
         const int height = argument(argv[4], 2, 2160);
         const int fps = argument(argv[5], 1, 120);
-        const int bitrate = argument(argv[6], 6, 50);
+        const int bitrate = argument(argv[6], 1, 50);
         Codec codec = Codec::H264;
         uint64_t limit = UINT64_MAX;
         if (argc == 8) {
@@ -876,6 +950,9 @@ int main(int argc, char** argv) {
         const auto eventMinGap = std::chrono::duration_cast<Clock::duration>(period * 85 / 100);
         CaptureClock cadence;
         KeyframeSignal keyframes;
+        // Keep the normal command line compatible with helpers predating rate control.
+        // Event capture is only used for fixed-rate sessions.
+        RateSignal rates(!eventCapture);
         auto next = Clock::now();
         auto lastSent = next;
         auto lastKeyframe = next;
@@ -887,9 +964,14 @@ int main(int argc, char** argv) {
             haveTexture |= updated;
             if (!haveTexture) continue;
             const auto now = Clock::now();
+            const auto captureTicks = traceFrames ? traceTicks() : 0;
             const bool forceKeyframe = keyframes.requested() || (eventCapture && now - lastKeyframe >= 1s);
             if (eventCapture && !updated && !forceKeyframe && now - lastSent < 250ms) continue;
+            rates.apply(encoder);
             encoder.encode(++frame, width, height, forceKeyframe);
+            if (traceFrames)
+                std::fprintf(stderr, "NVENC frame: picture=%llu capture=%lld output=%lld updated=%d\n",
+                    static_cast<unsigned long long>(frame), captureTicks, lastOutputTicks, int(updated));
             if (forceKeyframe) lastKeyframe = now;
             lastSent = now;
             if (eventCapture) next = now + eventMinGap;
@@ -899,3 +981,4 @@ int main(int argc, char** argv) {
         return 1;
     }
 }
+#endif

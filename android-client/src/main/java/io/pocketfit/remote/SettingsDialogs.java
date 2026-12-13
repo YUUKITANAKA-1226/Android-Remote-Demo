@@ -102,13 +102,13 @@ final class SettingsDialogs {
         panel.addView(ui.label(pcLabel.isEmpty()
                 ? "PC未選択のため既定の設定を編集中です。PCを選ぶとそのPC用の設定になります。"
                 : "この設定は「" + pcLabel + "」用です。PCを切り替えると設定も切り替わります。", 12, UiKit.MUTED));
-        final RemotePrefs.QualityProfile[] edits = { prefs.singleProfile(), prefs.dualProfile() };
+        final RemotePrefs.QualityProfile[] edits = { prefs.singleProfile(), prefs.dualProfile(), prefs.usbProfile() };
         final int[] activeTab = { openDualTab ? 1 : 0 };
         final boolean[] presetApplied = { false };
 
         ui.sectionHeading(panel, "編集する回線プロファイル", 0);
         var profileGroup = ui.radioChoices(panel, activeTab[0],
-                new int[] {0, 1}, new String[] {"1回線（通常/HS/USB）", "2回線"});
+                new int[] {2, 0, 1}, new String[] {"USB", "1回線（Wi-Fi）", "2回線"});
         var profileHint = ui.label("", 12, UiKit.MUTED);
         panel.addView(profileHint);
         Button lowLatencyBtn = ui.action(panel, "低遅延を適用（1080p / 60 FPS / 25 Mbps / Opus 5ms / 35ms）", () -> { }, true);
@@ -135,7 +135,7 @@ final class SettingsDialogs {
         // 上限になります。CQP は品質を固定してビットレートを内容に応じて自動で
         // 変えるため、実際の使用量は上限より低くなります。
         boolean cqpOn = prefs.streamTuning().largeVbvBuffer();
-        var rate = ui.slider(panel, cqpOn ? "最大ビットレート (Mbps)" : "ビットレート (Mbps)", 10, 50, Math.min(50, initial.bitrate()));
+        var rate = ui.slider(panel, cqpOn ? "最大ビットレート (Mbps)" : "ビットレート (Mbps)", 1, 50, Math.max(1, Math.min(50, initial.bitrate())));
         var rateHint = ui.label(cqpOn
                 ? "CQP（ちらつき対策）がオンです。上の値は上限で、実際には内容に応じて自動で変わります。静止画では低く収まります。"
                 : "CBR では上のビットレートを常に使います。", 12, UiKit.MUTED);
@@ -164,7 +164,7 @@ final class SettingsDialogs {
                     rate.getProgress(),
                     UiKit.selectedRadioValue(codecGroup, edits[idx].videoCodec()),
                     opus.isChecked(),
-                    isDual || udp.isChecked(),
+                    isDual || (idx == 0 && udp.isChecked()),
                     adaptive.isChecked(),
                     StreamAudio.clampBufferMs(audioBuf.getProgress()));
         };
@@ -176,15 +176,15 @@ final class SettingsDialogs {
             audioBuf.setProgress(p.audioBufferMs());
             UiKit.selectRadioValue(resGroup, p.height());
             UiKit.selectRadioValue(fpsGroup, p.fps());
-            rate.setProgress(Math.min(50, Math.max(10, p.bitrate())));
+            rate.setProgress(p.bitrate());
             UiKit.selectRadioValue(codecGroup, p.videoCodec());
             opus.setChecked(p.preferOpus());
-            udp.setChecked(isDual || p.preferUdp());
-            udp.setEnabled(!isDual);
+            udp.setChecked(isDual || (idx == 0 && p.preferUdp()));
+            udp.setEnabled(idx == 0);
             adaptive.setChecked(p.adaptiveBitrate());
-            profileHint.setText(isDual
+            profileHint.setText(idx == 2 ? "USB 直結（TCP）専用・全PC共通です。切断後は同じPCの1回線設定で再接続します。" : isDual
                     ? "UDP×2 と FEC分離で共通の設定です。"
-                    : "通常Wi-Fi・ホットスポット単体・USB接続時に使われる設定です。");
+                    : "通常Wi-Fi・ホットスポット単体・USB切断後のWi-Fi接続に使います。");
         };
 
         profileGroup.setOnCheckedChangeListener((group, checkedId) -> {
@@ -260,7 +260,7 @@ final class SettingsDialogs {
                         if (interpChanged) tuning.put(TuningSetting.USE_INTERPOLATION, interp.isChecked() ? "1" : "0");
                         if (cqpChecked != cqpOn) tuning.put(TuningSetting.LARGE_VBV_BUFFER, cqpChecked ? "1" : "0");
                     }
-                    prefs.saveQualitySettings(edits[0], edits[1], monitor, vol, miniEnabled, subframes.isChecked(), tuning);
+                    prefs.saveQualitySettings(edits[0], edits[1], edits[2], monitor, vol, miniEnabled, subframes.isChecked(), tuning);
                     onSaved.accept(miniEnabled, vol);
                 }).show();
     }

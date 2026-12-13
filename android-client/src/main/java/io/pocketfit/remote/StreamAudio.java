@@ -72,6 +72,8 @@ final class StreamAudio implements AutoCloseable {
     private int rateAdjusts;
     private int catchupTrims;
     private int lastUnderrunCount;
+    private final boolean traceAudio = Log.isLoggable("PocketFitAudioTrace", Log.DEBUG);
+    private long previousTcpAudioNs;
     private long lastUnderrunReprimeMs;
     private long highBufferSinceMs;
     private long lastTrimMs;
@@ -266,6 +268,12 @@ final class StreamAudio implements AutoCloseable {
     }
 
     void enqueue(byte[] packet, int length, float gain) throws IOException {
+        if (traceAudio) {
+            long now = SystemClock.elapsedRealtimeNanos();
+            if (previousTcpAudioNs != 0 && now - previousTcpAudioNs >= 20_000_000L)
+                Log.d(StreamStats.WIFI_DIAGNOSTICS, now + ",audio_gap," + (now - previousTcpAudioNs));
+            previousTcpAudioNs = now;
+        }
         if (opus) {
             if (length <= 0 || length > MAX_OPUS_PACKET_BYTES) throw new IOException("不正なOpusパケットです");
         } else {
@@ -362,6 +370,8 @@ final class StreamAudio implements AutoCloseable {
                     int currentUnderruns = safeUnderrunCount();
                     if (currentUnderruns > lastUnderrunCount) {
                         int delta = currentUnderruns - lastUnderrunCount;
+                        if (traceAudio) Log.d(StreamStats.WIFI_DIAGNOSTICS, SystemClock.elapsedRealtimeNanos()
+                                + ",audio_xrun," + delta + "," + trackQueuedMs() + "," + queuedAfterTake);
                         lastUnderrunCount = currentUnderruns;
                         highBufferSinceMs = 0;
                         resampleStep = 1.0;

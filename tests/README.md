@@ -18,4 +18,12 @@ powershell.exe -NoProfile -ExecutionPolicy Bypass -File tests/Run-AndroidChecks.
 続いて DisplayCheck が合成映像で拡大と補間を確認し、H.264 の欠落後に表示が次の IDR まで保持されるかを調べる。実回線のパケット損失試験は別途行う。
 
 詳細計測時は Windows ホスト起動前に環境変数 POCKETFIT_FRAME_TRACE=1 を設定し、Android では adb shell setprop log.tag.PocketFitWifiTrace DEBUG を指定する。試験後は設定を戻す。
+
+PC の取得から Android の実表示までをフレームごとに照合する手順と 3 経路の比較結果は [#41 の計測記録](frame-pipeline-41.md) を参照。
+
+USB の映像キューと音声の比較は [#43 の記録](usb-queue-43.md)、物理 A ボタンから実表示までの LAN 計測は [#42 の手順と結果](pad-latency-42.md) を参照。
+
+USB 音声の受信間隔と TCP 即時応答の検証は [#44 の記録](usb-audio-44.md) を参照。
+
+有線での接続方式の違いは [USB 直結 TCP と USB テザリング UDP の実機比較](usb-tether-comparison.md) を参照。
 PocketFitGL の lateBeforeSwap は描画直前の期限切れによる除外数、lateAfterSwap は描画依頼後に期限を過ぎた回数。100 ms は Android のデコードキュー投入から判定し、画面の発光時刻や通信を含む総遅延を保証しない。

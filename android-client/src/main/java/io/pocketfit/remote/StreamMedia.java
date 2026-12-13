@@ -63,6 +63,8 @@ final class StreamMedia implements AutoCloseable {
     private final RemotePrefs.StreamTuning tuning;
     private volatile long decodeRetryDeadlineNs;
     private final int videoQueueCapacity;
+    private final boolean allowUsbBurst;
+    private long usbBurstAdmissions;
     // Decoder setup and encoder restarts can deliver several dependent
     // pictures together. Keep the normal low-latency limit outside that burst.
     private volatile long restartWindowEndNs = SystemClock.elapsedRealtimeNanos() + 1_000_000_000L;
@@ -87,6 +89,8 @@ final class StreamMedia implements AutoCloseable {
     private final FrameTiming timing = new FrameTiming();
     private final boolean traceFrames = Log.isLoggable(StreamStats.WIFI_DIAGNOSTICS, Log.DEBUG);
     private long tcpFrameId, expiredOutputs, supersededOutputs;
+    // Written by the TCP reader. Avoid logcat calls in the burst being measured.
+    private final long[][] recentReads = traceFrames ? new long[16][4] : null;
     private long appliedGeneration;
     private long lastTime;
     private long queuedPictures;
@@ -98,9 +102,11 @@ final class StreamMedia implements AutoCloseable {
 
     StreamMedia(int width, int height, int fps, Surface surface, int rate, int audioBufferMs,
                 int codec, String explicitDecoderName, boolean opus, boolean udpPcm, int audioPacketMs,
-                boolean acceptSubframes, RemotePrefs.StreamTuning tuning,
+                boolean acceptSubframes, RemotePrefs.StreamTuning tuning, boolean usb,
                 Runnable onKeyframeNeeded, Consumer<IOException> onFatalError) {
         this.width = width;
+        allowUsbBurst = usb && tuning.videoQueueCapacity() == 2;
+        if (usb && traceFrames) Log.d(StreamStats.WIFI_DIAGNOSTICS, "usbBurstEnabled=" + allowUsbBurst);
         this.height = height;
         this.fps = fps;
         this.codec = codec;
@@ -293,8 +299,16 @@ final class StreamMedia implements AutoCloseable {
         needKey = true;
     }
 
-    boolean video(byte[] packet, int length) throws IOException {
-        return video(packet, length, ++tcpFrameId, SystemClock.elapsedRealtime());
+    boolean tcpVideo(byte[] packet, int length, long startNs, long endNs) throws IOException {
+        long id = ++tcpFrameId;
+        if (recentReads != null) {
+            long[] read = recentReads[(int)(id % recentReads.length)];
+            read[0] = id;
+            read[1] = startNs;
+            read[2] = endNs;
+            read[3] = length;
+        }
+        return video(packet, length, id, SystemClock.elapsedRealtime());
     }
 
     boolean video(byte[] packet, int length, long frameId, long firstPacketMs) throws IOException {
@@ -340,12 +354,34 @@ final class StreamMedia implements AutoCloseable {
             boolean full = pendingFrames.size() >= videoQueueCapacity;
             if (full && pendingFrames.size() < 8) {
                 long now = SystemClock.elapsedRealtimeNanos();
-                if (now < restartWindowEndNs && now - pendingFrames.getFirst().enqueuedAtNs < 80_000_000L) {
+                long ageNs = now - pendingFrames.getFirst().enqueuedAtNs;
+                if (now < restartWindowEndNs && ageNs < 80_000_000L) {
                     full = false;
                     burstAdmissions++;
+                } else if (allowUsbBurst && pendingFrames.size() == 2 && ageNs < 1_000_000L) {
+                    // USB TCP can deliver three pictures within a fraction of a millisecond.
+                    // Allow just the third while the decoder thread is waking up.
+                    full = false;
+                    usbBurstAdmissions++;
+                    if (traceFrames) Log.d(StreamStats.WIFI_DIAGNOSTICS, now / 1_000_000
+                            + ",usb_burst," + frameId + "," + now + "," + ageNs);
                 }
             }
             if (full) {
+                if (traceFrames) {
+                    long now = SystemClock.elapsedRealtimeNanos();
+                    for (long[] read : recentReads) {
+                        if (read[2] != 0) Log.d(StreamStats.WIFI_DIAGNOSTICS,
+                                read[2] / 1_000_000 + ",tcp_read," + read[0] + "," + read[1] + "," + read[2] + "," + read[3]);
+                    }
+                    for (FrameSlot pending : pendingFrames) {
+                        Log.d(StreamStats.WIFI_DIAGNOSTICS, pending.enqueuedAtNs / 1_000_000
+                                + ",queue_in," + pending.frameId + "," + pending.enqueuedAtNs);
+                    }
+                    Log.d(StreamStats.WIFI_DIAGNOSTICS, now / 1_000_000 + ",queue_overflow," + frameId
+                            + "," + now + "," + pendingFrames.size() + "," + pendingFrames.getFirst().frameId
+                            + "," + pendingFrames.getLast().frameId + "," + (now - pendingFrames.getFirst().enqueuedAtNs));
+                }
                 queueOverflows++;
                 lossGeneration++;
                 while (!pendingFrames.isEmpty()) {
@@ -719,9 +755,9 @@ final class StreamMedia implements AutoCloseable {
         Log.i("PocketFitStream", "Video correction: held=" + expiredOutputs + ", superseded=" + supersededOutputs);
         if (queuedPictures > 0) {
             Log.i("PocketFitStream", String.format(java.util.Locale.US,
-                    "Video input queue: pictures=%d, maxDepth=%d, normalLimit=%d, overflows=%d, dequeueTimeouts=%d, maxQueueWait=%.2fms, maxDequeue=%.2fms, burstAdmissions=%d",
+                    "Video input queue: pictures=%d, maxDepth=%d, normalLimit=%d, overflows=%d, dequeueTimeouts=%d, maxQueueWait=%.2fms, maxDequeue=%.2fms, burstAdmissions=%d, usbBurstAdmissions=%d",
                     queuedPictures, maxQueueDepth, videoQueueCapacity, queueOverflows, dequeueTimeouts,
-                    maxQueueWaitUs / 1000.0, maxDequeueUs / 1000.0, burstAdmissions));
+                    maxQueueWaitUs / 1000.0, maxDequeueUs / 1000.0, burstAdmissions, usbBurstAdmissions));
         }
     }
 }
