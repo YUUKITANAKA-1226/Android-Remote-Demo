@@ -21,8 +21,8 @@ try {
     $sources = 'android-client/src/main/java/io/pocketfit/remote'
     $out = '.local/android-checks'
     New-Item -ItemType Directory -Path $out -Force | Out-Null
-    $checks = 'ControlSenderCheck', 'HotspotConfigCheck', 'FrameTimingCheck', 'UsbFallbackCheck'
-    $files = @('Wire','ControlSender','ControlQueue','HotspotConfig','FrameTiming','UsbFallback') |
+    $checks = 'ControlSenderCheck', 'HotspotConfigCheck', 'FrameTimingCheck', 'UsbFallbackCheck', 'WakeOnLanCheck', 'VirtualKeyboardGridCheck'
+    $files = @('Wire','ControlSender','ControlQueue','HotspotConfig','FrameTiming','UsbFallback','WakeOnLan','VirtualKeyboardGrid') |
         ForEach-Object { "$sources/$_.java" }
     $files += $checks | ForEach-Object { "tests/android/$_.java" }
     Invoke-CheckCommand $javac (@('-encoding','UTF-8','-d',$out) + $files)

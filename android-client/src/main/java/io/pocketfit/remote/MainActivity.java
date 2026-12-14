@@ -6,11 +6,15 @@ import android.content.Intent;
 import android.content.pm.PackageManager;
 import android.hardware.input.InputManager;
 import android.media.AudioManager;
+import android.net.ConnectivityManager;
+import android.net.Network;
+import android.net.NetworkCapabilities;
 import android.net.wifi.WifiManager;
 import android.os.Build;
 import android.os.Bundle;
 import android.os.Handler;
 import android.os.Looper;
+import android.os.SystemClock;
 import android.view.KeyEvent;
 import android.view.MotionEvent;
 import android.view.SurfaceHolder;
@@ -19,7 +23,9 @@ import android.widget.FrameLayout;
 import android.widget.Toast;
 import android.window.OnBackInvokedDispatcher;
 
+import java.io.IOException;
 import java.util.HashMap;
+import java.util.List;
 import java.util.Map;
 
 public final class MainActivity extends Activity implements InputManager.InputDeviceListener {
@@ -48,6 +54,12 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private int effectiveWifiMode = RemotePrefs.WIFI_MODE_NORMAL;
     private int activeMonitorIndex, activeMonitorCount = 1;
     private boolean inPlayback, inControllerOnly, streamReady, scanningHosts, resumed;
+    // Wake-on-LAN state: bounded wait for an offline host to appear on LAN.
+    private static final long WOL_WAIT_TIMEOUT_MS = 60_000L;
+    private static final long WOL_POLL_INTERVAL_MS = 1_500L;
+    private volatile boolean wakeCancelled;
+    private AlertDialog wakeDialog;
+    private Thread wakeThread;
     // Auto-reconnect: retry an unexpected disconnect up to 5 times with backoff.
     private static final int MAX_RECONNECT_ATTEMPTS = 5;
     private int reconnectAttempts;
@@ -157,7 +169,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 prefs.preferLanInput(), bluetooth.isRfcommInput(), bluetooth.currentStateText(),
                 new HomeScreenController.Callbacks() {
                     @Override public void onConnectWifiMode(int mode) { connectWithMode(mode); }
-                    @Override public void onConnectUsb() { startPlayback(Wire.USB_LOOPBACK_HOST, "", "", RemotePrefs.WIFI_MODE_NORMAL); }
+                    @Override public void onWakeHost() { wakeSelectedHost(); }
+                    @Override public void onConnectUsb() { startPlayback(Wire.USB_LOOPBACK_HOST, "", "", RemotePrefs.WIFI_MODE_NORMAL, false, null); }
                     @Override public void onProbeNetwork() { openProbeMethodDialog(); }
                     @Override public void onScanHosts() { scanHosts(); }
                     @Override public void onSelectDiscoveredHost(HostDiscovery.FoundHost host) { selectDiscoveredHost(host); }
@@ -229,6 +242,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         // A manually selected Bluetooth PC need not match the highlighted LAN PC.
         bluetooth.clearRfcommSelection();
         prefs.raw().edit().putString("pin_for_" + host.address(), host.fingerprintId()).apply();
+        prefs.saveHostName(host.address(), host.fingerprintId(), host.name());
         selectedIp = host.address();
         selectedFingerprint = host.fingerprintId();
         prefs.setActiveHostFingerprint(selectedFingerprint);
@@ -258,12 +272,32 @@ public final class MainActivity extends Activity implements InputManager.InputDe
 
     private void openConnectionToolsDialog() {
         boolean showRegister = !prefs.preferLanInput() && bluetooth.isRfcommInput();
-        dialogs.showConnectionTools(selectedIp, showRegister, new SettingsDialogs.ConnectionToolsCallbacks() {
-            @Override public void onApplyIp(String ip) {
+        String currentMac = prefs.wolMacForHost(selectedIp, selectedFingerprint);
+        dialogs.showConnectionTools(selectedIp, currentMac, showRegister, new SettingsDialogs.ConnectionToolsCallbacks() {
+            @Override public void onApplyHostConfig(String ip, String wolMac) {
                 applySelectedIp(ip);
                 if (!selectedIp.isEmpty() && !Wire.validIp(selectedIp)) {
                     homeUi.setNetworkState("IPv4アドレスの形式が正しくありません");
+                    return;
                 }
+                if (wolMac.isEmpty()) {
+                    if (!selectedIp.isEmpty() || !selectedFingerprint.isEmpty()) {
+                        prefs.saveWolMac(selectedIp, selectedFingerprint, "");
+                    }
+                } else {
+                    String normalized = WakeOnLan.normalizeMac(wolMac);
+                    if (normalized.isEmpty()) {
+                        homeUi.setNetworkState("MACアドレスの形式が正しくありません（例: AA:BB:CC:DD:EE:FF）");
+                        return;
+                    }
+                    prefs.saveWolMac(selectedIp, selectedFingerprint, normalized);
+                }
+                refreshSelectionAndWifiUi();
+            }
+            @Override public void onApplyInternetMode(boolean enabled, String tailscaleIp) {
+                prefs.setInternetMode(enabled);
+                prefs.setTailscaleIp(tailscaleIp);
+                refreshSelectionAndWifiUi();
             }
             @Override public void onOpenSavedHosts() {
                 dialogs.showSavedHosts(MainActivity.this::applySelectedIp);
@@ -332,6 +366,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             discoveredByIp.clear();
             for (HostDiscovery.FoundHost host : hosts) {
                 discoveredByIp.put(host.address(), host);
+                prefs.saveHostName(host.address(), host.fingerprintId(), host.name());
                 if (!host.hotspotSsid().isEmpty() && prefs.hotspotSsid().isEmpty()) {
                     prefs.setHotspotSsid(host.hotspotSsid());
                 }
@@ -355,6 +390,196 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         return selectedIp.isEmpty() ? null : discoveredByIp.get(selectedIp);
     }
 
+    private HostDiscovery.FoundHost findOnlineSelectedHost() {
+        var direct = currentDiscoveredHost();
+        if (direct != null) return direct;
+        if (!selectedFingerprint.isEmpty()) {
+            for (var host : discoveredByIp.values()) {
+                if (selectedFingerprint.equals(host.fingerprintId())) return host;
+            }
+        }
+        return null;
+    }
+
+    private boolean hasLocalWifi() {
+        var cm = getSystemService(ConnectivityManager.class);
+        if (cm == null) return false;
+        Network active = cm.getActiveNetwork();
+        NetworkCapabilities activeCaps = active != null ? cm.getNetworkCapabilities(active) : null;
+        if (activeCaps != null && activeCaps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return true;
+        for (Network network : cm.getAllNetworks()) {
+            NetworkCapabilities caps = cm.getNetworkCapabilities(network);
+            if (caps != null && caps.hasTransport(NetworkCapabilities.TRANSPORT_WIFI)) return true;
+        }
+        return false;
+    }
+
+    private void refreshWakeUi() {
+        boolean canWake = !selectedIp.isEmpty()
+                && !scanningHosts
+                && findOnlineSelectedHost() == null
+                && !prefs.wolMacForHost(selectedIp, selectedFingerprint).isEmpty();
+        String hostName = prefs.hostNameForHost(selectedIp, selectedFingerprint);
+        homeUi.setWakeButtonVisible(canWake, hostName);
+    }
+
+    private void wakeSelectedHost() {
+        if (wakeThread != null) return;
+        String targetIp = selectedIp.trim();
+        String targetFp = selectedFingerprint;
+        String mac = prefs.wolMacForHost(targetIp, targetFp);
+        if (mac.isEmpty()) {
+            refreshWakeUi();
+            return;
+        }
+        if (!hasLocalWifi()) {
+            String msg = "ローカルWi-Fiに接続してから「PCを起こす」を実行してください";
+            homeUi.setNetworkState(msg);
+            Toast.makeText(this, "ローカルWi-Fiに接続していません", Toast.LENGTH_SHORT).show();
+            return;
+        }
+
+        String targetName = prefs.hostNameForHost(targetIp, targetFp);
+        String targetLabel = targetName.isEmpty() ? mac : targetName + " (" + mac + ")";
+        wakeCancelled = false;
+        wakeDialog = ui.menuDialog()
+                .setTitle("PCを起動中 (Wake-on-LAN)")
+                .setMessage("マジックパケットを送信しています…\n対象: " + targetLabel)
+                .setNegativeButton("キャンセル", (d, w) -> cancelWakeHost("PCの起動待機をキャンセルしました"))
+                .setOnCancelListener(d -> cancelWakeHost("PCの起動待機をキャンセルしました"))
+                .create();
+        wakeDialog.setCanceledOnTouchOutside(false);
+        wakeDialog.show();
+        homeUi.setNetworkState("マジックパケット送信中… (" + targetLabel + ")");
+
+        Thread worker = new Thread(() -> runWakeLoop(targetIp, targetFp, mac, targetLabel), "PocketFit WoL");
+        wakeThread = worker;
+        worker.start();
+    }
+
+    private void runWakeLoop(String targetIp, String targetFp, String mac, String targetLabel) {
+        try {
+            WakeOnLan.sendBurst(mac, WakeOnLan.DEFAULT_BURST_COUNT, WakeOnLan.DEFAULT_BURST_INTERVAL_MS);
+        } catch (IOException error) {
+            handler.post(() -> finishWakeWithFailure("マジックパケットを送信できませんでした: " + error.getMessage()));
+            return;
+        }
+
+        long startedAt = SystemClock.elapsedRealtime();
+        long deadline = startedAt + WOL_WAIT_TIMEOUT_MS;
+        int pollCount = 0;
+
+        while (!wakeCancelled && SystemClock.elapsedRealtime() < deadline) {
+            long elapsedSec = Math.max(0, (SystemClock.elapsedRealtime() - startedAt) / 1000L);
+            long totalSec = WOL_WAIT_TIMEOUT_MS / 1000L;
+            handler.post(() -> {
+                if (wakeDialog != null && wakeDialog.isShowing() && !wakeCancelled) {
+                    wakeDialog.setMessage("マジックパケットを送信しました。\nPCの起動を待っています…（"
+                            + elapsedSec + " / " + totalSec + "秒）\n対象: " + targetLabel);
+                }
+            });
+
+            if (pollCount == 2 || pollCount == 4) {
+                try { WakeOnLan.sendBurst(mac, 1, 0); }
+                catch (IOException ignored) { }
+            }
+            pollCount++;
+
+            List<HostDiscovery.FoundHost> hosts = HostDiscovery.scan();
+            if (wakeCancelled) return;
+            HostDiscovery.FoundHost matched = findMatchingHost(hosts, targetIp, targetFp);
+            if (matched != null) {
+                handler.post(() -> onWakeHostFound(hosts, matched));
+                return;
+            }
+
+            long remaining = deadline - SystemClock.elapsedRealtime();
+            if (remaining <= 0) break;
+            try {
+                Thread.sleep(Math.min(WOL_POLL_INTERVAL_MS, remaining));
+            } catch (InterruptedException interrupted) {
+                return;
+            }
+        }
+
+        if (!wakeCancelled) {
+            handler.post(() -> finishWakeWithFailure(
+                    "PCが起動しませんでした（" + (WOL_WAIT_TIMEOUT_MS / 1000L)
+                            + "秒タイムアウト）。有線LAN接続やPCのBIOS・NICのWake-on-LAN設定を確認してください。"));
+        }
+    }
+
+    private static HostDiscovery.FoundHost findMatchingHost(List<HostDiscovery.FoundHost> hosts,
+                                                            String targetIp, String targetFp) {
+        if (targetFp != null && !targetFp.isEmpty()) {
+            for (HostDiscovery.FoundHost host : hosts) {
+                if (targetFp.equals(host.fingerprintId())) return host;
+            }
+        }
+        if (targetIp != null && !targetIp.isEmpty()) {
+            for (HostDiscovery.FoundHost host : hosts) {
+                if (targetIp.equals(host.address())) return host;
+            }
+        }
+        return null;
+    }
+
+    private void onWakeHostFound(List<HostDiscovery.FoundHost> hosts, HostDiscovery.FoundHost matched) {
+        if (wakeCancelled || isDestroyed()) return;
+        dismissWakeState();
+        discoveredByIp.clear();
+        for (HostDiscovery.FoundHost host : hosts) {
+            discoveredByIp.put(host.address(), host);
+            prefs.saveHostName(host.address(), host.fingerprintId(), host.name());
+            if (!host.hotspotSsid().isEmpty() && prefs.hotspotSsid().isEmpty()) {
+                prefs.setHotspotSsid(host.hotspotSsid());
+            }
+        }
+        selectedIp = matched.address();
+        selectedFingerprint = matched.fingerprintId();
+        prefs.setActiveHostFingerprint(selectedFingerprint);
+        prefs.raw().edit().putString("pin_for_" + matched.address(), matched.fingerprintId()).apply();
+        homeUi.renderDiscoveredHosts(hosts, prefs);
+        refreshSelectionAndWifiUi();
+        homeUi.setNetworkState("PCの起動を確認しました。接続します…");
+        if (resumed && !inPlayback && !inControllerOnly) {
+            connectWithMode(effectiveWifiMode);
+        }
+    }
+
+    private void finishWakeWithFailure(String message) {
+        if (wakeCancelled || isDestroyed()) return;
+        dismissWakeState();
+        homeUi.setNetworkState(message);
+        refreshWakeUi();
+        if (resumed) {
+            ui.menuDialog()
+                    .setTitle("PCを起動できませんでした")
+                    .setMessage(message)
+                    .setPositiveButton("閉じる", null)
+                    .show();
+        }
+    }
+
+    private void cancelWakeHost(String statusMessage) {
+        wakeCancelled = true;
+        Thread worker = wakeThread;
+        dismissWakeState();
+        if (worker != null) worker.interrupt();
+        if (statusMessage != null && homeUi != null) {
+            homeUi.setNetworkState(statusMessage);
+        }
+    }
+
+    private void dismissWakeState() {
+        wakeThread = null;
+        if (wakeDialog != null) {
+            try { wakeDialog.dismiss(); }
+            catch (RuntimeException ignored) { }
+            wakeDialog = null;
+        }
+    }
+
     private String effectiveHotspotSsid(HostDiscovery.FoundHost host) {
         if (host != null && !host.hotspotSsid().isEmpty()) return host.hotspotSsid();
         return prefs.hotspotSsid();
@@ -368,12 +593,13 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void refreshSelectionAndWifiUi() {
         refreshRegistrationState();
         refreshWifiModeUi();
+        refreshWakeUi();
         showQuality();
     }
 
     private void refreshRegistrationState() {
-        var host = currentDiscoveredHost();
-        String hostName = host != null ? host.name() : "";
+        var host = findOnlineSelectedHost();
+        String hostName = host != null ? host.name() : prefs.hostNameForHost(selectedIp, selectedFingerprint);
         boolean registered = prefs.isRegistered(selectedFingerprint);
         homeUi.updateSelectedHostSummary(selectedIp, hostName, registered, manualPin);
     }
@@ -401,7 +627,17 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         String ssid = effectiveHotspotSsid(host);
         String text;
         boolean accent = false;
-        if (host == null) {
+        if (prefs.internetMode()) {
+            String tsIp = prefs.tailscaleIp().trim();
+            text = tsIp.isEmpty()
+                    ? "インターネットモード ON（Tailscale IP 未設定）"
+                    : "インターネットモード（Tailscale: " + tsIp + "）";
+            accent = true;
+            effectiveWifiMode = RemotePrefs.WIFI_MODE_NORMAL;
+            normalEnabled = true;
+            hotspotEnabled = false;
+            dualEnabled = false;
+        } else if (host == null) {
             text = "PC未検出（「PCを探す」でホットスポット状態を取得）";
         } else if (host.onHotspotSelf()) {
             text = "PCホットスポット直結中（" + host.address() + "）";
@@ -437,11 +673,34 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void connectWithMode(int mode) {
         String ip = selectedIp.trim();
         if (!Wire.validIp(ip)) {
-            homeUi.setNetworkState("接続先PCが未選択です（「PCを探す」または「接続詳細・IP入力」から設定）");
+            homeUi.setNetworkState("接続先PCが未選択です（「PCを探す」または「接続詳細」から設定）");
             openConnectionToolsDialog();
             return;
         }
         if (!validManualCredentials()) return;
+        prefs.setActiveHostFingerprint(selectedFingerprint);
+        // インターネットモード（設計書 4.）：Tailscale IP に接続する。LAN 探索・ホットスポットは使わない。
+        if (prefs.internetMode()) {
+            String tailscaleIp = prefs.tailscaleIp().trim();
+            if (!Wire.validIp(tailscaleIp)) {
+                homeUi.setNetworkState("Tailscale IP が未設定です（「接続詳細」から設定）");
+                openConnectionToolsDialog();
+                return;
+            }
+            if (selectedFingerprint.isEmpty() || !prefs.isRegistered(selectedFingerprint)) {
+                homeUi.setNetworkState("インターネットモードで接続するには、まず家庭内LANでペアリングしてください");
+                return;
+            }
+            // セッショントークンが有効なら PIN 入力を省略する（設計書 3.3）。
+            // インターネットモードでは LAN ペアリング用の manualPin を伝播させない。
+            if (RemoteSessionTokenStore.get(selectedFingerprint) != null) {
+                startPlayback(tailscaleIp, selectedFingerprint, "", RemotePrefs.WIFI_MODE_NORMAL, true, null);
+                return;
+            }
+            dialogs.showRemotePin(pin -> startPlayback(tailscaleIp, selectedFingerprint, "",
+                    RemotePrefs.WIFI_MODE_NORMAL, true, pin));
+            return;
+        }
         prefs.setWifiMode(mode);
         refreshWifiModeUi();
         var host = currentDiscoveredHost();
@@ -453,7 +712,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             dialogs.showHotspotConfig(host == null ? "" : host.hotspotSsid(), () -> {
                 refreshWifiModeUi();
                 if (!effectiveHotspotSsid(currentDiscoveredHost()).isEmpty() && !prefs.hotspotPass().isEmpty()) {
-                    startPlayback(ip, selectedFingerprint, manualPin, mode);
+                    startPlayback(ip, selectedFingerprint, manualPin, mode, false, null);
                 }
             });
             return;
@@ -463,15 +722,24 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             homeUi.setNetworkState("付近のWi-Fiデバイス権限を許可してから再度接続してください");
             return;
         }
-        startPlayback(ip, selectedFingerprint, manualPin, mode);
+        startPlayback(ip, selectedFingerprint, manualPin, mode, false, null);
     }
 
     private void startPlayback(String ip, String sha, String code, int requestedMode) {
-        startPlayback(ip, sha, code, requestedMode, StreamClient.PROBE_MODE_OFF, null);
+        startPlayback(ip, sha, code, requestedMode, StreamClient.PROBE_MODE_OFF, null, false, null);
+    }
+
+    private void startPlayback(String ip, String sha, String code, int requestedMode, boolean internetMode, char[] remotePin) {
+        startPlayback(ip, sha, code, requestedMode, StreamClient.PROBE_MODE_OFF, null, internetMode, remotePin);
     }
 
     private void startPlayback(String ip, String sha, String code, int requestedMode, int probeMode,
                                RemotePrefs.QualityProfile overrideProfile) {
+        startPlayback(ip, sha, code, requestedMode, probeMode, overrideProfile, false, null);
+    }
+
+    private void startPlayback(String ip, String sha, String code, int requestedMode, int probeMode,
+                               RemotePrefs.QualityProfile overrideProfile, boolean internetMode, char[] remotePin) {
         menuNavigation.cancel();
         boolean isUsb = Wire.USB_LOOPBACK_HOST.equals(ip);
         if (isUsb || !ip.equals(selectedIp) || !sha.equals(selectedFingerprint))
@@ -482,9 +750,10 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         String hotspotIp = host != null ? host.hotspotIp() : "";
         String hotspotSsid = effectiveHotspotSsid(host);
         prefs.setActiveHostFingerprint(sha);
+        if (pending != null) pending.clearRemotePin();
         probeResultShown = false;
         pending = prefs.buildStreamOptions(ip, sha, code, mode, onHotspotSelf, hotspotIp, hotspotSsid,
-                probeMode, overrideProfile);
+                probeMode, overrideProfile, internetMode, remotePin);
         homeUi.clearFocus();
         inPlayback = true;
         streamReady = false;
@@ -499,7 +768,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void openProbeMethodDialog() {
         String ip = selectedIp.trim();
         if (!Wire.validIp(ip)) {
-            homeUi.setNetworkState("接続先PCが未選択です（「PCを探す」または「接続詳細・IP入力」から設定）");
+            homeUi.setNetworkState("接続先PCが未選択です（「PCを探す」または「接続詳細」から設定）");
             openConnectionToolsDialog();
             return;
         }
@@ -613,7 +882,9 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     playbackUi.setStreamStatus(width + " × " + height + " · " + StreamMedia.codecName(videoCodec) + " 配信中");
                     selectedFingerprint = fingerprintId;
                     prefs.setActiveHostFingerprint(selectedFingerprint);
-                    prefs.rememberHost(options.address(), fingerprintId);
+                    if (!options.internetMode()) {
+                        prefs.rememberHost(options.address(), fingerprintId);
+                    }
                     manualPin = "";
                     refreshRegistrationState();
                 });
@@ -630,6 +901,11 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     if (pending == options && streamReady && !isDestroyed())
                         bluetooth.onHostBluetoothAddress(address);
                 });
+            }
+            @Override public void hostWolMacAddress(String macAddress, String fingerprintId) {
+                // Issue #46: save host wired LAN MAC address alongside the host
+                // so Wake-on-LAN is available when the host is offline.
+                prefs.saveWolMac(options.address(), fingerprintId, macAddress);
             }
             @Override public void probeResult(NetworkProbe.Result result, int probeMode) {
                 handler.post(() -> { if (pending == options) showProbeResult(result, probeMode); });
@@ -727,7 +1003,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         if (ip == null) return false;
         prefs.setActiveHostFingerprint(peer);
         var nextOptions = prefs.buildStreamOptions(ip, peer, "", RemotePrefs.WIFI_MODE_NORMAL,
-                false, "", "");
+                false, "", "", false, null);
         selectedIp = ip;
         restartPlayback(nextOptions, "USB 切断 · Wi-Fi 1回線へ切替中…");
         return true;
@@ -764,7 +1040,10 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         reconnectAttempts = 0;
         resetLanInputPrompt();
         streamReady = false;
-        pending = null;
+        if (pending != null) {
+            pending.clearRemotePin();
+            pending = null;
+        }
         bluetooth.endStream();
         if (virtualKeyboard != null) virtualKeyboard.hide();
         if (haptics != null) haptics.stop();
@@ -775,8 +1054,11 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         playbackUi.exitPlayback();
         homeUi.setVisible(true);
         homeUi.setNetworkState(status);
+        if (status != null && status.startsWith("配信切断")) {
+            Toast.makeText(this, status, Toast.LENGTH_LONG).show();
+        }
         focusDefaultConnectButton();
-        if (resumed) scanHosts();
+        if (resumed && !prefs.internetMode()) scanHosts();
     }
 
     private void showQuality() {
@@ -832,6 +1114,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
 
     @Override protected void onPause() {
         resumed = false;
+        cancelWakeHost(null);
         menuNavigation.cancel();
         bluetooth.setResumed(false);
         pad.stop();
@@ -845,6 +1128,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     @Override protected void onDestroy() {
+        cancelWakeHost(null);
         releaseWifiLowLatencyLock();
         if (haptics != null) haptics.stop();
         bluetooth.clearRfcommSelection();

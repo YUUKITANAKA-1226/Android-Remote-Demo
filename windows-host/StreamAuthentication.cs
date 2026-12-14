@@ -28,7 +28,8 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
     int MonitorIndex = -1, VideoCodec RequestedCodec = VideoCodec.H264, bool AdaptiveBitrate = false,
     bool PreferOpus = false, bool PreferUdp = false, bool SupportsRumble = false, bool PreferDualUdp = false,
     bool PreferSubframes = false, bool PreferUdpPcm = false, bool PreferOpus5 = false, bool PreferFecSplit = false,
-    bool ProbeOnly = false, int MaxFps = 0, int MaxHeight = 0, bool PreferLargeVbv = false, bool SyncAuthentication = false)
+    bool ProbeOnly = false, int MaxFps = 0, int MaxHeight = 0, bool PreferLargeVbv = false, bool SyncAuthentication = false,
+    bool UltraLowBitrate = false, bool NoAudio = false)
 {
     // Step-up ceiling for dynamic FPS: the user-specified FPS before any
     // pre-flight diagnosis override. Defaults to the session FPS when the
@@ -36,7 +37,7 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
     public int MaxFpsOrDefault => MaxFps is 30 or 40 or 60 or 90 or 120 ? MaxFps : Fps;
     // Step-up ceiling for dynamic resolution (step 3): the user-specified
     // height before any diagnosis override. Defaults to the session height.
-    public int MaxHeightOrDefault => MaxHeight is 720 or 1080 or 1440 ? MaxHeight : Height;
+    public int MaxHeightOrDefault => MaxHeight is 480 or 540 or 720 or 1080 or 1440 ? MaxHeight : Height;
     public bool PreferHevc => RequestedCodec == VideoCodec.Hevc;
     public bool PreferAv1 => RequestedCodec == VideoCodec.Av1;
 
@@ -72,6 +73,8 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
         int maxFps = 0;
         int maxHeight = 0;
         bool preferLargeVbv = false;
+        bool ultraLowBitrate = false;
+        bool noAudio = false;
         bool hasFeatureField = false;
 
         if (fields is ["PFR2", _, _, _, _, _, _, _, _, _])
@@ -96,6 +99,8 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
                     case "rumble": supportsRumble = true; break;
                     case "probe": probeOnly = true; break;
                     case "vbvbig": preferLargeVbv = true; break;
+                    case "ultralow": ultraLowBitrate = true; break;
+                    case "noaudio": noAudio = true; break;
                     default:
                         // maxfps<N>: step-up ceiling for dynamic FPS (the
                         // user-specified FPS before a diagnosis override).
@@ -111,7 +116,7 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
                         // override).
                         if (token.StartsWith("maxh", StringComparison.Ordinal) &&
                             int.TryParse(token.AsSpan(4), out int parsedMaxH) &&
-                            parsedMaxH is 720 or 1080 or 1440)
+                            parsedMaxH is 480 or 540 or 720 or 1080 or 1440)
                         {
                             maxHeight = parsedMaxH;
                             break;
@@ -141,13 +146,14 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
             if (!int.TryParse(fields[baseLen], out monitorIndex) || monitorIndex is < -1 or > 15) return null;
         }
         int qOffset = baseLen - 3;
-        if (!int.TryParse(fields[qOffset], out int height) || height is not (720 or 1080 or 1440) ||
+        if (!int.TryParse(fields[qOffset], out int height) || height is not (480 or 540 or 720 or 1080 or 1440) ||
             !int.TryParse(fields[qOffset + 1], out int fps) || fps is not (30 or 40 or 60 or 90 or 120) ||
             !int.TryParse(fields[qOffset + 2], out int bitrate) || bitrate is < 1 or > 50) return null;
         return new StreamHello(fields[1], method.Value, fields[method == LoginMethod.LegacyPin ? 2 : 3],
             method == LoginMethod.LegacyPin ? "" : fields[4], height, fps, bitrate, monitorIndex,
             codec, adaptiveBitrate, preferOpus, preferUdp, supportsRumble, preferDualUdp, preferSubframes,
-            preferUdpPcm, preferOpus5, preferFecSplit, probeOnly, maxFps, maxHeight, preferLargeVbv);
+            preferUdpPcm, preferOpus5, preferFecSplit, probeOnly, maxFps, maxHeight, preferLargeVbv,
+            UltraLowBitrate: ultraLowBitrate, NoAudio: noAudio);
     }
 
     public ECDsa? ReadKey(out string keyId)

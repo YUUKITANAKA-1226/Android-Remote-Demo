@@ -19,7 +19,8 @@ import io.pocketfit.remote.RemotePrefs.TuningSetting;
 
 final class SettingsDialogs {
     interface ConnectionToolsCallbacks {
-        void onApplyIp(String ip);
+        void onApplyHostConfig(String ip, String wolMac);
+        void onApplyInternetMode(boolean enabled, String tailscaleIp);
         void onOpenSavedHosts();
         void onOpenManualPair();
         void onOpenHotspotConfig();
@@ -37,12 +38,15 @@ final class SettingsDialogs {
         this.prefs = prefs;
     }
 
-    void showConnectionTools(String currentIp, boolean showRegisterRfcomm, ConnectionToolsCallbacks cb) {
+    void showConnectionTools(String currentIp, String currentWolMac, boolean showRegisterRfcomm, ConnectionToolsCallbacks cb) {
         var panel = ui.dialogPanel();
         ui.sectionHeading(panel, "接続先 PC（手動設定）", 0);
         panel.addView(ui.label("通常はホーム画面の自動検出だけで接続できます。自動検出できない場合や手動設定したい場合に使います。", 12, UiKit.MUTED));
         var ipField = ui.field(panel, "PCのIPv4アドレス", currentIp == null ? "" : currentIp,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
+        var macField = ui.field(panel, "WoL MACアドレス（任意・自動取得 / 例: AA:BB:CC:DD:EE:FF）",
+                currentWolMac == null ? "" : currentWolMac,
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
 
         var row1 = ui.actions(panel);
         ui.action(row1, "保存済みPC", cb::onOpenSavedHosts, false);
@@ -50,6 +54,14 @@ final class SettingsDialogs {
 
         var row2 = ui.actions(panel);
         ui.action(row2, "HS設定（ホットスポット）", cb::onOpenHotspotConfig, false);
+
+        // インターネットモード（設計書 4.）：外出先から Tailscale 経由で接続する。
+        // 初回は家庭内 LAN でのペアリングが必須。遠隔接続時は 6桁 PIN も必要。
+        ui.sectionHeading(panel, "インターネットモード（外出先・Tailscale）", 10);
+        panel.addView(ui.label("外出先から Tailscale 経由で接続します。まず家庭内 LAN でペアリングし、Windows 側でこの端末の遠隔接続を許可しておく必要があります。", 12, UiKit.MUTED));
+        var internetToggle = ui.toggle(panel, "インターネットモード（Tailscale 経由で接続）", prefs.internetMode());
+        var tailscaleField = ui.field(panel, "ホストの Tailscale IP（例：100.x.x.x）", prefs.tailscaleIp(),
+                InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
 
         ui.sectionHeading(panel, "Bluetooth 入力管理", 10);
         panel.addView(ui.label("RFCOMM は配信先のPC、またはここで選んだPCに接続します。事前のペアリングは不要ですが、接続時に確認が出る場合があります。", 12, UiKit.MUTED));
@@ -65,8 +77,35 @@ final class SettingsDialogs {
 
         ui.menuDialog().setTitle("接続詳細・Bluetooth管理").setView(ui.scroll(panel))
                 .setNegativeButton("閉じる", null)
-                .setPositiveButton("IPを適用", (d, w) -> cb.onApplyIp(UiKit.normalized(ipField).trim()))
+                .setPositiveButton("適用", (d, w) -> {
+                    cb.onApplyHostConfig(UiKit.normalized(ipField).trim(), UiKit.normalized(macField).trim());
+                    cb.onApplyInternetMode(internetToggle.isChecked(), UiKit.normalized(tailscaleField).trim());
+                })
                 .show();
+    }
+
+    // インターネットモード（設計書 3.3）：遠隔接続用の 6桁 PIN 入力。
+    // PIN はメモリ内でのみ使い、保存しない。6桁の数字以外は受け付けない。
+    void showRemotePin(Consumer<char[]> onPin) {
+        var panel = ui.dialogPanel();
+        panel.addView(ui.label("外出先からの接続には、Windows 側で設定した 6桁の遠隔接続用 PIN が必要です。PIN はこの端末に保存されません。", 12, UiKit.MUTED));
+        var pinField = ui.field(panel, "6桁のPIN", "",
+                InputType.TYPE_CLASS_NUMBER | InputType.TYPE_NUMBER_VARIATION_PASSWORD);
+        var dialog = ui.menuDialog().setTitle("遠隔接続用 PIN").setView(ui.scroll(panel))
+                .setNegativeButton("キャンセル", null)
+                .setPositiveButton("接続", null)
+                .show();
+        dialog.getButton(android.app.AlertDialog.BUTTON_POSITIVE).setOnClickListener(v -> {
+            String pin = UiKit.normalized(pinField).trim();
+            if (!pin.matches("[0-9]{6}")) {
+                Toast.makeText(ui.context(), "PINは6桁の数字で入力してください", Toast.LENGTH_SHORT).show();
+                return;
+            }
+            char[] pinChars = pin.toCharArray();
+            if (pinField.getText() != null) pinField.getText().clear();
+            dialog.dismiss();
+            onPin.accept(pinChars);
+        });
     }
 
     void showSavedHosts(Consumer<String> onSelected) {
@@ -76,7 +115,13 @@ final class SettingsDialogs {
                     .setPositiveButton("閉じる", null).show();
             return;
         }
-        ui.menuDialog().setTitle("保存済みPC").setItems(hosts, (dialog, index) -> onSelected.accept(hosts[index]))
+        var labels = new String[hosts.length];
+        for (int i = 0; i < hosts.length; i++) {
+            String fp = prefs.fingerprintForHost(hosts[i]);
+            String name = prefs.hostNameForHost(hosts[i], fp);
+            labels[i] = name.isEmpty() ? hosts[i] : name + " (" + hosts[i] + ")";
+        }
+        ui.menuDialog().setTitle("保存済みPC").setItems(labels, (dialog, index) -> onSelected.accept(hosts[index]))
                 .setNegativeButton("閉じる", null).show();
     }
 
@@ -113,6 +158,10 @@ final class SettingsDialogs {
         panel.addView(profileHint);
         Button lowLatencyBtn = ui.action(panel, "低遅延を適用（1080p / 60 FPS / 25 Mbps / Opus 5ms / 35ms）", () -> { }, true);
         panel.addView(ui.label("通常Wi-Fiで実機検証済み。ABR・CQP・FSR・補間をオフにし、サブフレームとAAudioをオンにします。", 12, UiKit.MUTED));
+        Button dataSaverBtn = ui.action(panel, "省データを適用（720p / 30 FPS / 2 Mbps / FSR1＋補間 / 約 1.1 GB/h）", () -> { }, false);
+        Button ultraSaverBtn = ui.action(panel, "超節約を適用（540p / 30 FPS / 1 Mbps / FSR1＋補間 / 約 0.6 GB/h）", () -> { }, false);
+        Button extremeSaverBtn = ui.action(panel, "極限を適用（480p / 30 FPS / 0.5 Mbps / Opus 48k / 約 280 MB/h）", () -> { }, false);
+        panel.addView(ui.label("外出先・モバイル回線向け。AV1・Opus・ABR・CQP・FSR 1・30→60fps補間を有効にして通信量を抑えます。", 12, UiKit.MUTED));
 
         RemotePrefs.QualityProfile initial = edits[activeTab[0]];
         ui.sectionHeading(panel, "音声バッファ（遅延 ↔ 音切れ耐性）", 8);
@@ -128,24 +177,25 @@ final class SettingsDialogs {
 
         ui.sectionHeading(panel, "解像度・FPS・ビットレート", 8);
         var resGroup = ui.radioChoices(panel, initial.height(),
-                new int[] {720, 1080, 1440}, new String[] {"720p", "1080p", "1440p"});
+                new int[] {480, 540, 720, 1080, 1440}, new String[] {"480p", "540p", "720p", "1080p", "1440p"});
         var fpsGroup = ui.radioChoices(panel, initial.fps(),
                 new int[] {30, 40, 60, 90, 120}, new String[] {"30", "40", "60", "90", "120"});
         // CQP (キーフレームちらつき対策) がオンのとき、ビットレートは目標値ではなく
         // 上限になります。CQP は品質を固定してビットレートを内容に応じて自動で
         // 変えるため、実際の使用量は上限より低くなります。
         boolean cqpOn = prefs.streamTuning().largeVbvBuffer();
-        var rate = ui.slider(panel, cqpOn ? "最大ビットレート (Mbps)" : "ビットレート (Mbps)", 1, 50, Math.max(1, Math.min(50, initial.bitrate())));
+        final Runnable[] updateDataUsageRef = { () -> { } };
+        var rate = ui.slider(panel, cqpOn ? "最大ビットレート (Mbps)" : "ビットレート (Mbps)", 1, 50,
+                Math.max(1, Math.min(50, initial.bitrate())), () -> updateDataUsageRef[0].run());
+        var dataUsageLabel = ui.label("", 12, UiKit.ACCENT);
+        panel.addView(dataUsageLabel);
         var rateHint = ui.label(cqpOn
                 ? "CQP（ちらつき対策）がオンです。上の値は上限で、実際には内容に応じて自動で変わります。静止画では低く収まります。"
                 : "CBR では上のビットレートを常に使います。", 12, UiKit.MUTED);
         panel.addView(rateHint);
         var cqpToggle = ui.toggle(panel, "キーフレームちらつき対策（CQP固定品質）", cqpOn);
-        cqpToggle.setOnCheckedChangeListener((button, checked) -> {
-            rateHint.setText(checked
-                    ? "CQP（ちらつき対策）がオンです。上の値は上限で、実際には内容に応じて自動で変わります。静止画では低く収まります。"
-                    : "CBR では上のビットレートを常に使います。");
-        });
+        var ultraLowToggle = ui.toggle(panel, "極限省データ（映像 0.5 Mbps＋Opus 48 kbps 音声）", prefs.ultraLow());
+        var noAudioToggle = ui.toggle(panel, "音声をオフにする（無音で通信量・バッテリーを節約）", prefs.noAudio());
 
         ui.sectionHeading(panel, "映像・音声方式", 6);
         var codecGroup = ui.radioChoices(panel, initial.videoCodec(),
@@ -169,6 +219,38 @@ final class SettingsDialogs {
                     StreamAudio.clampBufferMs(audioBuf.getProgress()));
         };
 
+        Runnable updateDataUsage = () -> {
+            int idx = activeTab[0];
+            boolean isDual = idx == 1;
+            boolean isUsb = idx == 2;
+            var current = new RemotePrefs.QualityProfile(
+                    UiKit.selectedRadioValue(resGroup, edits[idx].height()),
+                    UiKit.selectedRadioValue(fpsGroup, edits[idx].fps()),
+                    Math.max(1, rate.getProgress()),
+                    UiKit.selectedRadioValue(codecGroup, edits[idx].videoCodec()),
+                    opus.isChecked(),
+                    isDual || (idx == 0 && udp.isChecked()),
+                    adaptive.isChecked(),
+                    StreamAudio.clampBufferMs(audioBuf.getProgress()));
+            boolean variableHint = cqpToggle.isChecked() || adaptive.isChecked();
+            boolean fecSplit = isDual && prefs.wifiMode() == RemotePrefs.WIFI_MODE_FEC_SPLIT;
+            dataUsageLabel.setText(RemotePrefs.formatDataUsageDetail(
+                    current, isUsb, isDual, fecSplit, variableHint, ultraLowToggle.isChecked(), noAudioToggle.isChecked()));
+        };
+
+        updateDataUsageRef[0] = updateDataUsage;
+        cqpToggle.setOnCheckedChangeListener((button, checked) -> {
+            rateHint.setText(checked
+                    ? "CQP（ちらつき対策）がオンです。上の値は上限で、実際には内容に応じて自動で変わります。静止画では低く収まります。"
+                    : "CBR では上のビットレートを常に使います。");
+            updateDataUsage.run();
+        });
+        ultraLowToggle.setOnCheckedChangeListener((button, checked) -> updateDataUsage.run());
+        noAudioToggle.setOnCheckedChangeListener((button, checked) -> updateDataUsage.run());
+        opus.setOnCheckedChangeListener((button, checked) -> updateDataUsage.run());
+        udp.setOnCheckedChangeListener((button, checked) -> updateDataUsage.run());
+        adaptive.setOnCheckedChangeListener((button, checked) -> updateDataUsage.run());
+
         Runnable loadActive = () -> {
             int idx = activeTab[0];
             boolean isDual = idx == 1;
@@ -185,6 +267,7 @@ final class SettingsDialogs {
             profileHint.setText(idx == 2 ? "USB 直結（TCP）専用・全PC共通です。切断後は同じPCの1回線設定で再接続します。" : isDual
                     ? "UDP×2 と FEC分離で共通の設定です。"
                     : "通常Wi-Fi・ホットスポット単体・USB切断後のWi-Fi接続に使います。");
+            updateDataUsage.run();
         };
 
         profileGroup.setOnCheckedChangeListener((group, checkedId) -> {
@@ -210,16 +293,35 @@ final class SettingsDialogs {
         var showMini = ui.toggle(panel, "配信中にミニ統計（FPS・遅延）を表示", currentMiniStats);
         ui.action(panel, "詳細チューニング（開発者向け）を開く…", this::showAdvancedTuning, false);
 
-        lowLatencyBtn.setOnClickListener(v -> {
-            edits[activeTab[0]] = RemotePrefs.lowLatencyProfile();
-            presetApplied[0] = true;
-            subframes.setChecked(true);
-            fsr.setChecked(false);
-            interp.setChecked(false);
-            cqpToggle.setChecked(false);
+        interface PresetApplier {
+            void apply(RemotePrefs.QualityProfile profile, boolean explicitLowLatency,
+                       boolean useSubframes, boolean useFsr, boolean useInterp,
+                       boolean useCqp, boolean useUltraLow, String toastText);
+        }
+        PresetApplier applyPreset = (profile, explicitLowLatency, useSubframes, useFsr, useInterp, useCqp, useUltraLow, toastText) -> {
+            edits[activeTab[0]] = profile;
+            presetApplied[0] = explicitLowLatency;
+            subframes.setChecked(useSubframes);
+            fsr.setChecked(useFsr);
+            interp.setChecked(useInterp);
+            cqpToggle.setChecked(useCqp);
+            ultraLowToggle.setChecked(useUltraLow);
             loadActive.run();
-            Toast.makeText(ui.context(), "低遅延を適用しました（「保存」で確定）", Toast.LENGTH_SHORT).show();
-        });
+            Toast.makeText(ui.context(), toastText, Toast.LENGTH_SHORT).show();
+        };
+
+        lowLatencyBtn.setOnClickListener(v -> applyPreset.apply(
+                RemotePrefs.lowLatencyProfile(), true, true, false, false, false, false,
+                "低遅延を適用しました（「保存」で確定）"));
+        dataSaverBtn.setOnClickListener(v -> applyPreset.apply(
+                RemotePrefs.mobileDataSaverProfile(), false, false, true, true, true, false,
+                "省データ（720p30 / 2 Mbps）を適用しました（「保存」で確定）"));
+        ultraSaverBtn.setOnClickListener(v -> applyPreset.apply(
+                RemotePrefs.ultraDataSaverProfile(), false, false, true, true, true, false,
+                "超節約（540p30 / 1 Mbps）を適用しました（「保存」で確定）"));
+        extremeSaverBtn.setOnClickListener(v -> applyPreset.apply(
+                RemotePrefs.extremeDataSaverProfile(), false, false, true, true, true, true,
+                "極限（480p30 / 0.5 Mbps / Opus 48k）を適用しました（「保存」で確定）"));
 
         if (!pcLabel.isEmpty()) {
             ui.action(panel, "このPCの設定を既定に戻す", () -> {
@@ -235,6 +337,8 @@ final class SettingsDialogs {
                 // clearPcSettings() also clears the per-PC tuning, so the
                 // CQP toggle (default off) is reset too.
                 cqpToggle.setChecked(false);
+                ultraLowToggle.setChecked(false);
+                noAudioToggle.setChecked(false);
                 Toast.makeText(ui.context(), "このPCの設定を既定に戻しました", Toast.LENGTH_SHORT).show();
             }, false);
         }
@@ -260,6 +364,8 @@ final class SettingsDialogs {
                         if (interpChanged) tuning.put(TuningSetting.USE_INTERPOLATION, interp.isChecked() ? "1" : "0");
                         if (cqpChecked != cqpOn) tuning.put(TuningSetting.LARGE_VBV_BUFFER, cqpChecked ? "1" : "0");
                     }
+                    prefs.setUltraLow(ultraLowToggle.isChecked());
+                    prefs.setNoAudio(noAudioToggle.isChecked());
                     prefs.saveQualitySettings(edits[0], edits[1], edits[2], monitor, vol, miniEnabled, subframes.isChecked(), tuning);
                     onSaved.accept(miniEnabled, vol);
                 }).show();

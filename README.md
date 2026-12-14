@@ -20,6 +20,7 @@ UDP 配信では、Android が先着順の乱れた音声パケット（Opus 5 m
 | ホットスポット | Windows のモバイルホットスポット 1 回線を使用 | 同上 |
 | 2回線 UDP×2 | 通常 Wi-Fi と PC ホットスポットの両方に映像と音声（Opus 5 ms または非圧縮 PCM 5 ms）を複製送信 | 同上 |
 | 2回線 FEC分離 | 映像本体を PC ホットスポットへ、XOR FEC を通常 Wi-Fi へ送信。UDP 音声は両方へ送信 | 同上 |
+| インターネットモード（Tailscale） | Tailscale 経由で LAN 外から接続。制御は Tailscale 内、映像・音声は Tailscale P2P。登録済み端末のみで、端末単位の許可と 6桁 PIN が必要（[通信プロトコルとセキュリティ境界](docs/developer/protocol/ARCHITECTURE.md#8-インターネットモードtailscale-経由の遠隔接続) を参照） | 配信先 PC へ直接送信（LAN と同じ） |
 | 映像なしで PC 操作 | Android の入力専用画面を使用 | Bluetooth RFCOMM（振動フィードバック対応）または HID |
 
 ネットワーク配信の制御・タッチ入力は TLS/TCP 47990、PC の自動検出は UDP 47991 を使います。メディアは暗号化 UDP 47992（映像に XOR FEC 補正）を使い、UDP 経路を確立できなければ TLS/TCP に切り替わります。**2回線 UDP×2 / 2回線 FEC分離** には Wi-Fi 同時接続対応の Android 12 以降と、稼働中の PC ホットスポットが必要です。PC をルーターへ有線接続できず両方の無線経路が同じチャネルを使う場合、FEC分離は映像の二重送信を減らす選択肢です。 [Wi-Fi 接続手順](docs/user/USER_GUIDE.md#wi-fi-とその他のネットワーク接続)

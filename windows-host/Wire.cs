@@ -8,6 +8,8 @@ internal static class Wire
     public const byte Hello = 1, Ready = 2, Error = 3, Video = 4, Audio = 5, Pointer = 6, Ping = 7, Pong = 8, Gamepad = 9;
     public const byte Challenge = 10, Proof = 11, PairingRequired = 12, Paired = 13, Keyboard = 14;
     public const byte NetworkFeedback = 15, VideoRate = 16, Rumble = 17, KeyframeRequest = 18, HotspotConfig = 19;
+    // インターネットモード（設計書 3.3）：遠隔接続時の PIN 認証とセッショントークン。
+    public const byte PinRequired = 20, PinResponse = 21, PinOk = 22, SessionToken = 23;
     public const byte ProbeRequest = 24, ProbeStart = 25, ProbeEnd = 26;
     public const byte RetransmitRequest = 27;
     // VideoFormat: the host changed the video format mid-session (dynamic FPS /
@@ -19,7 +21,7 @@ internal static class Wire
 
     public static byte[] EncodeReady((int Width, int Height) size, int audioRate, int channels,
         int fps, int monitorCount, int activeMonitorIndex, VideoCodec videoCodec,
-        IReadOnlyList<string> readyFeatures, string? bluetoothAddress)
+        IReadOnlyList<string> readyFeatures, string? bluetoothAddress, string? wolMacAddress = null)
     {
         string mediaSettings = $"{size.Width}\n{size.Height}\n{audioRate}\n{channels}\n{fps}\n{monitorCount}\n{activeMonitorIndex}";
         if (videoCodec != VideoCodec.H264 || readyFeatures.Count > 0)
@@ -32,6 +34,11 @@ internal static class Wire
             // when the feature line exists, so the field positions never shift.
             if (readyFeatures.Count > 0 && bluetoothAddress != null)
                 mediaSettings += $"\nbtaddr={bluetoothAddress}";
+            // Issue #46: host wired LAN MAC address for Wake-on-LAN on its own
+            // trailing line. Appended after btaddr= so older clients that only
+            // inspect fields[9] for btaddr= remain unaffected.
+            if (readyFeatures.Count > 0 && wolMacAddress != null)
+                mediaSettings += $"\nwolmac={wolMacAddress}";
         }
         return Encoding.UTF8.GetBytes(mediaSettings);
     }

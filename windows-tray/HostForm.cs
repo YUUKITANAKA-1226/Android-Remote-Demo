@@ -30,6 +30,7 @@ internal sealed partial class HostForm : Form
     private readonly ComboBox encoders = new() { DropDownStyle = ComboBoxStyle.DropDownList, Dock = DockStyle.Fill };
     private readonly TextBox ffmpeg = new() { Dock = DockStyle.Fill };
     private readonly TextBox ip = UiBuilder.ReadOnlyField();
+    private readonly TextBox tailscaleIp = UiBuilder.ReadOnlyField();
     private readonly TextBox pin = UiBuilder.ReadOnlyField();
     private readonly TextBox fingerprint = UiBuilder.ReadOnlyField();
     private readonly string appVersion = TrayHelpers.AppVersion;
@@ -46,6 +47,9 @@ internal sealed partial class HostForm : Form
     };
     private readonly Label connection = new() { AutoSize = true, ForeColor = UiBuilder.InkPrimary };
     private readonly Label availability = new() { AutoSize = true, ForeColor = UiBuilder.InkMuted };
+    // インターネットモード（設計書 3.2/3.3/9.）：遠隔接続の状態表示と操作。
+    private readonly Label remotePinState = new() { AutoSize = true, ForeColor = UiBuilder.InkMuted };
+    private readonly Label remoteLockLabel = new() { AutoSize = true, MaximumSize = new Size(580, 0), ForeColor = UiBuilder.WarningFg, Visible = false };
     private readonly Label gamepadStatus = new() { AutoSize = true, ForeColor = UiBuilder.InkMuted };
     private readonly Label encoderHint = new() { AutoSize = true, MaximumSize = new Size(580, 0), ForeColor = UiBuilder.InkMuted };
     private readonly Label pairingHint = new()
@@ -68,11 +72,15 @@ internal sealed partial class HostForm : Form
     private readonly Button renew = UiBuilder.NewButton("新しいPIN");
     private readonly Button copyPin = UiBuilder.NewButton("コピー");
     private readonly Button copyIp = UiBuilder.NewButton("コピー");
+    private readonly Button copyTailscaleIp = UiBuilder.NewButton("コピー");
     private readonly Button copyFingerprint = UiBuilder.NewButton("コピー");
+    private readonly Button setRemotePinBtn = UiBuilder.NewButton("遠隔接続 PIN を設定");
+    private readonly Button unlockRemoteBtn = UiBuilder.NewButton("遠隔接続ロックを解除", ButtonTone.Danger);
     private readonly Button approve = UiBuilder.NewButton("承認して登録", ButtonTone.Primary);
     private readonly Button reject = UiBuilder.NewButton("拒否", ButtonTone.Danger);
     private readonly List<Control> manualControls = [];
     private readonly TrustedDevices trustedDevices = new();
+    private readonly RemoteAccessStore remoteAccess = new(HostNetwork.DataDirectory);
     private readonly bool isElevatedAdmin = ServiceIpcServer.IsCurrentProcessElevatedAdmin();
 
     private HostRuntime? host;
@@ -91,6 +99,9 @@ internal sealed partial class HostForm : Form
     private string? visibleApprovalKey;
     private Guid? visibleRequestId;
     private bool exiting, restarting, updatingStartup, stopping, showManual;
+    private bool lastRemoteLocked;
+    private bool remoteLockInitialized;
+    private bool modeInitialized;
     private long nextLocalViiperRefresh;
     private string cachedLocalViiperStatus = "";
     private bool cachedLocalHasViiper;
@@ -129,6 +140,8 @@ internal sealed partial class HostForm : Form
         {
             if (minimized) Hide();
             await InitializeModeAsync();
+            modeInitialized = true;
+            UpdateStatus();
             UpdateRefreshInterval();
             refresh.Start();
         };
@@ -149,8 +162,11 @@ internal sealed partial class HostForm : Form
         toggleManual.Click += (_, _) => SetManualVisible(!showManual);
         renew.Click += async (_, _) => await NewPinAsync();
         copyIp.Click += (_, _) => Copy(ip);
+        copyTailscaleIp.Click += (_, _) => Copy(tailscaleIp);
         copyPin.Click += (_, _) => Copy(pin);
         copyFingerprint.Click += (_, _) => Copy(fingerprint);
+        setRemotePinBtn.Click += async (_, _) => await SetRemotePinAsync();
+        unlockRemoteBtn.Click += async (_, _) => await UnlockRemoteAsync();
         approve.Click += async (_, _) => await RespondAsync(true);
         reject.Click += async (_, _) => await RespondAsync(false);
         video.CheckedChanged += (_, _) => UpdateStatus();
@@ -178,10 +194,17 @@ internal sealed partial class HostForm : Form
         UiBuilder.AddField(statusCard, "待ち受け", availability);
         UiBuilder.AddField(statusCard, "接続中", connection);
         UiBuilder.AddField(statusCard, "配信先 IPv4", ip, UiBuilder.Row(copyIp, toggleManual));
+        UiBuilder.AddField(statusCard, "Tailscale IP", tailscaleIp, UiBuilder.Row(copyTailscaleIp));
         AddManualField(statusCard, "SHA-256 指紋", fingerprint, copyFingerprint);
         AddManualField(statusCard, "配信 PIN", pin, UiBuilder.Row(copyPin, renew));
         SetManualVisible(false);
         UiBuilder.AddWide(statusCard, pairingHint);
+
+        // インターネットモード（設計書 9.）：遠隔接続の PIN とロック状態。
+        var remoteCard = UiBuilder.CreatePanel(homePage, "遠隔接続（インターネットモード）");
+        UiBuilder.AddWide(remoteCard, remotePinState);
+        UiBuilder.AddWide(remoteCard, UiBuilder.Row(setRemotePinBtn, unlockRemoteBtn));
+        UiBuilder.AddWide(remoteCard, remoteLockLabel);
 
         var toolsCard = UiBuilder.CreatePanel(homePage, "管理・診断");
         var registeredBtn = UiBuilder.NewButton("登録済み端末");

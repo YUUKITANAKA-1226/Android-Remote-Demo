@@ -12,6 +12,8 @@ final class Wire {
     static final int POINTER = 6, PING = 7, PONG = 8, GAMEPAD = 9;
     static final int CHALLENGE = 10, PROOF = 11, PAIRING_REQUIRED = 12, PAIRED = 13, KEYBOARD = 14;
     static final int NETWORK_FEEDBACK = 15, VIDEO_RATE = 16, RUMBLE = 17, KEYFRAME_REQUEST = 18, HOTSPOT_CONFIG = 19;
+    // インターネットモード（設計書 3.3）：遠隔接続時の PIN 認証とセッショントークン。
+    static final int PIN_REQUIRED = 20, PIN_RESPONSE = 21, PIN_OK = 22, SESSION_TOKEN = 23;
     static final int PROBE_REQUEST = 24, PROBE_START = 25, PROBE_END = 26;
     static final int RETRANSMIT_REQUEST = 27;
     // VideoFormat: the host changed the video format mid-session (dynamic FPS

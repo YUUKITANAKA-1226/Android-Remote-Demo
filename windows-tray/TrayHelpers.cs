@@ -22,6 +22,10 @@ internal static class TrayIpcCli
     public const string NewPin = "new-pin";
     public const string Start = "start";
     public const string UpdateSettings = "update-settings";
+    // インターネットモード（設計書 3.2/3.3）。
+    public const string SetRemoteAllowed = "set-remote-allowed";
+    public const string SetRemotePin = "set-remote-pin";
+    public const string UnlockRemote = "unlock-remote";
 }
 
 internal sealed class LogRingBuffer(int capacity = 120)

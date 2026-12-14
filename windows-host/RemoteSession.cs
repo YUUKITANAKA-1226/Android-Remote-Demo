@@ -35,7 +35,13 @@ internal sealed record RemoteSessionConfig(
     // Issue #34: local Bluetooth adapter address (XX:XX:XX:XX:XX:XX), sent to the
     // Android client in the READY response so RFCOMM can connect directly with
     // getRemoteDevice. Null when Bluetooth is off or unavailable.
-    string? BluetoothAddress = null);
+    string? BluetoothAddress = null,
+    // Issue #46: local wired LAN adapter MAC address (XX:XX:XX:XX:XX:XX), sent to
+    // the Android client in the READY response so it can send Wake-on-LAN magic
+    // packets when the host is offline. Null when no physical wired NIC is found.
+    string? WolMacAddress = null,
+    bool UltraLowBitrate = false,
+    bool NoAudio = false);
 
 internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     SharedVirtualGamepad sharedGamepad, Action<string> log, UdpMediaSession? udpMedia = null) : IAsyncDisposable
@@ -52,7 +58,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         FullMode = BoundedChannelFullMode.DropOldest
     });
     private readonly Channel<bool> mediaReady = Channel.CreateBounded<bool>(1);
-    private readonly AdaptiveVideoRate? adaptiveRate = config.AdaptiveBitrate ? new(config.Bitrate,
+    private readonly AdaptiveVideoRate? adaptiveRate = config.AdaptiveBitrate && !config.UltraLowBitrate ? new(config.Bitrate,
         ServiceSettings.AbrMinMbpsRange.Clamp(config.Tuning.AbrMinMbps),
         ServiceSettings.AbrRecoveryDelayMsRange.Clamp(config.Tuning.AbrRecoveryDelayMs)) : null;
     // Unified adaptive tier (steps 2, 3 and 5): one ladder for FPS and
@@ -79,8 +85,9 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private readonly AdaptiveFec adaptiveFec = new();
     private readonly int keyframeThrottleMs = ServiceSettings.KeyframeThrottleMsRange.Clamp(config.Tuning.KeyframeThrottleMs);
     private readonly int keyframeIntervalMs = ServiceSettings.KeyframeIntervalMsRange.Clamp(config.Tuning.KeyframeIntervalMs);
-    // AMF's large-buffer preset selects constant QP, ignoring ABR targets.
+    // AMF's large-buffer preset selects constant QP, ignoring ABR/ultralow targets.
     private readonly bool largeVbv = config.PreferLargeVbv &&
+        !config.UltraLowBitrate &&
         !(config.AdaptiveBitrate && config.Encoder == "amf");
     private readonly bool nvencEventCapture = config.Tuning.NvencEventCapture ??
         (Environment.GetEnvironmentVariable("POCKETFIT_NVENC_EVENT_CAPTURE") == "1");
@@ -91,7 +98,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     // Initialized in Run(): a field initializer cannot reference other
     // instance members (CS0236).
     private InputRouter inputRouter = null!;
-    private readonly string? subframeExecutable = config.PreferSubframes &&
+    private readonly string? subframeExecutable = config.PreferSubframes && !config.UltraLowBitrate &&
         config.Encoder == "nvenc" && config.Monitor?.IsNvidia == true ? NvencSubframe.FindExecutable() : null;
     private readonly object captureGate = new();
     private readonly RumbleThrottle rumbleThrottle = new();
@@ -110,7 +117,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     private int testKeyframeRequests;
     private long nextSubframeKeyframeRequest;
     private readonly SessionAudio audio = new(config.MutePcSpeaker, config.OpusAudio,
-        config.Opus5Ms, config.UdpPcmAudio, udpMedia, log);
+        config.Opus5Ms, config.UdpPcmAudio, udpMedia, log, config.UltraLowBitrate);
     private VirtualGamepadLease? gamepadLease;
     private bool gamepadChecked;
     private long ffmpegFrames, sentFrames, droppedVideoFrames, sentVideoBytes, videoQueueWaits, videoWriteTicks;
@@ -170,9 +177,11 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         inputRouter = new(input, EnsureVirtualGamepad, secureDesktopEnabled, gamepadTiming);
         using var stop = CancellationTokenSource.CreateLinkedTokenSource(shutdown);
         if (eagerVirtualInput) EnsureVirtualGamepad();
-        var (audioRate, channels) = audio.Start(packet => SendAudioOrControl(Wire.Audio, packet));
+        var (audioRate, channels) = config.NoAudio
+            ? (0, 0)
+            : audio.Start(packet => SendAudioOrControl(Wire.Audio, packet));
         var payload = Wire.EncodeReady(size, audioRate, channels, config.Fps, monitorCount,
-            activeMonitorIndex, videoCodec, ReadyFeatures(), config.BluetoothAddress);
+            activeMonitorIndex, videoCodec, ReadyFeatures(), config.BluetoothAddress, config.WolMacAddress);
         await Wire.Write(stream, Wire.Ready, payload, stop.Token);
 
         if (supportsRumble) sharedGamepad.RumbleChanged += OnRumbleChanged;
@@ -361,7 +370,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 log($"Video capture: DXGI ddagrab zero-copy ({captureTarget})");
                 if (await StreamProcess(
                     VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
-                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv),
+                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate),
                     token, firstFrameTimeoutMs: 3000)) return true;
                 if (token.IsCancellationRequested) return false;
                 log("DXGI zero-copy produced no frames; retrying ddagrab with download.");
@@ -373,7 +382,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 log($"Video capture: DXGI ddagrab GPU scale ({filterName}, {captureTarget})");
                 if (await StreamProcess(
                     VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
-                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv),
+                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate),
                     token, firstFrameTimeoutMs: 2000)) return true;
                 if (token.IsCancellationRequested) return false;
                 gpuScaleDisabled = true;
@@ -384,7 +393,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             log($"Video capture: DXGI ddagrab ({captureTarget})");
             if (await StreamProcess(
                 VideoCapture.CaptureDda(ffmpeg, encoder, target, false, desktop, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
-                    keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv),
+                    keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate),
                 token, firstFrameTimeoutMs: isDefaultDesktop ? 3000 : 1800)) return true;
             if (token.IsCancellationRequested) return false;
             log($"DXGI ddagrab produced no frames on {targetDesktop}; falling back to gdigrab.");
@@ -395,7 +404,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         log($"Video capture: gdigrab ({monitorBounds.Width}x{monitorBounds.Height} at {monitorBounds.Left},{monitorBounds.Top}, desktop {targetDesktop})");
         return await StreamProcess(
             VideoCapture.CaptureGdi(ffmpeg, encoder, monitorBounds, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
-                keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv),
+                keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate),
             token, firstFrameTimeoutMs: 0);
     }
 

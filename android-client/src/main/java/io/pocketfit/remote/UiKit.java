@@ -228,6 +228,10 @@ final class UiKit {
     }
 
     SeekBar slider(LinearLayout layout, String title, int min, int max, int value) {
+        return slider(layout, title, min, max, value, null);
+    }
+
+    SeekBar slider(LinearLayout layout, String title, int min, int max, int value, Runnable onChanged) {
         var text = label(title + " · " + value, 15, TEXT);
         layout.addView(text);
         var bar = new SeekBar(context);
@@ -238,6 +242,7 @@ final class UiKit {
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override public void onProgressChanged(SeekBar view, int progress, boolean user) {
                 text.setText(title + " · " + progress);
+                if (onChanged != null) onChanged.run();
             }
             @Override public void onStartTrackingTouch(SeekBar view) { }
             @Override public void onStopTrackingTouch(SeekBar view) { }

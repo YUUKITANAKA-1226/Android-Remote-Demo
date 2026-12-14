@@ -21,6 +21,7 @@ import java.nio.charset.StandardCharsets;
 import java.security.MessageDigest;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
+import java.util.Arrays;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -49,17 +50,28 @@ final class StreamClient implements AutoCloseable {
                    // Step-up ceiling for dynamic resolution (step 3): the
                    // user-specified height before any diagnosis override.
                    // 0 = same as height.
-                   int maxHeight) {
+                   int maxHeight,
+                   boolean internetMode, char[] remotePin) {
         boolean needsSecondaryWifi() {
+            // インターネットモード（設計書 4.）：Tailscale 経由の単一路線。ホットスポット・2回線は使わない。
+            if (internetMode) return false;
             if (USB_LOOPBACK_HOST.equals(address)) return false;
             if (RemotePrefs.isDualWifiMode(wifiMode)) return !onHotspotSelf && (!hotspotSsid.isEmpty() || registered);
             if (wifiMode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY) return !onHotspotSelf && !hotspotIp.isEmpty() && (!hotspotSsid.isEmpty() || registered);
             return false;
         }
+        boolean hasRemotePin() {
+            if (remotePin == null || remotePin.length == 0) return false;
+            for (char c : remotePin) if (c != '\0') return true;
+            return false;
+        }
+        void clearRemotePin() {
+            if (remotePin != null) Arrays.fill(remotePin, '\0');
+        }
         Options withMonitor(int index) {
             return new Options(address, fingerprintId, fingerprint, pin, registered, height, fps, bitrate,
                     index, videoCodec, adaptiveBitrate, preferOpus, preferUdp, enableRumble, preferSubframes,
-                    wifiMode, onHotspotSelf, hotspotIp, hotspotSsid, hotspotPass, hotspotWpa3, probeMode, maxFps, maxHeight);
+                    wifiMode, onHotspotSelf, hotspotIp, hotspotSsid, hotspotPass, hotspotWpa3, probeMode, maxFps, maxHeight, internetMode, new char[0]);
         }
     }
 
@@ -75,6 +87,9 @@ final class StreamClient implements AutoCloseable {
         // Issue #34: host Bluetooth address from the READY response (btaddr=...).
         // The app uses it to connect RFCOMM directly, no manual pairing setup.
         default void hostBluetoothAddress(String address) { }
+        // Issue #46: host wired LAN MAC address from the READY response (wolmac=...).
+        // Saved alongside the host so the app can send Wake-on-LAN magic packets.
+        default void hostWolMacAddress(String macAddress, String fingerprintId) { }
         default void wifiScanActive(boolean scanning) { }
         default void hotspotCredentialsSynced(String ssid, String passphrase, boolean wpa3) { }
         default void sessionSummary(String summary) { }
@@ -222,11 +237,19 @@ final class StreamClient implements AutoCloseable {
             boolean legacy = false;
             boolean opus = options.preferOpus() && StreamAudio.supportsOpus();
             boolean udp = options.preferUdp() && !isUsb();
-            boolean hotspotOnlyViaSecondary = !isUsb()
+            // インターネットモード（設計書 4.）：Tailscale 経由の単一路線。ホットスポット・2回線は使わない。
+            // また、登録済みでないホストには接続しない（初回登録は家庭内 LAN でのみ）。
+            // サーバー認証は TLS ハンドシェイク時のホスト証明書指紋検証で行う（設計書 3.）ため、
+            // 指紋が未知のホストにはそもそも接続しない。
+            boolean internetMode = options.internetMode();
+            if (internetMode && (!options.registered() || options.fingerprint() == null || options.fingerprint().length != 32)) {
+                throw new IOException("インターネットモードで接続するには、まず家庭内LANでペアリングしてください");
+            }
+            boolean hotspotOnlyViaSecondary = !internetMode && !isUsb()
                     && options.wifiMode() == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY
                     && !options.onHotspotSelf()
                     && !options.hotspotIp().isEmpty();
-            boolean wantDualWifi = udp && RemotePrefs.isDualWifiMode(options.wifiMode()) && !options.onHotspotSelf();
+            boolean wantDualWifi = !internetMode && udp && RemotePrefs.isDualWifiMode(options.wifiMode()) && !options.onHotspotSelf();
             boolean wantSecondaryWifi = (hotspotOnlyViaSecondary || wantDualWifi)
                     && SecondaryWifiLink.isSupported(appContext)
                     && SecondaryWifiLink.hasPermission(appContext);
@@ -275,8 +298,12 @@ final class StreamClient implements AutoCloseable {
                     ? StreamMedia.findAv1Decoder(widthGuess, options.height(), options.fps()) : null;
             String hevcDecoder = options.videoCodec() >= StreamMedia.CODEC_HEVC
                     ? StreamMedia.findHevcDecoder(widthGuess, options.height(), options.fps()) : null;
+            var sessionPrefs = new RemotePrefs(appContext);
+            sessionPrefs.setActiveHostFingerprint(options.fingerprintId());
+            boolean ultraLow = !isUsb() && sessionPrefs.ultraLow();
+            boolean noAudio = sessionPrefs.noAudio();
             var attempts = new MediaOffer.Attempts(options, av1Decoder != null, hevcDecoder != null,
-                    opus, udp, dualUdp, largeVbv);
+                    opus, udp, dualUdp, largeVbv, ultraLow, noAudio);
             while (!closed) {
                 try {
                     var offer = attempts.offer(legacy);
@@ -309,7 +336,9 @@ final class StreamClient implements AutoCloseable {
                     error = "配信切断 · " + errorDetail(failure);
                 }
             }
+            Log.w("PocketFitStream", error);
         } finally {
+            options.clearRemotePin();
             activeUdpReceiver.set(null);
             if (secondaryWifi != null) secondaryWifi.close();
             listener.rumble(0, 0);
@@ -439,6 +468,7 @@ final class StreamClient implements AutoCloseable {
                 listener.ready(settings.width(), settings.height(), certHexLower,
                         settings.monitorCount(), settings.activeMonitor(), settings.videoCodec());
                 if (settings.bluetoothAddress() != null) listener.hostBluetoothAddress(settings.bluetoothAddress());
+                if (settings.wolMacAddress() != null) listener.hostWolMacAddress(settings.wolMacAddress(), certHexLower);
                 sender = new Thread(() -> sendControls(out), "PocketFit controls");
                 sender.setPriority(Thread.MAX_PRIORITY - 2);
                 sender.start();
@@ -477,7 +507,7 @@ final class StreamClient implements AutoCloseable {
                     }
                     try (UsbQuickAck quickAck = isUsb() ? UsbQuickAck.open(raw) : null) {
                         receive(in, media, udpReceiver, settings.adaptive(), settings.fecSplit(),
-                                settings.adaptiveFec(), quickAck);
+                                settings.adaptiveFec(), quickAck, offer.requestUltraLow());
                     }
                 } finally {
                     activeMedia.set(null);
@@ -495,6 +525,12 @@ final class StreamClient implements AutoCloseable {
                 catch (InterruptedException ignored) { Thread.currentThread().interrupt(); }
             }
         }
+    }
+
+    private static String formatSessionBytes(long bytes) {
+        double mb = bytes / 1_000_000.0;
+        if (mb < 1000.0) return String.format(Locale.US, "%.1fMB", mb);
+        return String.format(Locale.US, "%.2fGB", mb / 1000.0);
     }
 
     private static String errorDetail(Throwable error) {
@@ -539,7 +575,12 @@ final class StreamClient implements AutoCloseable {
         }
         if (kind != CHALLENGE || payload.length != 32) throw new IOException("端末認証の応答が無効です");
         write(out, PROOF, keys.sign(payload));
-        if (!pinPairing && !approvePairing) return expectReady(in, certHexLower);
+        if (!pinPairing && !approvePairing) {
+            // インターネットモード（設計書 3.3）：端末認証の後にホストが PIN を要求する。
+            // サーバー認証は TLS ハンドシェイク時のホスト証明書指紋検証で完了済み（設計書 3.）。
+            if (options.internetMode()) return expectReadyOrPin(in, out, certHexLower);
+            return expectReady(in, certHexLower);
+        }
 
         if (approvePairing) {
             String code = confirmationCode(certHexUpper, keys.keyId(), payload);
@@ -569,6 +610,70 @@ final class StreamClient implements AutoCloseable {
         return response;
     }
 
+    // インターネットモード（設計書 3.3）：PIN 認証つきの READY 待ち。
+    // ホストは端末認証の後に PIN_REQUIRED を送る。セッショントークンがあれば
+    // それで応答し、なければ PIN（メモリ内のみ、保存しない）で応答する。
+    // PIN_OK のペイロードに新しいセッショントークンが入っていれば、メモリ内に保管する。
+    private String expectReadyOrPin(DataInputStream in, DataOutputStream out, String certHexLower) throws Exception {
+        try {
+            int kind = in.readUnsignedByte();
+            byte[] payload = read(in, 512);
+            if (kind == PAIRING_REQUIRED) {
+                listener.registrationRequired(certHexLower);
+                throw new PairingRequired();
+            }
+            if (kind == ERROR) throw new IOException(new String(payload, StandardCharsets.UTF_8));
+            if (kind == READY) return new String(payload, StandardCharsets.UTF_8);
+            if (kind != PIN_REQUIRED) throw new IOException("ホストの応答形式が異なります");
+
+            String token = RemoteSessionTokenStore.get(certHexLower);
+            if (token != null) {
+                write(out, SESSION_TOKEN, token.getBytes(StandardCharsets.UTF_8));
+            } else if (options.hasRemotePin()) {
+                writeRemotePin(out, options.remotePin());
+            } else {
+                throw new IOException("遠隔接続用のPINを入力してください");
+            }
+            kind = in.readUnsignedByte();
+            payload = read(in, 512);
+            if (kind == PIN_REQUIRED) {
+                // トークンが拒否された → PIN で応答し直す（1回のみ）。
+                RemoteSessionTokenStore.clear(certHexLower);
+                if (!options.hasRemotePin()) {
+                    throw new IOException("遠隔接続用のPINを入力してください");
+                }
+                writeRemotePin(out, options.remotePin());
+                kind = in.readUnsignedByte();
+                payload = read(in, 512);
+            }
+            if (kind == ERROR) throw new IOException(new String(payload, StandardCharsets.UTF_8));
+            if (kind != PIN_OK) throw new IOException("PIN認証の応答が無効です");
+            if (payload.length > 0) {
+                RemoteSessionTokenStore.put(certHexLower, new String(payload, StandardCharsets.UTF_8));
+            }
+            return expectReady(in, certHexLower);
+        } finally {
+            // 認証完了・失敗を問わず、メモリ上の平文 PIN を即座に破棄する。
+            options.clearRemotePin();
+        }
+    }
+
+    private static void writeRemotePin(DataOutputStream out, char[] pinChars) throws IOException {
+        byte[] pinBytes = new byte[pinChars.length];
+        byte[] message = null;
+        try {
+            for (int i = 0; i < pinChars.length; i++) {
+                pinBytes[i] = (byte) (pinChars[i] & 0x7F);
+            }
+            message = frame(PIN_RESPONSE, pinBytes);
+            out.write(message);
+            out.flush();
+        } finally {
+            Arrays.fill(pinBytes, (byte) 0);
+            if (message != null) Arrays.fill(message, (byte) 0);
+        }
+    }
+
     private static String confirmationCode(String certHexUpper, String keyIdUpper, byte[] challenge) throws Exception {
         byte[] prefix = (certHexUpper + ":" + keyIdUpper + ":").getBytes(StandardCharsets.UTF_8);
         byte[] input = new byte[prefix.length + challenge.length];
@@ -585,13 +690,14 @@ final class StreamClient implements AutoCloseable {
     private static final class OptionalHelloRejected extends IOException { }
 
     private void receive(DataInputStream in, StreamMedia media, UdpMediaReceiver udpReceiver, boolean adaptive,
-                         boolean fecSplit, boolean adaptiveFec, UsbQuickAck quickAck) throws IOException {
+                         boolean fecSplit, boolean adaptiveFec, UsbQuickAck quickAck, boolean ultraLow) throws IOException {
         long updated = SystemClock.elapsedRealtime();
         long rtt = -1, bytes = 0;
         long lastPong = 0;
         long lastFecCount = 0;
         long rttSum = 0, rttSamples = 0, rttMax = 0;
         long totalReceivedFrames = 0;
+        long sessionTotalBytes = 0;
         boolean everUdpActive = false;
         int receivedFrames = 0, targetRate = options.bitrate();
         byte[] packetBuffer = new byte[128 * 1024];
@@ -682,6 +788,7 @@ final class StreamClient implements AutoCloseable {
                     long udpBytes = udpReceiver != null ? udpReceiver.drainBytes() : 0;
                     long udpFrames = udpReceiver != null ? udpReceiver.drainFrames() : 0;
                     long totalBytes = bytes + udpBytes;
+                    sessionTotalBytes += totalBytes;
                     long totalFrames = receivedFrames + udpFrames;
                     totalReceivedFrames += udpFrames;
                     boolean udpActive = udpReceiver != null && udpReceiver.isActive();
@@ -689,8 +796,11 @@ final class StreamClient implements AutoCloseable {
                     if (udpActive) everUdpActive = true;
                     long fecCount = udpReceiver != null ? udpReceiver.fecRecoveredCount() : 0;
                     String[] lines = media.stats(elapsed, totalBytes, rtt, udpActive, dualUdpActive, fecSplit, fecCount);
-                    String target = adaptive ? " · 自動 " + targetRate + " Mbps" : "";
-                    listener.stats(lines[0] + target, lines[1] + target);
+                    String target = ultraLow
+                            ? " · 極限 0.5 Mbps"
+                            : (adaptive ? " · 自動 " + targetRate + " Mbps" : "");
+                    String usage = " · " + formatSessionBytes(sessionTotalBytes);
+                    listener.stats(lines[0] + target + usage, lines[1] + target + usage);
                     if ((adaptive || adaptiveFec) && rtt >= 0 && rtt <= 5_000 && now - lastPong <= 2_000) {
                         int arrivalFps = Math.min(240, (int) Math.round(totalFrames * 1_000.0 / elapsed));
                         byte[] payload;

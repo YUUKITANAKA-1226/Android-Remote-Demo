@@ -10,7 +10,8 @@ internal sealed class OpusAudioEncoder : IDisposable
     public const int Channels = 2;
     public const int FrameSamplesPerChannel = 480; // legacy 10 ms constant
     public const int FrameBytes = FrameSamplesPerChannel * Channels * sizeof(short); // 1920 bytes
-    private const int BitrateBps = 128_000;
+    internal const int DefaultBitrateBps = 128_000;
+    internal const int UltraLowBitrateBps = 48_000;
 
     private readonly IOpusEncoder encoder;
     private readonly int frameSamplesPerChannel;
@@ -23,7 +24,7 @@ internal sealed class OpusAudioEncoder : IDisposable
 
     public int FrameDurationMs { get; }
 
-    public OpusAudioEncoder(int frameDurationMs = 10)
+    public OpusAudioEncoder(int frameDurationMs = 10, int bitrateBps = DefaultBitrateBps)
     {
         FrameDurationMs = frameDurationMs == 5 ? 5 : 10;
         frameSamplesPerChannel = SampleRate * FrameDurationMs / 1000; // 240 (5 ms) or 480 (10 ms)
@@ -31,7 +32,7 @@ internal sealed class OpusAudioEncoder : IDisposable
         pending = new byte[frameBytes];
         pcmShorts = new short[frameSamplesPerChannel * Channels];
         encoder = OpusCodecFactory.CreateEncoder(SampleRate, Channels, OpusApplication.OPUS_APPLICATION_RESTRICTED_LOWDELAY);
-        encoder.Bitrate = BitrateBps;
+        encoder.Bitrate = bitrateBps;
         encoder.Complexity = 5;
         encoder.SignalType = OpusSignal.OPUS_SIGNAL_MUSIC;
     }

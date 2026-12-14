@@ -20,6 +20,7 @@ internal sealed partial class HostForm
             trayRun.Enabled = canToggle;
             trayDisconnect.Enabled = serviceRunning;
             UpdateApprovalUi(snap.Approval);
+            NotifyRemoteLockChange(snap.RemoteLocked, snap.RemoteLockInfo);
             if (!uiVisible) return;
 
             UpdateServiceModeUi(snap, runLabel, canToggle, serviceBusy);
@@ -34,6 +35,7 @@ internal sealed partial class HostForm
         trayRun.Enabled = canLocalToggle;
         trayDisconnect.Enabled = localRunning;
         UpdateApprovalUi(localStatus?.Approval);
+        NotifyRemoteLockChange(remoteAccess.IsLocked, BuildLocalRemoteLockInfo());
         if (!uiVisible) return;
 
         UpdateLocalModeUi(localStatus, localRunning, localRunLabel, canLocalToggle);
@@ -68,7 +70,49 @@ internal sealed partial class HostForm
         ApplyConnectionSummary(running, status?.Video?.Address.ToString(), status?.Video?.Port,
             status?.Video?.Fingerprint, status?.Pin, status?.BluetoothListening == true,
             status?.UsbDevices ?? 0, status?.StreamingClient, status?.BluetoothClient,
-            running ? null : messages.LastOrDefault(), status?.Approval != null);
+            running ? null : messages.LastOrDefault(), status?.Approval != null,
+            status?.Video?.TailscaleAddress?.ToString());
+        UpdateRemoteUi(remoteAccess.IsLocked, BuildLocalRemoteLockInfo(),
+            remoteAccess.HasPin);
+    }
+
+    private string? BuildLocalRemoteLockInfo() =>
+        remoteAccess.IsLocked && remoteAccess.LockedAt is { } lockedAt
+            ? $"PIN認証の失敗が{remoteAccess.FailureCount}回に達し、{lockedAt:yyyy-MM-dd HH:mm}にロックしました。"
+            : null;
+
+    // インターネットモード（設計書 3.3/9.）：ウィンドウがトレイ格納中でも、
+    // 遠隔接続がロック状態へ遷移した瞬間にバルーン通知を出す。
+    private void NotifyRemoteLockChange(bool locked, string? lockInfo)
+    {
+        if (!modeInitialized) return;
+        if (!remoteLockInitialized)
+        {
+            remoteLockInitialized = true;
+            lastRemoteLocked = locked;
+            return;
+        }
+        if (locked && !lastRemoteLocked)
+        {
+            string body = string.IsNullOrWhiteSpace(lockInfo)
+                ? "PIN認証の失敗が5回に達し、遠隔接続をロックしました。ホスト側で解除するまで外出先からは接続できません（LANは利用可）。"
+                : $"{lockInfo} ホスト側で解除するまで外出先からは接続できません（LANは利用可）。";
+            tray.ShowBalloonTip(8000, "Pocket Fit Remote 遠隔接続ロック", body, ToolTipIcon.Warning);
+        }
+        lastRemoteLocked = locked;
+    }
+
+    // インターネットモード（設計書 3.3/9.）：遠隔接続 PIN の設定状態とロック状態を表示する。
+    private void UpdateRemoteUi(bool locked, string? lockInfo, bool pinSet)
+    {
+        UiBuilder.SetText(remotePinState, pinSet
+            ? "遠隔接続 PIN：設定済み"
+            : "遠隔接続 PIN：未設定（外出先から接続するには設定が必要です）");
+        UiBuilder.SetText(remoteLockLabel, locked
+            ? (lockInfo ?? "遠隔接続はロックされています。ホスト側で解除してください。")
+            : "");
+        remoteLockLabel.Visible = locked;
+        unlockRemoteBtn.Visible = locked;
     }
 
     private void UpdateServiceModeUi(ServiceSnapshot snap, string runLabel, bool canToggle, bool busy)
@@ -104,7 +148,8 @@ internal sealed partial class HostForm
         ApplyConnectionSummary(running, snap.VideoAddress, snap.VideoAddress == null ? null : snap.VideoPort,
             snap.Fingerprint, snap.Pin, snap.BluetoothListening, serviceUsbBridge?.ConnectedCount ?? 0,
             snap.StreamingClient, snap.BluetoothClient,
-            !running && snap.Logs.Count > 0 ? snap.Logs[^1] : null, snap.Approval != null);
+            !running && snap.Logs.Count > 0 ? snap.Logs[^1] : null, snap.Approval != null, snap.TailscaleAddress);
+        UpdateRemoteUi(snap.RemoteLocked, snap.RemoteLockInfo, snap.RemotePinSet);
     }
 
     private void ApplyRunControls(bool running, string runLabel, bool canToggle, bool idle, bool busy)
@@ -124,15 +169,18 @@ internal sealed partial class HostForm
 
     private void ApplyConnectionSummary(bool running, string? address, int? videoPort,
         string? certFingerprint, string? currentPin, bool bluetoothListening, int usbCount,
-        string? streamingClient, string? bluetoothClient, string? stoppedMessage, bool hasApproval)
+        string? streamingClient, string? bluetoothClient, string? stoppedMessage, bool hasApproval,
+        string? tailscaleAddress = null)
     {
         UiBuilder.SetText(ip, address);
+        UiBuilder.SetText(tailscaleIp, tailscaleAddress);
         UiBuilder.SetText(fingerprint, certFingerprint);
         string? displayPin = currentPin ?? (serviceConnected && !isElevatedAdmin && address != null
             ? "（管理者権限で「新しいPIN」を押すと表示）"
             : null);
         UiBuilder.SetText(pin, displayPin);
         copyIp.Enabled = copyFingerprint.Enabled = renew.Enabled = address != null;
+        copyTailscaleIp.Enabled = tailscaleAddress != null;
         copyPin.Enabled = currentPin != null;
 
         string videoState = videoPort == null ? "配信 停止中" : $"配信 待ち受け中 (TCP {videoPort})";

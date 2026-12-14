@@ -6,7 +6,7 @@ namespace PocketFit.Hosting;
 // Owns the loopback device, codec and temporary speaker routing for one session.
 // The session writer retains ordering and backpressure for queued packets.
 internal sealed class SessionAudio(bool mutePcSpeaker, bool opusAudio, bool opus5Ms,
-    bool udpPcmAudio, UdpMediaSession? udpMedia, Action<string> log) : IAsyncDisposable
+    bool udpPcmAudio, UdpMediaSession? udpMedia, Action<string> log, bool ultraLowBitrate = false) : IAsyncDisposable
 {
     private AudioRedirectSession? audioRedirect;
     private WasapiRecorder? capture;
@@ -40,7 +40,8 @@ internal sealed class SessionAudio(bool mutePcSpeaker, bool opusAudio, bool opus
             udpPcmActive = !opusAudio && udpPcmAudio && udpMedia != null;
             if (opusAudio)
             {
-                opusEncoder = new OpusAudioEncoder(useOpus5 ? 5 : 10);
+                opusEncoder = new OpusAudioEncoder(useOpus5 ? 5 : 10,
+                    ultraLowBitrate ? OpusAudioEncoder.UltraLowBitrateBps : OpusAudioEncoder.DefaultBitrateBps);
             }
             else
             {

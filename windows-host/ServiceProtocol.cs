@@ -13,6 +13,9 @@ public static class ServiceActions
     public const string Approve = "approve";
     public const string Reject = "reject";
     public const string ForgetDevice = "forget_device";
+    public const string SetRemoteAllowed = "set_remote_allowed";
+    public const string SetRemotePin = "set_remote_pin";
+    public const string UnlockRemote = "unlock_remote";
     public const string UpdateSettings = "update_settings";
     public const string SetupFfmpeg = "setup_ffmpeg";
     public const string SetupViiper = "setup_viiper";
@@ -174,6 +177,7 @@ public sealed record ServiceSnapshot(
     string? VideoAddress,
     int VideoPort,
     string? Fingerprint,
+    string? TailscaleAddress,
     string? Pin,
     HostApproval? Approval,
     string? StreamingClient,
@@ -192,14 +196,19 @@ public sealed record ServiceSnapshot(
     IReadOnlyList<TrustedDevice> TrustedDevices,
     IReadOnlyList<string> Logs,
     IReadOnlyList<string>? AvailableEncoders = null,
-    string? WorkerVersion = null);
+    string? WorkerVersion = null,
+    bool RemoteLocked = false,
+    string? RemoteLockInfo = null,
+    bool RemotePinSet = false);
 
 public sealed record ServiceRequest(
     string Action,
     Guid? RequestId = null,
     string? KeyId = null,
     ServiceSettings? Settings = null,
-    bool IncludeLogs = true);
+    bool IncludeLogs = true,
+    bool? RemoteAllowed = null,
+    string? RemotePin = null);
 
 public sealed record ServiceResponse(
     bool Ok,

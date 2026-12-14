@@ -139,6 +139,12 @@ internal static class Program
                 TrayIpcCli.NewPin => RunElevatedNewPin(),
                 TrayIpcCli.Start => RunElevatedSettingsCommand(ServiceActions.Start, GetArgValue(args, "--settings-b64"), "待ち受けの開始"),
                 TrayIpcCli.UpdateSettings => RunElevatedSettingsCommand(ServiceActions.UpdateSettings, GetArgValue(args, "--settings-b64"), "詳細調整を保存"),
+                TrayIpcCli.SetRemoteAllowed => RunElevatedSimple(
+                    new ServiceRequest(ServiceActions.SetRemoteAllowed, KeyId: GetArgValue(args, "--key-id"),
+                        RemoteAllowed: bool.TryParse(GetArgValue(args, "--remote-allowed"), out bool allowed) && allowed),
+                    "遠隔接続の許可", 3000),
+                TrayIpcCli.SetRemotePin => RunElevatedSetRemotePin(),
+                TrayIpcCli.UnlockRemote => RunElevatedSimple(new ServiceRequest(ServiceActions.UnlockRemote), "遠隔接続ロックの解除", 3000),
                 _ => 1
             };
         }
@@ -199,6 +205,24 @@ internal static class Program
             "Pocket Fit Remote 配信PIN（管理者表示）",
             MessageBoxButtons.OK,
             MessageBoxIcon.Information);
+        return 0;
+    }
+
+    private static int RunElevatedSetRemotePin()
+    {
+        // PIN をコマンドラインに載せないため、昇格プロセス内で入力ダイアログを出す。
+        string? pin = TrayDialogs.ShowRemotePinInput(null, "遠隔接続用 PIN の設定");
+        if (pin == null) return 0;
+        var resp = ServiceIpcClient.TrySendAsync(new ServiceRequest(ServiceActions.SetRemotePin, RemotePin: pin), timeoutMs: 3000)
+            .GetAwaiter().GetResult();
+        if (resp is not { Ok: true })
+        {
+            MessageBox.Show(resp?.Error ?? "遠隔接続用 PIN を設定できませんでした。",
+                "遠隔接続用 PIN", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+            return 1;
+        }
+        MessageBox.Show("遠隔接続用 PIN を設定しました。外出先からの接続時にこの PIN が必要です。",
+            "遠隔接続用 PIN", MessageBoxButtons.OK, MessageBoxIcon.Information);
         return 0;
     }
 

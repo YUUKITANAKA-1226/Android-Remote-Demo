@@ -18,6 +18,7 @@ import java.util.List;
 final class HomeScreenController {
     interface Callbacks {
         void onConnectWifiMode(int mode);
+        void onWakeHost();
         void onConnectUsb();
         void onProbeNetwork();
         void onScanHosts();
@@ -41,6 +42,7 @@ final class HomeScreenController {
     private final TextView discoveryState;
     private final LinearLayout discoveredList;
     private final TextView selectedHostSummary;
+    private final Button wakeHostBtn;
     private final TextView wifiModeState;
     private final TextView qualitySummary;
     private final TextView hidState;
@@ -63,12 +65,14 @@ final class HomeScreenController {
 
         scrollRoot = new ScrollView(context);
         scrollRoot.setFillViewport(true);
+        scrollRoot.setClipToPadding(false);
         if (Build.VERSION.SDK_INT >= 30) {
             scrollRoot.setOnApplyWindowInsetsListener((view, insets) -> {
                 var bars = insets.getInsets(WindowInsets.Type.systemBars() | WindowInsets.Type.displayCutout());
                 view.setPadding(bars.left, bars.top, bars.right, bars.bottom);
                 return insets;
             });
+            scrollRoot.post(scrollRoot::requestApplyInsets);
         }
 
         boolean wide = context.getResources().getConfiguration().screenWidthDp >= 600;
@@ -84,14 +88,16 @@ final class HomeScreenController {
         var titleRow = new LinearLayout(context);
         titleRow.setOrientation(LinearLayout.HORIZONTAL);
         titleRow.setGravity(Gravity.BOTTOM);
-        var title = ui.label("Pocket Fit Remote", wide ? 19 : 24, UiKit.TEXT);
+        var title = ui.label("Pocket Fit Remote", wide ? 19 : 18, UiKit.TEXT);
         title.setTypeface(Typeface.DEFAULT_BOLD);
+        title.setSingleLine(true);
         titleRow.addView(title);
         if (!versionName.isEmpty()) {
             var verView = ui.label("v" + versionName, 11, UiKit.MUTED);
+            verView.setSingleLine(true);
             var vp = new LinearLayout.LayoutParams(-2, -2);
-            vp.leftMargin = ui.dp(8);
-            vp.bottomMargin = ui.dp(2);
+            vp.leftMargin = ui.dp(6);
+            vp.bottomMargin = ui.dp(1);
             titleRow.addView(verView, vp);
         }
         titleCol.addView(titleRow);
@@ -153,6 +159,20 @@ final class HomeScreenController {
         selParams.topMargin = ui.dp(6);
         connCard.addView(selectedHostSummary, selParams);
 
+        wakeHostBtn = new Button(context);
+        wakeHostBtn.setText("PCを起こす (Wake-on-LAN)");
+        wakeHostBtn.setTextSize(wide ? 12.5f : 13f);
+        wakeHostBtn.setAllCaps(false);
+        wakeHostBtn.setTypeface(Typeface.DEFAULT_BOLD);
+        wakeHostBtn.setTextColor(0xff0b1318);
+        wakeHostBtn.setBackground(ui.focusableBackground(UiKit.ACCENT, 0xffffffff, 10));
+        wakeHostBtn.setPadding(ui.dp(10), ui.dp(4), ui.dp(10), ui.dp(4));
+        wakeHostBtn.setOnClickListener(v -> callbacks.onWakeHost());
+        wakeHostBtn.setVisibility(View.GONE);
+        var wakeParams = new LinearLayout.LayoutParams(-1, ui.dp(wide ? 40 : 44));
+        wakeParams.topMargin = ui.dp(6);
+        connCard.addView(wakeHostBtn, wakeParams);
+
         wifiModeState = ui.label("", 11, UiKit.MUTED);
         var wmParams = new LinearLayout.LayoutParams(-1, -2);
         wmParams.topMargin = ui.dp(5);
@@ -173,7 +193,7 @@ final class HomeScreenController {
         var subConnRow = ui.actions(connCard);
         addHomeAction(subConnRow, "USB接続", callbacks::onConnectUsb, false, wide);
         addHomeAction(subConnRow, "回線診断", callbacks::onProbeNetwork, false, wide);
-        addHomeAction(subConnRow, "接続詳細・IP入力", callbacks::onOpenConnectionTools, false, wide);
+        addHomeAction(subConnRow, "接続詳細", callbacks::onOpenConnectionTools, false, wide);
 
         // Right top card: Quality & Audio
         var qualityCard = createCard(rightCol, wide ? 0 : 12, wide);
@@ -288,6 +308,7 @@ final class HomeScreenController {
 
     void setVisible(boolean visible) {
         scrollRoot.setVisibility(visible ? View.VISIBLE : View.GONE);
+        if (visible) scrollRoot.requestApplyInsets();
     }
 
     void clearFocus() {
@@ -356,7 +377,18 @@ final class HomeScreenController {
         wifiModeState.setTextColor(accent ? UiKit.ACCENT : UiKit.MUTED);
     }
 
+    void setWakeButtonVisible(boolean visible, String hostName) {
+        wakeHostBtn.setText(hostName != null && !hostName.isEmpty()
+                ? hostName + " を起こす (Wake-on-LAN)"
+                : "PCを起こす (Wake-on-LAN)");
+        wakeHostBtn.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
     void focusPreferredConnectButton(int effectiveWifiMode) {
+        if (wakeHostBtn.getVisibility() == View.VISIBLE && wakeHostBtn.isEnabled()) {
+            wakeHostBtn.requestFocus();
+            return;
+        }
         Button target = switch (effectiveWifiMode) {
             case RemotePrefs.WIFI_MODE_DUAL -> modeDualBtn;
             case RemotePrefs.WIFI_MODE_FEC_SPLIT -> modeFecSplitBtn;

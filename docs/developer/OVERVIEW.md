@@ -14,7 +14,7 @@ KONKR Pocket Fit のような画面付きの Android コントローラーを、
 - **段階的に自動化する**: 手動設定から始め、自動検出、PIN なしの確認コード、USB-C の自動ブリッジ、ホットスポット情報の同期などを追加してきました。
 - **ゲームの互換性を優先する**: ゲーム側に入力設定を求めない方針です。XInput が必要なゲーム向けに、VIIPER による仮想 Xbox 360 を用意しています。
 - **既存のものを使い、誤魔化さない**: 純正ファームウェアの複製、認証の回避、機器識別子の偽装は行いません。外部コンポーネントはライセンスを確認し、[THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) に記載します。
-- **ローカルネットワーク専用**: インターネットへのポート公開は対象外です。
+- **ローカルネットワークが基本**: インターネットへの直接のポート公開は対象外です。LAN 外からの利用は Tailscale 経由のインターネットモードで行います（[protocol/ARCHITECTURE.md](protocol/ARCHITECTURE.md) の「8. インターネットモード」を参照）。制御系は Tailscale に閉じ込め、映像・音声もまず Tailscale P2P で流します。
 
 ## 3. 全体像
 
@@ -89,7 +89,7 @@ flowchart LR
 
 ## 6. 範囲外・制約
 
-- インターネット越しの利用（ポート公開、リレーなど）
+- インターネット越しの利用（ポート公開、リレーなど）。ただし Tailscale 経由のインターネットモードは実装済み（[protocol/ARCHITECTURE.md](protocol/ARCHITECTURE.md) の「8. インターネットモード」を参照）
 - 純正機器の識別子の偽装、純正ソフトウェアの流用
 - Pocket Fit のファームウェアや端末固有の機能に依存する動作は、端末ごとに確認が必要です（例: Bluetooth HID Device プロファイルの許可、`FEATURE_PartialFrame` の対応）。詳細は [video/android の設計](video/android/DESIGN.md) を参照してください。
 

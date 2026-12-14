@@ -133,7 +133,8 @@ internal sealed class UdpMediaSession : IDisposable
 
     public static UdpMediaSession? TryCreate(IPAddress expectedPeerAddress, Action<string> log, HotspotNetwork? altHotspot, ServiceSettings tuning, bool fecSplit = false)
     {
-        if (IPAddress.IsLoopback(expectedPeerAddress) || !HostNetwork.IsLocal(expectedPeerAddress)) return null;
+        // インターネットモード（設計書 4.1）：Tailscale 経由の UDP 配信も受け付ける。
+        if (IPAddress.IsLoopback(expectedPeerAddress) || !HostNetwork.IsLocalOrTailscale(expectedPeerAddress)) return null;
         if (altHotspot != null && IsInSubnet(expectedPeerAddress, altHotspot.SubnetCidr))
             altHotspot = null;
 
@@ -182,7 +183,7 @@ internal sealed class UdpMediaSession : IDisposable
             {
                 var result = await udp.ReceiveAsync(stop);
                 var remote = result.RemoteEndPoint;
-                if (!HostNetwork.IsLocal(remote.Address)) continue;
+                if (!HostNetwork.IsLocalOrTailscale(remote.Address)) continue;
                 bool isPrimary = remote.Address.Equals(expectedPeerAddress);
                 bool isSecondary = !isPrimary && altHotspot != null && IsInSubnet(remote.Address, altHotspot.SubnetCidr);
                 if (!isPrimary && !isSecondary) continue;

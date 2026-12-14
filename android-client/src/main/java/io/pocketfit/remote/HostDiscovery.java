@@ -32,7 +32,7 @@ final class HostDiscovery {
         new Thread(() -> callback.accept(scan()), "PocketFit discover").start();
     }
 
-    private static List<FoundHost> scan() {
+    static List<FoundHost> scan() {
         var found = new LinkedHashMap<String, FoundHost>();
         try (var socket = new DatagramSocket()) {
             socket.setBroadcast(true);

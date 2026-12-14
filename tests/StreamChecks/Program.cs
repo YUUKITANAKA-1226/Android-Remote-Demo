@@ -20,6 +20,20 @@ Check(ReadyText(VideoCodec.H264) == readyBase, "legacy H264 READY");
 Check(ReadyText(VideoCodec.Hevc) == readyBase + "\nhevc", "codec-only READY");
 Check(ReadyText(VideoCodec.Av1, "abr", "opus", "opus5") ==
     readyBase + "\nav1\nabr+opus+opus5\nbtaddr=02:00:00:00:00:01", "READY feature and Bluetooth fields");
+string readyWithWol = System.Text.Encoding.UTF8.GetString(Wire.EncodeReady((1920, 1080), 48000, 2, 60,
+    2, 1, VideoCodec.Av1, ["abr"], "02:00:00:00:00:01", "02:11:22:33:44:AA"));
+Check(readyWithWol == readyBase + "\nav1\nabr\nbtaddr=02:00:00:00:00:01\nwolmac=02:11:22:33:44:AA",
+    "READY Bluetooth and WoL MAC fields");
+string readyWolOnly = System.Text.Encoding.UTF8.GetString(Wire.EncodeReady((1920, 1080), 48000, 2, 60,
+    2, 1, VideoCodec.Av1, ["abr"], null, "02:11:22:33:44:AA"));
+Check(readyWolOnly == readyBase + "\nav1\nabr\nwolmac=02:11:22:33:44:AA",
+    "READY WoL MAC without Bluetooth");
+Check(HostNetwork.FormatMacAddress([0x02, 0x11, 0x22, 0x33, 0x44, 0xAA]) == "02:11:22:33:44:AA", "valid MAC format");
+Check(HostNetwork.FormatMacAddress([0, 0, 0, 0, 0, 0]) == null, "zero MAC rejected");
+Check(HostNetwork.FormatMacAddress([0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF]) == null, "broadcast MAC rejected");
+Check(HostNetwork.FormatMacAddress([0x01, 0x00, 0x5E, 0x00, 0x00, 0x01]) == null, "multicast MAC rejected");
+Check(HostNetwork.IsVirtualAdapter("vEthernet (WSL)", "Hyper-V Virtual Ethernet Adapter"), "virtual NIC filtered");
+Check(!HostNetwork.IsVirtualAdapter("Ethernet", "Realtek PCIe 2.5GbE Family Controller"), "physical NIC allowed");
 await using (var audio = new SessionAudio(false, true, true, false, null, _ => { }))
 {
     var features = new List<string> { "abr" };

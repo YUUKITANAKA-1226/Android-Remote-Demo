@@ -10,7 +10,8 @@ import java.util.ArrayList;
 record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOpus,
                   boolean requestOpus5, boolean requestUdp, boolean requestUdpPcm,
                   boolean requestDualUdp, boolean requestFecSplit, boolean requestRumble,
-                  boolean requestSubframes, boolean requestLargeVbv) {
+                  boolean requestSubframes, boolean requestLargeVbv, boolean requestUltraLow,
+                  boolean requestNoAudio) {
     enum Fallback { OPTIONAL, COMPATIBLE, FIXED_RATE, H264, EXHAUSTED }
 
     // State is local to one connection. Authentication retries reuse it;
@@ -18,11 +19,11 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
     static final class Attempts {
         private final boolean hasHevc;
         private int codec;
-        private boolean adaptive, opus, udp, dualUdp, fecSplit, rumble, subframes, largeVbv;
+        private boolean adaptive, opus, udp, dualUdp, fecSplit, rumble, subframes, largeVbv, ultraLow, noAudio;
         private boolean lowLatencyAudio = true;
 
         Attempts(StreamClient.Options options, boolean hasAv1, boolean hasHevc,
-                 boolean opus, boolean udp, boolean dualUdp, boolean largeVbv) {
+                 boolean opus, boolean udp, boolean dualUdp, boolean largeVbv, boolean ultraLow, boolean noAudio) {
             this.hasHevc = hasHevc;
             codec = options.videoCodec() == StreamMedia.CODEC_AV1 && hasAv1 ? StreamMedia.CODEC_AV1
                     : options.videoCodec() >= StreamMedia.CODEC_HEVC && hasHevc ? StreamMedia.CODEC_HEVC
@@ -35,19 +36,24 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
             rumble = options.enableRumble();
             subframes = options.preferSubframes();
             this.largeVbv = largeVbv;
+            this.ultraLow = ultraLow;
+            this.noAudio = noAudio;
         }
 
         MediaOffer offer(boolean legacy) {
-            boolean sendOpus = opus && !legacy;
+            boolean sendOpus = opus && !legacy && !noAudio;
             boolean sendUdp = udp && !legacy;
             boolean dual = dualUdp && sendUdp;
             return new MediaOffer(legacy ? StreamMedia.CODEC_H264 : codec, adaptive && !legacy,
-                    sendOpus, sendOpus && lowLatencyAudio, sendUdp, !sendOpus && sendUdp && lowLatencyAudio,
-                    dual, dual && fecSplit, rumble && !legacy, subframes && !legacy, largeVbv && !legacy);
+                    sendOpus, sendOpus && lowLatencyAudio, sendUdp, !sendOpus && !noAudio && sendUdp && lowLatencyAudio,
+                    dual, dual && fecSplit, rumble && !legacy, subframes && !legacy, largeVbv && !legacy,
+                    ultraLow && !legacy, noAudio && !legacy);
         }
 
         Fallback fallback() {
             if (fecSplit) fecSplit = false;
+            else if (noAudio) noAudio = false;
+            else if (ultraLow) ultraLow = false;
             else if (largeVbv) largeVbv = false;
             else if (lowLatencyAudio && (opus || udp)) lowLatencyAudio = false;
             else if (subframes) subframes = false;
@@ -90,6 +96,8 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
         if (options.maxFps() != 0 && options.maxFps() != options.fps()) features.add("maxfps" + options.maxFps());
         if (options.maxHeight() != 0 && options.maxHeight() != options.height()) features.add("maxh" + options.maxHeight());
         if (requestLargeVbv) features.add("vbvbig");
+        if (requestUltraLow) features.add("ultralow");
+        if (requestNoAudio) features.add("noaudio");
 
         String quality = options.height() + "\n" + options.fps() + "\n" + options.bitrate();
         if (!features.isEmpty() || options.monitor() >= 0) quality += "\n" + options.monitor();
@@ -101,7 +109,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
                  int activeMonitor, int videoCodec, boolean adaptive, boolean opus, boolean opus5,
                  boolean udpPcm, boolean subframes,
                  UdpMediaReceiver.Config udpConfig, String altUdpHost, boolean fecSplit,
-                 boolean adaptiveFec, boolean udpInput, String bluetoothAddress) {}
+                 boolean adaptiveFec, boolean udpInput, String bluetoothAddress, String wolMacAddress) {}
 
     Ready parseReady(String response, boolean hasHevcDecoder) throws IOException {
         String[] fields = response.split("\n");
@@ -188,14 +196,21 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
         } catch (NumberFormatException error) {
             throw new IOException("モニター情報が無効です", error);
         }
-        // Issue #34: host Bluetooth address on its own trailing line (field 9).
-        // Old hosts never send it; a malformed value is ignored, never fatal.
+        // Issue #34 & #46: optional key=value trailing lines starting at field 9.
+        // Old hosts never send them; malformed values are ignored, never fatal.
         String bluetoothAddress = null;
-        if (fields.length >= 10 && fields[9].startsWith("btaddr=")) {
-            String candidate = fields[9].substring("btaddr=".length());
-            if (BluetoothAdapter.checkBluetoothAddress(candidate)) bluetoothAddress = candidate;
+        String wolMacAddress = null;
+        for (int i = 9; i < fields.length; i++) {
+            if (fields[i].startsWith("btaddr=")) {
+                String candidate = fields[i].substring("btaddr=".length());
+                if (BluetoothAdapter.checkBluetoothAddress(candidate)) bluetoothAddress = candidate;
+            } else if (fields[i].startsWith("wolmac=")) {
+                String candidate = WakeOnLan.normalizeMac(fields[i].substring("wolmac=".length()));
+                if (!candidate.isEmpty()) wolMacAddress = candidate;
+            }
         }
         return new Ready(width, height, audioRate, fps, monitorCount, activeMonitor,
-                videoCodec, adaptive, opus, opus5, udpPcm, subframes, udpConfig, altUdpHost, fecSplit, adaptiveFec, udpInput, bluetoothAddress);
+                videoCodec, adaptive, opus, opus5, udpPcm, subframes, udpConfig, altUdpHost, fecSplit, adaptiveFec, udpInput,
+                bluetoothAddress, wolMacAddress);
     }
 }

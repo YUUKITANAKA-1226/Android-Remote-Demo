@@ -123,7 +123,7 @@ internal static class VideoCapture
     public static DesktopProcess CaptureDda(string ffmpeg, string encoder, DxgiMonitor target, bool allowZeroCopy,
         (int Width, int Height) desktop, (int Width, int Height) size, int fps, int bitrate, Action<string> log,
         string? desktopName = null, VideoCodec codec = VideoCodec.H264, int keyframeIntervalMs = 1000,
-        bool largeVbv = false)
+        bool largeVbv = false, bool ultraLowBitrate = false)
     {
         bool nativeZeroCopy = allowZeroCopy && size == desktop && encoder == "nvenc" && target.IsNvidia;
         string? gpuScaleStep = allowZeroCopy && size != desktop
@@ -171,7 +171,7 @@ internal static class VideoCapture
             source.AddRange(["-filter_complex_threads", "2"]);
         if (traceDownload) source.AddRange(["-loglevel", "info", "-nostats"]);
         source.AddRange(["-filter_complex", filterGraph, "-an"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv);
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv, ultraLowBitrate);
         void TraceLine(string line)
         {
             if (!line.Contains("Parsed_showinfo_", StringComparison.Ordinal)) log(line);
@@ -186,7 +186,7 @@ internal static class VideoCapture
 
     public static DesktopProcess CaptureGdi(string ffmpeg, string encoder, (int Left, int Top, int Width, int Height) monitor,
         (int Width, int Height) size, int fps, int bitrate, Action<string> log, string? desktopName = null, VideoCodec codec = VideoCodec.H264,
-        int keyframeIntervalMs = 1000, bool largeVbv = false)
+        int keyframeIntervalMs = 1000, bool largeVbv = false, bool ultraLowBitrate = false)
     {
         string scaleStep = (size.Width == monitor.Width && size.Height == monitor.Height)
             ? ""
@@ -203,7 +203,7 @@ internal static class VideoCapture
             "-vf", $"fps={fps},{scaleStep}setsar=1"
         };
         if (encoder != "nvenc") source.AddRange(["-pix_fmt", "yuv420p"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv);
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv, ultraLowBitrate);
         return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
     }
 
@@ -211,8 +211,11 @@ internal static class VideoCapture
         string.IsNullOrWhiteSpace(desktopName) ? null
             : desktopName.Contains('\\') ? desktopName : $"winsta0\\{desktopName}";
 
+    private const int UltraLowBitrateKbps = 500;
+    private const int UltraLowKeyframeIntervalMs = 3000;
+
     private static void AppendEncodingArguments(List<string> source, string encoder, int fps, int bitrate, VideoCodec codec,
-        int keyframeIntervalMs, bool largeVbv = false)
+        int keyframeIntervalMs, bool largeVbv = false, bool ultraLowBitrate = false)
     {
         // VBV buffer. The default (~2 frames) starves P-frames to save bits for
         // the next I-frame, so every keyframe looks sharper than the P-frames
@@ -231,7 +234,10 @@ internal static class VideoCapture
         // I/P quality gap by design. Bitrate is uncontrolled in CQP, but for
         // the A5's static content it stays low. -b:v/-maxrate/-bufsize are
         // ignored in CQP mode.
-        int vbvKbps = largeVbv ? Math.Max(bitrate * 500, 500)
+        int effectiveKeyframeMs = ultraLowBitrate ? Math.Max(keyframeIntervalMs, UltraLowKeyframeIntervalMs) : keyframeIntervalMs;
+        string rateArg = ultraLowBitrate ? $"{UltraLowBitrateKbps}k" : $"{bitrate}M";
+        int vbvKbps = ultraLowBitrate ? UltraLowBitrateKbps
+            : largeVbv ? Math.Max(bitrate * 500, 500)
             : Math.Max(bitrate * 2000 / Math.Max(1, fps), 500);
         string videoEncoder = codec switch
         {
@@ -240,8 +246,8 @@ internal static class VideoCapture
             _ => Codec(encoder)
         };
         source.AddRange([
-            "-c:v", videoEncoder, "-g", $"{GopFrames(fps, keyframeIntervalMs)}", "-bf", "0", "-b:v", $"{bitrate}M", "-maxrate",
-            $"{bitrate}M", "-bufsize", $"{vbvKbps}k"
+            "-c:v", videoEncoder, "-g", $"{GopFrames(fps, effectiveKeyframeMs)}", "-bf", "0", "-b:v", rateArg, "-maxrate",
+            rateArg, "-bufsize", $"{vbvKbps}k"
         ]);
         source.AddRange(encoder switch
         {

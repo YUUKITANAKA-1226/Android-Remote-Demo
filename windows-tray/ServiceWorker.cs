@@ -10,6 +10,7 @@ internal sealed class ServiceWorker
     private readonly object gate = new();
     private readonly LogRingBuffer logs = new();
     private readonly TrustedDevices trustedDevices = new(HostStorage.MachineDataDirectory);
+    private readonly RemoteAccessStore remoteAccess = new(HostStorage.MachineDataDirectory, adminOnlyAcl: true);
     private readonly bool secureDesktopCapable = HostStorage.IsRunningAsSystem();
     private ServiceSettings settings;
     private HostRuntime? host;
@@ -22,6 +23,7 @@ internal sealed class ServiceWorker
     private EnvironmentStatus? environmentStatus;
     private readonly SemaphoreSlim hotspotFirewallGate = new(1, 1);
     private HotspotNetwork? appliedHotspotFirewall;
+    private IPAddress? appliedTailscaleFirewall;
     private bool activeVideoListening;
     private IPAddress? activeVideoConfiguredAddress;
 
@@ -183,6 +185,63 @@ internal sealed class ServiceWorker
                 }
                 return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
 
+            case ServiceActions.SetRemoteAllowed:
+                if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
+                if (string.IsNullOrWhiteSpace(request.KeyId) || request.RemoteAllowed is not { } allowed)
+                    return new ServiceResponse(false, "端末と許可が指定されていません。", BuildSnapshot(includeSecrets: true));
+                {
+                    HostRuntime? active;
+                    lock (gate) active = host;
+                    bool changed = active != null
+                        ? active.SetRemoteAllowed(request.KeyId, allowed)
+                        : trustedDevices.SetRemoteAllowed(request.KeyId, allowed);
+                    if (!changed)
+                        return new ServiceResponse(false, "登録済み端末が見つかりません。", BuildSnapshot(includeSecrets: true));
+                    Log(allowed
+                        ? $"端末の遠隔接続を許可しました（{request.KeyId}）。"
+                        : $"端末の遠隔接続を取り消しました（{request.KeyId}）。");
+                }
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
+
+            case ServiceActions.SetRemotePin:
+                if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
+                if (!RemoteAccessStore.IsSixDigitPin(request.RemotePin))
+                    return new ServiceResponse(false, "遠隔接続用のPINは6桁の数字で入力してください。", BuildSnapshot(includeSecrets: true));
+                try
+                {
+                    HostRuntime? active;
+                    lock (gate) active = host;
+                    if (active != null) active.SetRemotePin(request.RemotePin!);
+                    else remoteAccess.SetPin(request.RemotePin!);
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Log($"遠隔接続用PINの保存に失敗しました: {ex.Message}");
+                    return new ServiceResponse(false, "遠隔接続用のPINを保存できませんでした。", BuildSnapshot(includeSecrets: true));
+                }
+                Log("遠隔接続用のPINを設定しました。");
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
+
+            case ServiceActions.UnlockRemote:
+                if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
+                try
+                {
+                    HostRuntime? active;
+                    lock (gate) active = host;
+                    if (active != null) active.UnlockRemote();
+                    else
+                    {
+                        remoteAccess.Unlock();
+                        Log("遠隔接続のロックを解除しました。");
+                    }
+                }
+                catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+                {
+                    Log($"遠隔接続のロック解除の保存に失敗しました: {ex.Message}");
+                    return new ServiceResponse(false, "遠隔接続のロック解除を保存できませんでした。", BuildSnapshot(includeSecrets: true));
+                }
+                return new ServiceResponse(true, null, BuildSnapshot(includeSecrets: true));
+
             case ServiceActions.UpdateSettings:
                 if (!caller.IsElevatedAdmin) return DenyUnprivileged(request.Action, caller);
                 if (request.Settings == null) return new ServiceResponse(false, "設定が指定されていません。", BuildSnapshot(includeSecrets: true));
@@ -298,7 +357,8 @@ internal sealed class ServiceWorker
                 AllowSecureDesktop: true,
                 Auto1080pSingleMonitor: settings.Auto1080pSingleMonitor,
                 HotspotCredentialsProvider: MobileHotspot.TryGetCredentials,
-                SessionSettingsProvider: ReadSessionSettings);
+                SessionSettingsProvider: ReadSessionSettings,
+                RemoteAccess: remoteAccess);
 
             var runtime = new HostRuntime(options, Log, trustedDevices: trustedDevices);
             host = runtime;
@@ -360,6 +420,7 @@ internal sealed class ServiceWorker
         try
         {
             HotspotNetwork? target = null;
+            IPAddress? targetTailscale = null;
             if (!forceDisable)
             {
                 bool videoOn;
@@ -374,21 +435,38 @@ internal sealed class ServiceWorker
                     var active = FirewallSetup.FindActiveMobileHotspot();
                     if (active != null && (configuredAddr == null || string.Equals(configuredAddr.ToString(), active.LocalIp, StringComparison.Ordinal)))
                         target = active;
+                    targetTailscale = HostNetwork.GetTailscaleAddresses().FirstOrDefault();
                 }
             }
 
-            if (target == appliedHotspotFirewall) return;
-
-            if (target == null)
+            if (target != appliedHotspotFirewall)
             {
-                FirewallSetup.RemoveHotspotRules(Log);
-                appliedHotspotFirewall = null;
-                Log("Windows Firewall hotspot rules removed.");
+                if (target == null)
+                {
+                    FirewallSetup.RemoveHotspotRules(Log);
+                    appliedHotspotFirewall = null;
+                    Log("Windows Firewall hotspot rules removed.");
+                }
+                else
+                {
+                    FirewallSetup.EnsureHotspotRules(exePath, target, Log);
+                    appliedHotspotFirewall = target;
+                }
             }
-            else
+
+            if (!Equals(targetTailscale, appliedTailscaleFirewall))
             {
-                FirewallSetup.EnsureHotspotRules(exePath, target, Log);
-                appliedHotspotFirewall = target;
+                if (targetTailscale == null)
+                {
+                    FirewallSetup.RemoveTailscaleRules(Log);
+                    appliedTailscaleFirewall = null;
+                    Log("Windows Firewall Tailscale rules removed.");
+                }
+                else
+                {
+                    FirewallSetup.EnsureTailscaleRules(exePath, targetTailscale, Log);
+                    appliedTailscaleFirewall = targetTailscale;
+                }
             }
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException or InvalidOperationException)
@@ -472,6 +550,7 @@ internal sealed class ServiceWorker
             VideoAddress: status?.Video?.Address.ToString(),
             VideoPort: status?.Video?.Port ?? 0,
             Fingerprint: status?.Video?.Fingerprint,
+            TailscaleAddress: status?.Video?.TailscaleAddress?.ToString(),
             Pin: includeSecrets ? status?.Pin : null,
             Approval: exposedApproval,
             StreamingClient: status?.StreamingClient,
@@ -490,7 +569,12 @@ internal sealed class ServiceWorker
             TrustedDevices: devices,
             Logs: snapshotLogs,
             AvailableEncoders: environment.AvailableEncoders,
-            WorkerVersion: TrayHelpers.AppVersion);
+            WorkerVersion: TrayHelpers.AppVersion,
+            RemoteLocked: remoteAccess.IsLocked,
+            RemoteLockInfo: remoteAccess.IsLocked
+                ? $"PIN認証の失敗が{remoteAccess.FailureCount}回に達し、{(remoteAccess.LockedAt is { } at ? at.ToString("yyyy-MM-dd HH:mm") : "")}にロックしました。"
+                : remoteAccess.FailureCount > 0 ? $"PIN認証の失敗：累計{remoteAccess.FailureCount}回" : null,
+            RemotePinSet: remoteAccess.HasPin);
     }
 
     private EnvironmentStatus RefreshEnvironmentCache(bool force)

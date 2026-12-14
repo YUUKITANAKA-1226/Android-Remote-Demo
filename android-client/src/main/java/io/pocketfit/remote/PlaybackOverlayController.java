@@ -2,6 +2,7 @@ package io.pocketfit.remote;
 
 import android.app.Activity;
 import android.app.ActivityManager;
+import android.content.pm.ActivityInfo;
 import android.graphics.Color;
 import android.graphics.Rect;
 import android.graphics.Typeface;
@@ -16,6 +17,7 @@ import android.view.WindowInsets;
 import android.view.WindowInsetsController;
 import android.widget.Button;
 import android.widget.FrameLayout;
+import android.widget.HorizontalScrollView;
 import android.widget.LinearLayout;
 import android.widget.ProgressBar;
 import android.widget.TextView;
@@ -47,9 +49,10 @@ final class PlaybackOverlayController {
     private final FrameLayout hudHandle;
     private final LinearLayout playbackOverlay;
     private final TextView streamState, miniStats, modeBadge, playbackToast, playbackMode, playbackHid;
-    private final Button switchMonitorButton, miniStatsButton, modeBadgeButton;
+    private final Button switchMonitorButton, miniStatsButton, modeBadgeButton, rotateButton;
     private final Button pinButton;
     private boolean pinRequested, pinnedByPlayback;
+    private boolean landscapePlayback = true;
     private final Runnable checkPin = this::refreshPinState;
     private final LinearLayout probeProgress;
     private final ProgressBar probeBar;
@@ -130,11 +133,7 @@ final class PlaybackOverlayController {
         streamState.setGravity(Gravity.CENTER_HORIZONTAL);
         playbackOverlay.addView(streamState);
 
-        var statusRow = ui.actions(playbackOverlay);
-        var statusMargin = new LinearLayout.LayoutParams(-2, -2);
-        statusMargin.topMargin = ui.dp(2);
-        statusMargin.gravity = Gravity.CENTER_HORIZONTAL;
-        statusRow.setLayoutParams(statusMargin);
+        var statusRow = addScrollableRow(playbackOverlay, 2, false);
         playbackMode = ui.label("マウス(十字)", 12, UiKit.ACCENT);
         playbackMode.setPadding(0, 0, ui.dp(10), 0);
         statusRow.addView(playbackMode);
@@ -142,13 +141,14 @@ final class PlaybackOverlayController {
         statusRow.addView(playbackHid);
         pinButton = ui.toolbarButton(statusRow, "画面固定", this::requestPin);
 
-        var toolbar = ui.actions(playbackOverlay);
-        var barMargin = new LinearLayout.LayoutParams(-2, -2);
-        barMargin.topMargin = ui.dp(4);
-        barMargin.gravity = Gravity.CENTER_HORIZONTAL;
-        toolbar.setLayoutParams(barMargin);
+        var toolbar = addScrollableRow(playbackOverlay, 4, true);
         ui.toolbarButton(toolbar, "モード", () -> { callbacks.onToggleMode(); resetHudAutoHide(); });
         ui.toolbarButton(toolbar, "⌨", () -> { setHudVisible(false); callbacks.onToggleKeyboard(); });
+        rotateButton = ui.toolbarButton(toolbar, "縦画面", () -> {
+            landscapePlayback = !landscapePlayback;
+            applyPlaybackOrientation();
+            resetHudAutoHide();
+        });
         switchMonitorButton = ui.toolbarButton(toolbar, "画面切替", callbacks::onSwitchMonitor);
         switchMonitorButton.setVisibility(View.GONE);
         ui.toolbarButton(toolbar, "割当", () -> { cancelHudAutoHide(); callbacks.onOpenMapping(); });
@@ -166,8 +166,30 @@ final class PlaybackOverlayController {
         ui.toolbarButton(toolbar, "終了", callbacks::onStopPlayback);
 
         var overlayParams = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
-        overlayParams.setMargins(ui.dp(12), ui.dp(8), ui.dp(12), 0);
+        overlayParams.setMargins(ui.dp(8), ui.dp(8), ui.dp(8), 0);
         container.addView(playbackOverlay, overlayParams);
+
+        if (Build.VERSION.SDK_INT >= 30) {
+            container.setOnApplyWindowInsetsListener((v, insets) -> {
+                var safe = insets.getInsets(WindowInsets.Type.displayCutout() | WindowInsets.Type.statusBars());
+                int left = safe.left;
+                int right = safe.right;
+                int top = safe.top;
+                var mp = (FrameLayout.LayoutParams) miniStats.getLayoutParams();
+                mp.setMargins(ui.dp(10) + left, ui.dp(8) + top, 0, 0);
+                miniStats.setLayoutParams(mp);
+                var bp = (FrameLayout.LayoutParams) modeBadge.getLayoutParams();
+                bp.setMargins(0, ui.dp(8) + top, ui.dp(10) + right, 0);
+                modeBadge.setLayoutParams(bp);
+                var hp = (FrameLayout.LayoutParams) hudHandle.getLayoutParams();
+                hp.topMargin = ui.dp(4) + top;
+                hudHandle.setLayoutParams(hp);
+                var op = (FrameLayout.LayoutParams) playbackOverlay.getLayoutParams();
+                op.setMargins(ui.dp(8) + left, ui.dp(8) + top, ui.dp(8) + right, 0);
+                playbackOverlay.setLayoutParams(op);
+                return insets;
+            });
+        }
 
         playbackToast = ui.label("", 13, UiKit.TEXT);
         playbackToast.setTypeface(Typeface.DEFAULT_BOLD);
@@ -219,10 +241,36 @@ final class PlaybackOverlayController {
         playbackToast.setVisibility(View.GONE);
         switchMonitorButton.setVisibility(View.GONE);
         container.setVisibility(View.VISIBLE);
+        if (Build.VERSION.SDK_INT >= 30) container.requestApplyInsets();
+        applyPlaybackOrientation();
         updateGestureExclusion();
         setHudVisible(true);
         fitPicture();
         immersive(true);
+    }
+
+    private LinearLayout addScrollableRow(LinearLayout parent, int topMarginDp, boolean showScrollBar) {
+        var scroll = new HorizontalScrollView(activity);
+        scroll.setHorizontalScrollBarEnabled(showScrollBar);
+        scroll.setOverScrollMode(View.OVER_SCROLL_IF_CONTENT_SCROLLS);
+        scroll.setOnTouchListener((v, event) -> { resetHudAutoHide(); return false; });
+        var margin = new LinearLayout.LayoutParams(-2, -2);
+        margin.topMargin = ui.dp(topMarginDp);
+        margin.gravity = Gravity.CENTER_HORIZONTAL;
+        parent.addView(scroll, margin);
+
+        var row = new LinearLayout(activity);
+        row.setOrientation(LinearLayout.HORIZONTAL);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        scroll.addView(row, new FrameLayout.LayoutParams(-2, -2));
+        return row;
+    }
+
+    private void applyPlaybackOrientation() {
+        rotateButton.setText(landscapePlayback ? "縦画面" : "横画面");
+        activity.setRequestedOrientation(landscapePlayback
+                ? ActivityInfo.SCREEN_ORIENTATION_SENSOR_LANDSCAPE
+                : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
     }
 
     void markStreamReady(int width, int height, int monitorCount, int activeMonitor) {
@@ -324,6 +372,7 @@ final class PlaybackOverlayController {
         modeBadge.setVisibility(View.GONE);
         playbackToast.setVisibility(View.GONE);
         immersive(false);
+        activity.setRequestedOrientation(ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED);
     }
 
     void setStreamStatus(String text) {

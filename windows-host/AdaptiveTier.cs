@@ -72,7 +72,7 @@ internal sealed class AdaptiveTier
 
     public AdaptiveTier(int sessionHeight, int sessionFps, int ceilingHeight, int ceilingFps, int sessionBitrate)
     {
-        int ceilingH = ceilingHeight is 720 or 1080 or 1440 ? ceilingHeight : sessionHeight;
+        int ceilingH = ceilingHeight is 480 or 540 or 720 or 1080 or 1440 ? ceilingHeight : sessionHeight;
         int ceilingF = ceilingFps is 30 or 40 or 60 or 90 or 120 ? ceilingFps : sessionFps;
         var list = new List<Tier>();
         // FPS ladder at the ceiling height.

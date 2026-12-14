@@ -333,7 +333,8 @@ internal sealed partial class HostForm
             new HostOptions(videoReady ? address : null, executable, encoder, bluetooth.Checked, monitorId,
                 mutePcSpeaker.Checked, configured == null, Auto1080pSingleMonitor: auto1080pSingleMonitor.Checked,
                 HotspotCredentialsProvider: MobileHotspot.TryGetCredentials,
-                SessionSettingsProvider: () => localTuning),
+                SessionSettingsProvider: () => localTuning,
+                RemoteAccess: remoteAccess),
             Log,
             trustedDevices: trustedDevices);
         runTask = RunHostAsync(host, stop);
@@ -484,7 +485,84 @@ internal sealed partial class HostForm
                 }
                 else if (host != null) host.ForgetDevice(device.KeyId);
                 else trustedDevices.Forget(device.KeyId);
+            },
+            // インターネットモード（設計書 3.2）：端末単位の遠隔接続許可。
+            async (device, allowed, dialog) =>
+            {
+                if (serviceConnected)
+                {
+                    await SendPrivilegedServiceCommandAsync(
+                        new ServiceRequest(ServiceActions.SetRemoteAllowed, KeyId: device.KeyId, RemoteAllowed: allowed),
+                        $"{TrayIpcCli.SetRemoteAllowed} --key-id \"{device.KeyId}\" --remote-allowed {allowed.ToString().ToLowerInvariant()}",
+                        "遠隔接続の許可",
+                        owner: dialog);
+                }
+                else if (host != null) host.SetRemoteAllowed(device.KeyId, allowed);
+                else trustedDevices.SetRemoteAllowed(device.KeyId, allowed);
             });
+    }
+
+    // インターネットモード（設計書 3.3）：遠隔接続用 6桁 PIN の設定。
+    // 管理者権限が無い場合は昇格プロセス内で入力ダイアログを出す（PIN をコマンドラインに載せない）。
+    private async Task SetRemotePinAsync()
+    {
+        if (serviceConnected)
+        {
+            if (isElevatedAdmin)
+            {
+                string? pin = TrayDialogs.ShowRemotePinInput(this, "遠隔接続用 PIN の設定");
+                if (pin == null) return;
+                await SendPrivilegedServiceCommandAsync(
+                    new ServiceRequest(ServiceActions.SetRemotePin, RemotePin: pin), TrayIpcCli.SetRemotePin, "遠隔接続PINの設定");
+            }
+            else
+            {
+                await RunElevatedIpcAsync(TrayIpcCli.SetRemotePin, "遠隔接続PINの設定");
+            }
+            UpdateStatus();
+            return;
+        }
+        string? localPin = TrayDialogs.ShowRemotePinInput(this, "遠隔接続用 PIN の設定");
+        if (localPin == null) return;
+        try
+        {
+            bool saved = host != null ? host.SetRemotePin(localPin) : remoteAccess.SetPin(localPin);
+            if (saved) Log("遠隔接続用のPINを設定しました。");
+            else MessageBox.Show(this, "PINは6桁の数字で入力してください。", "遠隔接続PIN", MessageBoxButtons.OK, MessageBoxIcon.Warning);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log($"遠隔接続用PINの保存に失敗しました: {ex.Message}");
+            MessageBox.Show(this, $"遠隔接続用PINを保存できませんでした。\n{ex.Message}", "遠隔接続PIN", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        UpdateStatus();
+    }
+
+    // インターネットモード（設計書 3.3）：遠隔接続ロックの手動解除。
+    private async Task UnlockRemoteAsync()
+    {
+        if (serviceConnected)
+        {
+            await SendPrivilegedServiceCommandAsync(
+                new ServiceRequest(ServiceActions.UnlockRemote), TrayIpcCli.UnlockRemote, "遠隔接続ロックの解除");
+            UpdateStatus();
+            return;
+        }
+        try
+        {
+            if (host != null) host.UnlockRemote();
+            else
+            {
+                remoteAccess.Unlock();
+                Log("遠隔接続のロックを解除しました。");
+            }
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            Log($"遠隔接続のロック解除の保存に失敗しました: {ex.Message}");
+            MessageBox.Show(this, $"遠隔接続のロック解除を保存できませんでした。\n{ex.Message}", "遠隔接続ロック解除", MessageBoxButtons.OK, MessageBoxIcon.Error);
+        }
+        UpdateStatus();
     }
 
     private async Task ShowLogAsync()

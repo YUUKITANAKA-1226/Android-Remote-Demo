@@ -45,6 +45,11 @@ final class RemotePrefs {
     static final String KEY_HOTSPOT_SSID = "hotspot_ssid";
     static final String KEY_HOTSPOT_PASS = "hotspot_pass";
     static final String KEY_HOTSPOT_WPA3 = "hotspot_wpa3";
+    // インターネットモード（設計書 4.）：PC ごとの設定。tailscale_ip はホストの Tailscale IP。
+    static final String KEY_INTERNET_MODE = "internet_mode";
+    static final String KEY_TAILSCALE_IP = "tailscale_ip";
+    static final String KEY_ULTRA_LOW = "ultra_low";
+    static final String KEY_NO_AUDIO = "no_audio";
     static final int WIFI_MODE_NORMAL = 0;
     static final int WIFI_MODE_HOTSPOT_ONLY = 1;
     static final int WIFI_MODE_DUAL = 2;
@@ -250,6 +255,7 @@ final class RemotePrefs {
             KEY_DUAL_VIDEO_CODEC, KEY_DUAL_PREFER_OPUS, KEY_DUAL_ADAPTIVE_BITRATE,
             KEY_DUAL_AUDIO_BUFFER_MS, KEY_MONITOR, KEY_WIFI_MODE, KEY_DUAL_WIFI_LEGACY,
             KEY_HOTSPOT_SSID, KEY_HOTSPOT_PASS, KEY_HOTSPOT_WPA3,
+            KEY_INTERNET_MODE, KEY_TAILSCALE_IP, KEY_ULTRA_LOW, KEY_NO_AUDIO,
     };
 
     boolean hasPcSettings() {
@@ -337,6 +343,57 @@ final class RemotePrefs {
                 .apply();
     }
 
+    String wolMacForHost(String ip, String fingerprintId) {
+        String fp = Wire.normalizeFingerprint(fingerprintId);
+        if (!fp.isEmpty()) {
+            String byFp = WakeOnLan.normalizeMac(prefs.getString("wol_mac_fp_" + fp, ""));
+            if (!byFp.isEmpty()) return byFp;
+        }
+        if (ip != null && !ip.isEmpty() && !Wire.USB_LOOPBACK_HOST.equals(ip)) {
+            return WakeOnLan.normalizeMac(prefs.getString("wol_mac_ip_" + ip, ""));
+        }
+        return "";
+    }
+
+    void saveWolMac(String ip, String fingerprintId, String rawMac) {
+        String normalized = WakeOnLan.normalizeMac(rawMac);
+        String fp = Wire.normalizeFingerprint(fingerprintId);
+        boolean hasIp = ip != null && !ip.isEmpty() && !Wire.USB_LOOPBACK_HOST.equals(ip);
+        var editor = prefs.edit();
+        if (normalized.isEmpty()) {
+            if (!fp.isEmpty()) editor.remove("wol_mac_fp_" + fp);
+            if (hasIp) editor.remove("wol_mac_ip_" + ip);
+        } else {
+            if (!fp.isEmpty()) editor.putString("wol_mac_fp_" + fp, normalized);
+            if (hasIp) editor.putString("wol_mac_ip_" + ip, normalized);
+        }
+        editor.apply();
+    }
+
+    String hostNameForHost(String ip, String fingerprintId) {
+        String fp = Wire.normalizeFingerprint(fingerprintId);
+        if (!fp.isEmpty()) {
+            String byFp = prefs.getString("host_name_fp_" + fp, "").trim();
+            if (!byFp.isEmpty()) return byFp;
+        }
+        if (ip != null && !ip.isEmpty() && !Wire.USB_LOOPBACK_HOST.equals(ip)) {
+            return prefs.getString("host_name_ip_" + ip, "").trim();
+        }
+        return "";
+    }
+
+    void saveHostName(String ip, String fingerprintId, String hostName) {
+        if (hostName == null) return;
+        String clean = hostName.replaceAll("[\\p{Cntrl}]", "").trim();
+        if (clean.isEmpty()) return;
+        String fp = Wire.normalizeFingerprint(fingerprintId);
+        boolean hasIp = ip != null && !ip.isEmpty() && !Wire.USB_LOOPBACK_HOST.equals(ip);
+        var editor = prefs.edit();
+        if (!fp.isEmpty()) editor.putString("host_name_fp_" + fp, clean);
+        if (hasIp) editor.putString("host_name_ip_" + ip, clean);
+        editor.apply();
+    }
+
     record QualityProfile(int height, int fps, int bitrate, int videoCodec,
                           boolean preferOpus, boolean preferUdp, boolean adaptiveBitrate, int audioBufferMs) {
         QualityProfile withQuality(int height, int fps, int bitrate) {
@@ -348,6 +405,58 @@ final class RemotePrefs {
         return new QualityProfile(
                 1080, 60, 25, defaultVideoCodec(),
                 true, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
+    }
+
+    static QualityProfile mobileDataSaverProfile() {
+        return new QualityProfile(
+                720, 30, 2, defaultVideoCodec(),
+                true, true, true, StreamAudio.DEFAULT_BALANCED_MS);
+    }
+
+    static QualityProfile ultraDataSaverProfile() {
+        return new QualityProfile(
+                540, 30, 1, defaultVideoCodec(),
+                true, true, true, StreamAudio.DEFAULT_BALANCED_MS);
+    }
+
+    static QualityProfile extremeDataSaverProfile() {
+        return new QualityProfile(
+                480, 30, 1, defaultVideoCodec(),
+                true, true, true, StreamAudio.DEFAULT_BALANCED_MS);
+    }
+
+    static double estimateTotalMbps(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
+                                    boolean ultraLow, boolean noAudio) {
+        double videoMbps = (!isUsb && ultraLow) ? 0.5 : p.bitrate();
+        double audioMbps = noAudio ? 0.0 : (p.preferOpus() ? ((!isUsb && ultraLow) ? 0.048 : 0.128) : 1.536);
+        double overhead = (isUsb || !p.preferUdp()) ? 1.04
+                : (isDual && !fecSplit) ? 2.25
+                : 1.15;
+        return (videoMbps + audioMbps) * overhead;
+    }
+
+    static String formatDataUsageCompact(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
+                                         boolean ultraLow, boolean noAudio) {
+        double gbPerHour = estimateTotalMbps(p, isUsb, isDual, fecSplit, ultraLow, noAudio) * 0.45;
+        if (gbPerHour < 1.0) {
+            return String.format(java.util.Locale.US, "約 %d MB/h", Math.round(gbPerHour * 1000.0));
+        }
+        return String.format(java.util.Locale.US, "約 %.1f GB/h", gbPerHour);
+    }
+
+    static String formatDataUsageDetail(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
+                                        boolean variableHint, boolean ultraLow, boolean noAudio) {
+        double mbps = estimateTotalMbps(p, isUsb, isDual, fecSplit, ultraLow, noAudio);
+        long mbPer10Min = Math.round(mbps * 75.0);
+        double gbPerHour = mbps * 0.45;
+        String perHour = gbPerHour < 1.0
+                ? String.format(java.util.Locale.US, "約 %d MB", Math.round(gbPerHour * 1000.0))
+                : String.format(java.util.Locale.US, "約 %.1f GB", gbPerHour);
+        String modeNote = (!isUsb && ultraLow)
+                ? (noAudio ? "［極限 0.5Mbps・無音］" : "［極限 0.5Mbps＋Opus 48k］")
+                : (noAudio ? "［無音］" : "");
+        String suffix = variableHint ? "（CQP/ABR有効時は上限目安・静止画ではさらに減ります）" : "";
+        return String.format(java.util.Locale.US, "通信量目安%s：10分 約 %d MB ／ 1時間 %s%s", modeNote, mbPer10Min, perHour, suffix);
     }
 
     static QualityProfile recommendedDualProfile() {
@@ -478,6 +587,21 @@ final class RemotePrefs {
         putStringPc(editor, KEY_HOTSPOT_SSID, ssid == null ? "" : ssid.trim());
         editor.apply();
     }
+
+    // インターネットモード（設計書 4.）：PC ごとの設定。ON の場合、制御はホストの
+    // Tailscale IP に接続し、LAN 探索・ホットスポット・2回線は使わない。
+    boolean internetMode() { return getBoolPc(KEY_INTERNET_MODE, false); }
+    void setInternetMode(boolean enabled) {
+        var editor = prefs.edit();
+        putBoolPc(editor, KEY_INTERNET_MODE, enabled);
+        editor.apply();
+    }
+    String tailscaleIp() { return getStringPc(KEY_TAILSCALE_IP, ""); }
+    void setTailscaleIp(String ip) {
+        var editor = prefs.edit();
+        putStringPc(editor, KEY_TAILSCALE_IP, ip == null ? "" : ip.trim());
+        editor.apply();
+    }
     String hotspotPass() { return getStringPc(KEY_HOTSPOT_PASS, ""); }
     boolean hotspotWpa3() { return getBoolPc(KEY_HOTSPOT_WPA3, true); }
     void saveHotspotConfig(String ssid, String pass, boolean wpa3) {
@@ -485,6 +609,19 @@ final class RemotePrefs {
         putStringPc(editor, KEY_HOTSPOT_SSID, ssid == null ? "" : ssid.trim());
         putStringPc(editor, KEY_HOTSPOT_PASS, pass == null ? "" : pass);
         putBoolPc(editor, KEY_HOTSPOT_WPA3, wpa3);
+        editor.apply();
+    }
+
+    boolean ultraLow() { return getBoolPc(KEY_ULTRA_LOW, false); }
+    void setUltraLow(boolean enabled) {
+        var editor = prefs.edit();
+        putBoolPc(editor, KEY_ULTRA_LOW, enabled);
+        editor.apply();
+    }
+    boolean noAudio() { return getBoolPc(KEY_NO_AUDIO, false); }
+    void setNoAudio(boolean enabled) {
+        var editor = prefs.edit();
+        putBoolPc(editor, KEY_NO_AUDIO, enabled);
         editor.apply();
     }
 
@@ -518,32 +655,40 @@ final class RemotePrefs {
         return Wire.USB_LOOPBACK_HOST.equals(address) ? usbProfile() : profileForMode(wifiMode);
     }
 
-    private static String formatProfileLine(String label, QualityProfile p, boolean dual) {
+    private static String formatProfileLine(String label, QualityProfile p, boolean dual, boolean ultraLow, boolean noAudio) {
         String codec = StreamMedia.codecName(p.videoCodec()) + (p.videoCodec() == StreamMedia.CODEC_H264 ? "" : "優先");
-        String audioTag = p.preferOpus() ? "Opus" : "PCM";
+        String rateTag = ultraLow ? "0.5 Mbps" : (p.bitrate() + " Mbps");
+        String audioTag = noAudio ? "無音" : (p.preferOpus() ? (ultraLow ? "Opus 48k" : "Opus") : "PCM");
         String udpTag = dual ? "/UDP×2・FEC分離" : (p.preferUdp() ? "/UDP" : "");
         String abrTag = p.adaptiveBitrate() ? " ABR" : "";
-        return label + ": " + p.height() + "p / " + p.fps() + " FPS / " + p.bitrate() + " Mbps"
-                + " · " + codec + " · " + audioTag + udpTag + abrTag + " " + p.audioBufferMs() + "ms";
+        String bufTag = noAudio ? "" : (" " + p.audioBufferMs() + "ms");
+        return label + ": " + p.height() + "p / " + p.fps() + " FPS / " + rateTag
+                + " · " + codec + " · " + audioTag + udpTag + abrTag + bufTag;
     }
 
     String formatQualitySummary() {
         int mon = monitor();
         String monLabel = mon < 0 ? "" : " · モニター" + (mon + 1);
-        return formatProfileLine("USB", usbProfile(), false) + "\n"
-                + formatProfileLine("1回線", singleProfile(), false) + monLabel + "\n"
-                + formatProfileLine("2回線", dualProfile(), true);
-    }
-
-    StreamClient.Options buildStreamOptions(String ip, String sha, String code,
-                                            int wifiMode, boolean onHotspotSelf, String hotspotIp, String effectiveSsid) {
-        return buildStreamOptions(ip, sha, code, wifiMode, onHotspotSelf, hotspotIp, effectiveSsid,
-                StreamClient.PROBE_MODE_OFF, null);
+        var single = singleProfile();
+        boolean ultra = ultraLow();
+        boolean mute = noAudio();
+        return formatProfileLine("USB", usbProfile(), false, false, mute) + "\n"
+                + formatProfileLine("1回線", single, false, ultra, mute)
+                + " · " + formatDataUsageCompact(single, false, false, false, ultra, mute) + monLabel + "\n"
+                + formatProfileLine("2回線", dualProfile(), true, ultra, mute);
     }
 
     StreamClient.Options buildStreamOptions(String ip, String sha, String code,
                                             int wifiMode, boolean onHotspotSelf, String hotspotIp, String effectiveSsid,
-                                            int probeMode, QualityProfile override) {
+                                            boolean internetMode, char[] remotePin) {
+        return buildStreamOptions(ip, sha, code, wifiMode, onHotspotSelf, hotspotIp, effectiveSsid,
+                StreamClient.PROBE_MODE_OFF, null, internetMode, remotePin);
+    }
+
+    StreamClient.Options buildStreamOptions(String ip, String sha, String code,
+                                            int wifiMode, boolean onHotspotSelf, String hotspotIp, String effectiveSsid,
+                                            int probeMode, QualityProfile override,
+                                            boolean internetMode, char[] remotePin) {
         byte[] hash = sha.isEmpty() ? null : Wire.hexBytes(sha);
         boolean registered = !sha.isEmpty() && isRegistered(sha);
         String ssid = (effectiveSsid != null && !effectiveSsid.trim().isEmpty())
@@ -562,7 +707,8 @@ final class RemotePrefs {
                 profile.height(), profile.fps(), profile.bitrate(), monitor(), profile.videoCodec(),
                 profile.adaptiveBitrate(), profile.preferOpus(), profile.preferUdp(), rumble(), preferSubframes(),
                 wifiMode, onHotspotSelf, hotspotIp == null ? "" : hotspotIp.trim(),
-                ssid, hotspotPass(), hotspotWpa3(), probeMode, maxFps, maxHeight);
+                ssid, hotspotPass(), hotspotWpa3(), probeMode, maxFps, maxHeight,
+                internetMode, remotePin == null ? new char[0] : remotePin);
     }
 
     // Last probe result per host, as a compact reference for the next connection.

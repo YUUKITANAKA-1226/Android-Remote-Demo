@@ -22,6 +22,7 @@ internal sealed class HostState(Action<string> log)
     private HostApproval? pendingRequest;
     private string? streamingClient;
     private string? trustedKey;
+    private bool remoteSession;
     private string pin = "";
     private DateTimeOffset expires;
     private int attempts;
@@ -69,13 +70,14 @@ internal sealed class HostState(Action<string> log)
         }
     }
 
-    public bool TryActivateSession(TcpClient socket, string? keyId)
+    public bool TryActivateSession(TcpClient socket, string? keyId, bool remote = false)
     {
         lock (gate)
         {
             if (active != null) return false;
             active = socket;
             trustedKey = keyId;
+            remoteSession = remote;
             if (handshaking.Remove(socket, out var peer))
                 throttles.Clear(peer);
             if (pendingApprovalSocket != null && pendingApprovalSocket != socket)
@@ -172,6 +174,29 @@ internal sealed class HostState(Action<string> log)
         }
     }
 
+    // インターネットモード（設計書 3.2/3.3）：遠隔セッションだけを切断する。
+    // LAN 接続中のセッションは対象外。
+    public void DisconnectRemote(string keyId)
+    {
+        lock (gate)
+        {
+            if (remoteSession && trustedKey == keyId) active?.Dispose();
+        }
+    }
+
+    public void DisconnectRemoteSessions()
+    {
+        lock (gate)
+        {
+            if (remoteSession) active?.Dispose();
+        }
+    }
+
+    public bool IsRemoteSessionActive
+    {
+        get { lock (gate) return active != null && remoteSession; }
+    }
+
     public HostStatus GetStatus(VideoListener? video, bool bluetoothListening, string? bluetoothClient, int usbDevices = 0)
     {
         lock (gate)
@@ -206,6 +231,7 @@ internal sealed class HostState(Action<string> log)
                 active = null;
                 streamingClient = null;
                 trustedKey = null;
+                remoteSession = false;
             }
             if (active == null && handshaking.Count == 0)
                 idle?.TrySetResult();

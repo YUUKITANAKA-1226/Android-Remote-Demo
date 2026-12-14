@@ -4,7 +4,7 @@ using System.Text.Json;
 
 namespace PocketFit.Hosting;
 
-public sealed record TrustedDevice(string KeyId, string Name, DateTimeOffset RegisteredAt);
+public sealed record TrustedDevice(string KeyId, string Name, DateTimeOffset RegisteredAt, bool RemoteAllowed = false);
 
 public sealed class TrustedDevices(string directory)
 {
@@ -15,6 +15,21 @@ public sealed class TrustedDevices(string directory)
     public IReadOnlyList<TrustedDevice> List() => Access(devices => devices.OrderByDescending(device => device.RegisteredAt).ToArray());
 
     internal bool Contains(string keyId) => Access(devices => devices.Any(device => device.KeyId == keyId));
+
+    internal TrustedDevice? Get(string keyId) => Access(devices => devices.FirstOrDefault(device => device.KeyId == keyId));
+
+    // インターネットモード（設計書 3.2）：端末単位の遠隔接続許可。既定は不許可。
+    // 既存の登録情報（RemoteAllowed なし）も未設定＝不許可として読み込む。
+    // トレイ（別アセンブリ）から呼ぶため public にする。
+    public bool SetRemoteAllowed(string keyId, bool allowed) => Access(devices =>
+    {
+        int index = devices.FindIndex(device => device.KeyId == keyId);
+        if (index < 0) return false;
+        if (devices[index].RemoteAllowed == allowed) return true;
+        devices[index] = devices[index] with { RemoteAllowed = allowed };
+        Save(devices);
+        return true;
+    });
 
     internal void Register(string keyId, string name) => Access(devices =>
     {

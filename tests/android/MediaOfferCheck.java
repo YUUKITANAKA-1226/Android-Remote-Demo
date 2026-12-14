@@ -15,8 +15,9 @@ public final class MediaOfferCheck {
     public static void main(String[] args) throws Exception {
         var options = new StreamClient.Options("", "", null, "", false, 1080, 60, 25,
                 -1, StreamMedia.CODEC_AV1, true, true, true, true, true,
-                RemotePrefs.WIFI_MODE_FEC_SPLIT, false, "", "", "", false, StreamClient.PROBE_MODE_OFF, 0, 0);
-        var attempts = new MediaOffer.Attempts(options, true, true, true, true, true, true);
+                RemotePrefs.WIFI_MODE_FEC_SPLIT, false, "", "", "", false, StreamClient.PROBE_MODE_OFF, 0, 0,
+                false, new char[0]);
+        var attempts = new MediaOffer.Attempts(options, true, true, true, true, true, true, false, false);
         var legacy = attempts.offer(true);
         if (!legacy.hello(options).equals(new MediaOffer.Hello("1080\n60\n25", false))
                 || legacy.parseReady(BASE, false).videoCodec() != StreamMedia.CODEC_H264)
@@ -28,12 +29,17 @@ public final class MediaOfferCheck {
         if (!offer.hello(options).equals(new MediaOffer.Hello(expected, true)))
             throw new AssertionError("HELLO feature order");
         String ready = BASE + "\n2\n1\nav1\nabr+opus+opus5";
-        var parsed = offer.parseReady(ready + "\nbtaddr=02:00:00:00:00:01", false);
+        var parsed = offer.parseReady(ready + "\nbtaddr=02:00:00:00:00:01\nwolmac=02:11:22:33:44:AA", false);
         if (!parsed.opus5() || !parsed.adaptive() || parsed.activeMonitor() != 1
-                || !"02:00:00:00:00:01".equals(parsed.bluetoothAddress()))
+                || !"02:00:00:00:00:01".equals(parsed.bluetoothAddress())
+                || !"02:11:22:33:44:AA".equals(parsed.wolMacAddress()))
             throw new AssertionError("READY fields");
-        if (offer.parseReady(ready + "\nbtaddr=invalid", false).bluetoothAddress() != null)
-            throw new AssertionError("invalid optional Bluetooth address");
+        if (offer.parseReady(ready + "\nbtaddr=invalid\nwolmac=invalid", false).bluetoothAddress() != null
+                || offer.parseReady(ready + "\nbtaddr=invalid\nwolmac=invalid", false).wolMacAddress() != null)
+            throw new AssertionError("invalid optional Bluetooth/WoL address");
+        var wolOnly = offer.parseReady(ready + "\nwolmac=02-11-22-33-44-aa", false);
+        if (wolOnly.bluetoothAddress() != null || !"02:11:22:33:44:AA".equals(wolOnly.wolMacAddress()))
+            throw new AssertionError("wolmac without btaddr");
         String udp = "+altudp=192.168.1.1+fecsplit+udp=47990:0123456789abcdef:"
                 + "+AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
         if (!offer.parseReady(ready + udp, false).fecSplit()) throw new AssertionError("UDP key");

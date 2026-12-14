@@ -18,6 +18,9 @@ public static class FirewallSetup
     public const string HotspotDiscoveryRuleName = "Pocket Fit Remote - Discovery (Mobile Hotspot)";
     public const string HotspotMediaUdpRuleName = "Pocket Fit Remote - Media UDP (Mobile Hotspot)";
 
+    public const string TailscaleStreamingRuleName = "Pocket Fit Remote - Streaming (Tailscale)";
+    public const string TailscaleMediaUdpRuleName = "Pocket Fit Remote - Media UDP (Tailscale)";
+
     private static readonly (string Name, string Protocol, int Port)[] Rules =
     [
         (StreamingRuleName, "TCP", HostNetwork.StreamingPort),
@@ -30,6 +33,14 @@ public static class FirewallSetup
         (HotspotStreamingRuleName, "TCP", HostNetwork.StreamingPort, false),
         (HotspotDiscoveryRuleName, "UDP", 47991, true),
         (HotspotMediaUdpRuleName, "UDP", UdpMediaSession.Port, false)
+    ];
+
+    // インターネットモード（設計書 3.）：Tailscale 経路では制御 (47990) とメディア UDP (47992) のみ許可し、
+    // LAN 探索 (47991) は開けない。
+    private static readonly (string Name, string Protocol, int Port)[] TailscaleRules =
+    [
+        (TailscaleStreamingRuleName, "TCP", HostNetwork.StreamingPort),
+        (TailscaleMediaUdpRuleName, "UDP", UdpMediaSession.Port)
     ];
 
     public static void EnsurePrivateLanRules(string executablePath, Action<string> log)
@@ -165,6 +176,31 @@ public static class FirewallSetup
         }
     }
 
+    public static void EnsureTailscaleRules(string executablePath, IPAddress tailscaleAddress, Action<string> log)
+    {
+        string fullExe = Path.GetFullPath(executablePath);
+        RemoveTailscaleRules(log);
+        foreach (var (name, protocol, port) in TailscaleRules)
+        {
+            RunNetsh([
+                "advfirewall", "firewall", "add", "rule",
+                $"name={name}",
+                "dir=in", "action=allow", $"protocol={protocol}", $"localport={port}",
+                $"localip={tailscaleAddress}", "remoteip=100.64.0.0/10",
+                $"program={fullExe}", "enable=yes"
+            ], throwOnError: true, log);
+        }
+        log($"Windows Firewall Tailscale rules configured ({tailscaleAddress}, remote 100.64.0.0/10).");
+    }
+
+    public static void RemoveTailscaleRules(Action<string> log)
+    {
+        foreach (var (name, _, _) in TailscaleRules)
+        {
+            RunNetsh(["advfirewall", "firewall", "delete", "rule", $"name={name}"], throwOnError: false, log);
+        }
+    }
+
     private static void RemovePrivateLanRules(Action<string> log)
     {
         foreach (var (name, _, _) in Rules)
@@ -177,6 +213,7 @@ public static class FirewallSetup
     {
         RemovePrivateLanRules(log);
         RemoveHotspotRules(log);
+        RemoveTailscaleRules(log);
     }
 
     private static void RunNetsh(string[] arguments, bool throwOnError, Action<string> log)
