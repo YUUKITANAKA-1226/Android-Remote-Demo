@@ -26,7 +26,7 @@ final class HostDiscovery {
 
     record FoundHost(String name, String address, int port, String fingerprintId,
                      boolean hotspotActive, boolean onHotspotSelf, String hotspotIp, String hotspotSsid,
-                     boolean supportsV2) { }
+                     boolean supportsV2, List<String> monitorNames) { }
 
     static void scanAsync(Consumer<List<FoundHost>> callback) {
         new Thread(() -> callback.accept(scan()), "PocketFit discover").start();
@@ -122,6 +122,7 @@ final class HostDiscovery {
         boolean onHotspotSelf = false;
         String hotspotIp = "";
         String hotspotSsid = "";
+        List<String> monitorNames = Collections.emptyList();
         if (v2) {
             String hs = fields[5].trim();
             if (hs.startsWith("self:")) {
@@ -140,7 +141,12 @@ final class HostDiscovery {
                     hotspotSsid = candidateSsid;
                 }
             }
+            for (int i = 6; i < fields.length; i++) {
+                if (fields[i].startsWith("monitors=")) {
+                    monitorNames = MediaOffer.parseMonitorList(fields[i].substring("monitors=".length()));
+                }
+            }
         }
-        return new FoundHost(name, address, port, sha, hotspotActive, onHotspotSelf, hotspotIp, hotspotSsid, v2);
+        return new FoundHost(name, address, port, sha, hotspotActive, onHotspotSelf, hotspotIp, hotspotSsid, v2, monitorNames);
     }
 }

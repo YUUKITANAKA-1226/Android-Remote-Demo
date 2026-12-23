@@ -306,12 +306,13 @@ class DesktopCapture {
     CursorRenderer cursor;
     UINT desktopWidth = 0, desktopHeight = 0;
     bool hasDesktop = false;
+    bool drawCursor = true;
     bool pointerVisible = false;
     POINT pointerPos{ 0, 0 };
 
     void composeOutput() {
         context->CopyResource(composedTexture.Get(), desktopTexture.Get());
-        if (pointerVisible) {
+        if (drawCursor && pointerVisible) {
             cursor.draw(context.Get(), desktopSrv.Get(), composedRtv.Get(), desktopWidth, desktopHeight, pointerPos);
         }
         if (processor) {
@@ -327,7 +328,7 @@ public:
     ComPtr<ID3D11Texture2D> texture;
     NV_ENC_BUFFER_FORMAT format = NV_ENC_BUFFER_FORMAT_ARGB;
 
-    DesktopCapture(int adapterIndex, int outputIndex, int width, int height, int fps) {
+    DesktopCapture(int adapterIndex, int outputIndex, int width, int height, int fps, bool drawCursor = true) : drawCursor(drawCursor) {
         ComPtr<IDXGIFactory1> factory;
         check(CreateDXGIFactory1(IID_PPV_ARGS(&factory)), "CreateDXGIFactory1");
         ComPtr<IDXGIAdapter1> adapter;
@@ -911,17 +912,29 @@ public:
 #ifndef BITRATE_PROBE
 int main(int argc, char** argv) {
     try {
-        const bool rateTest = argc > 7 && std::strcmp(argv[argc - 1], "--rate-test") == 0;
-        if (rateTest) --argc;
-        const bool eventCapture = argc > 7 && std::strcmp(argv[argc - 1], "--event-capture") == 0;
-        if (eventCapture) --argc;
+        bool rateTest = false;
+        bool eventCapture = false;
+        bool hideCursor = false;
         int gopFrames = -1;
-        if (argc > 8 && std::strcmp(argv[argc - 2], "--gop-frames") == 0) {
-            gopFrames = argument(argv[argc - 1], 1, 10000);
-            argc -= 2;
+        while (argc > 7) {
+            if (std::strcmp(argv[argc - 1], "--rate-test") == 0) {
+                rateTest = true;
+                --argc;
+            } else if (std::strcmp(argv[argc - 1], "--event-capture") == 0) {
+                eventCapture = true;
+                --argc;
+            } else if (std::strcmp(argv[argc - 1], "--hide-cursor") == 0) {
+                hideCursor = true;
+                --argc;
+            } else if (argc > 8 && std::strcmp(argv[argc - 2], "--gop-frames") == 0) {
+                gopFrames = argument(argv[argc - 1], 1, 10000);
+                argc -= 2;
+            } else {
+                break;
+            }
         }
         if (argc < 7 || argc > 9)
-            throw std::runtime_error("Expected: adapter output width height fps Mbps [h264|hevc|av1] [frame-limit] [--gop-frames N] [--event-capture]");
+            throw std::runtime_error("Expected: adapter output width height fps Mbps [h264|hevc|av1] [frame-limit] [--gop-frames N] [--event-capture] [--hide-cursor]");
         const int adapter = argument(argv[1], 0, 63);
         const int output = argument(argv[2], 0, 63);
         const int width = argument(argv[3], 2, 4096);
@@ -940,7 +953,7 @@ int main(int argc, char** argv) {
         }
         if ((width | height) & 1) throw std::runtime_error("Encoder dimensions must be even");
         if (_setmode(_fileno(stdout), _O_BINARY) < 0) throw std::runtime_error("Cannot configure video output");
-        DesktopCapture capture(adapter, output, width, height, fps);
+        DesktopCapture capture(adapter, output, width, height, fps, !hideCursor);
         Encoder encoder;
         encoder.open(capture, width, height, fps, bitrate, codec, gopFrames);
         std::fprintf(stderr, "NVENC %s subframe encoder ready (%dx%d, %d FPS)\n", codecLabel(codec), width, height, fps);

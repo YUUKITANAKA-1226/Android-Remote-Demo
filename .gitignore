@@ -8,3 +8,7 @@ local.properties
 /.local/
 /task/
 /.agents/skills/stream-loss-diagnosis/
+/.agents/skills/android-apk-distribution/
+/.agents/skills/pocketfit-settings-guide/
+/.agents/skills/windows-host-distribution/
+/AGENTS.md

@@ -3,6 +3,7 @@ package io.pocketfit.remote;
 import android.content.Context;
 import android.graphics.Typeface;
 import android.os.Build;
+import android.text.TextUtils;
 import android.view.Gravity;
 import android.view.View;
 import android.view.WindowInsets;
@@ -19,7 +20,8 @@ final class HomeScreenController {
     interface Callbacks {
         void onConnectWifiMode(int mode);
         void onWakeHost();
-        void onConnectUsb();
+        void onOpenOtherConnections();
+        void onOpenMonitorPicker();
         void onProbeNetwork();
         void onScanHosts();
         void onSelectDiscoveredHost(HostDiscovery.FoundHost host);
@@ -43,15 +45,13 @@ final class HomeScreenController {
     private final LinearLayout discoveredList;
     private final TextView selectedHostSummary;
     private final Button wakeHostBtn;
+    private final Button monitorBtn;
     private final TextView wifiModeState;
     private final TextView qualitySummary;
     private final TextView hidState;
     private final TextView modeState;
     private final TextView inputSample;
     private final Button modeNormalBtn;
-    private final Button modeHotspotBtn;
-    private final Button modeDualBtn;
-    private final Button modeFecSplitBtn;
     private final RadioGroup routeGroup;
     private final RadioButton rfcommOption;
     private final RadioButton hidOption;
@@ -173,25 +173,33 @@ final class HomeScreenController {
         wakeParams.topMargin = ui.dp(6);
         connCard.addView(wakeHostBtn, wakeParams);
 
+        monitorBtn = new Button(context);
+        monitorBtn.setText("配信モニター: PC設定");
+        monitorBtn.setTextSize(wide ? 12.5f : 13f);
+        monitorBtn.setAllCaps(false);
+        monitorBtn.setSingleLine(true);
+        monitorBtn.setEllipsize(TextUtils.TruncateAt.END);
+        monitorBtn.setGravity(Gravity.START | Gravity.CENTER_VERTICAL);
+        monitorBtn.setTextColor(UiKit.TEXT);
+        monitorBtn.setBackground(ui.focusableBackground(0xff223242, UiKit.ACCENT, 10));
+        monitorBtn.setPadding(ui.dp(12), ui.dp(4), ui.dp(12), ui.dp(4));
+        monitorBtn.setOnClickListener(v -> callbacks.onOpenMonitorPicker());
+        var monParams = new LinearLayout.LayoutParams(-1, ui.dp(wide ? 40 : 44));
+        monParams.topMargin = ui.dp(6);
+        connCard.addView(monitorBtn, monParams);
+
         wifiModeState = ui.label("", 11, UiKit.MUTED);
         var wmParams = new LinearLayout.LayoutParams(-1, -2);
         wmParams.topMargin = ui.dp(5);
         connCard.addView(wifiModeState, wmParams);
 
         var wifiModeRow = ui.actions(connCard);
-        modeNormalBtn = addHomeAction(wifiModeRow, "通常Wi-Fi", () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_NORMAL), true, wide);
+        modeNormalBtn = addHomeAction(wifiModeRow, "通常Wi-Fiで接続", () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_NORMAL), true, wide);
         modeNormalBtn.setId(View.generateViewId());
         modeNormalBtn.setFocusedByDefault(true);
-        modeHotspotBtn = addHomeAction(wifiModeRow, "ホットスポット", () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_HOTSPOT_ONLY), false, wide);
-
-        var dualModeRow = ui.actions(connCard);
-        modeDualBtn = addHomeAction(dualModeRow, "2回線 UDP×2",
-                () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_DUAL), false, wide);
-        modeFecSplitBtn = addHomeAction(dualModeRow, "2回線 FEC分離",
-                () -> callbacks.onConnectWifiMode(RemotePrefs.WIFI_MODE_FEC_SPLIT), false, wide);
 
         var subConnRow = ui.actions(connCard);
-        addHomeAction(subConnRow, "USB接続", callbacks::onConnectUsb, false, wide);
+        addHomeAction(subConnRow, "その他の接続", callbacks::onOpenOtherConnections, false, wide);
         addHomeAction(subConnRow, "回線診断", callbacks::onProbeNetwork, false, wide);
         addHomeAction(subConnRow, "接続詳細", callbacks::onOpenConnectionTools, false, wide);
 
@@ -367,36 +375,31 @@ final class HomeScreenController {
         }
     }
 
-    void updateWifiModeButtons(int effectiveWifiMode, boolean normalEnabled, boolean hotspotEnabled,
-                               boolean dualEnabled, String statusText, boolean accent) {
-        styleModeButton(modeNormalBtn, normalEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_NORMAL);
-        styleModeButton(modeHotspotBtn, hotspotEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY);
-        styleModeButton(modeDualBtn, dualEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_DUAL);
-        styleModeButton(modeFecSplitBtn, dualEnabled, effectiveWifiMode == RemotePrefs.WIFI_MODE_FEC_SPLIT);
+    void updateMonitorButton(String monitorLabel) {
+        String text = (monitorLabel == null || monitorLabel.isEmpty()) ? "PC設定" : monitorLabel;
+        monitorBtn.setText("配信モニター: " + text + " ▾");
+    }
+
+    void updateWifiModeButtons(boolean normalEnabled, String statusText, boolean accent) {
+        styleModeButton(modeNormalBtn, normalEnabled, true);
         wifiModeState.setText(statusText);
         wifiModeState.setTextColor(accent ? UiKit.ACCENT : UiKit.MUTED);
     }
 
-    void setWakeButtonVisible(boolean visible, String hostName) {
+    void setWakeButtonVisible(boolean visible, String hostName, boolean viaRelay) {
+        String suffix = viaRelay ? " (遠隔・中継WoL)" : " (Wake-on-LAN)";
         wakeHostBtn.setText(hostName != null && !hostName.isEmpty()
-                ? hostName + " を起こす (Wake-on-LAN)"
-                : "PCを起こす (Wake-on-LAN)");
+                ? hostName + " を起こす" + suffix
+                : "PCを起こす" + suffix);
         wakeHostBtn.setVisibility(visible ? View.VISIBLE : View.GONE);
     }
 
-    void focusPreferredConnectButton(int effectiveWifiMode) {
+    void focusPreferredConnectButton() {
         if (wakeHostBtn.getVisibility() == View.VISIBLE && wakeHostBtn.isEnabled()) {
             wakeHostBtn.requestFocus();
             return;
         }
-        Button target = switch (effectiveWifiMode) {
-            case RemotePrefs.WIFI_MODE_DUAL -> modeDualBtn;
-            case RemotePrefs.WIFI_MODE_FEC_SPLIT -> modeFecSplitBtn;
-            case RemotePrefs.WIFI_MODE_HOTSPOT_ONLY -> modeHotspotBtn;
-            default -> modeNormalBtn;
-        };
-        if (!target.isEnabled()) target = modeNormalBtn.isEnabled() ? modeNormalBtn : modeHotspotBtn;
-        if (target.isEnabled()) target.requestFocus();
+        if (modeNormalBtn.isEnabled()) modeNormalBtn.requestFocus();
     }
 
     private void styleModeButton(Button btn, boolean enabled, boolean highlight) {

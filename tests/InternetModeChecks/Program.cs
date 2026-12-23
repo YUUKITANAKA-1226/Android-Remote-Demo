@@ -415,6 +415,47 @@ await RunCheckAsync("6. LAN connections continue to work even while remote acces
     finally { Directory.Delete(dir, true); }
 });
 
+// 受け入れテスト7: 0.0.0.0 単一リスナーでの着信先アドレスによる LAN/Tailscale 動的分類とフェイルクローズ。
+await RunCheckAsync("7. Dynamic connection classification routes Tailscale/LAN safely and fails closed", () =>
+{
+    var tsLocal = IPAddress.Parse("100.78.209.106");
+    var tsPeer = IPAddress.Parse("100.100.20.30");
+    var lanLocal = IPAddress.Parse("192.168.0.42");
+    var lanPeer = IPAddress.Parse("192.168.0.100");
+    var cgnatOther = IPAddress.Parse("100.64.10.20");
+    var publicPeer = IPAddress.Parse("8.8.8.8");
+
+    // Tailscale 未稼働時: 非Tailscale CGNAT や Tailscale IP からの着信は拒否（フェイルクローズ）
+    IPAddress[] noTailscale = [];
+    Assert(HostRuntime.ClassifyAcceptedConnection(tsLocal, tsPeer, noTailscale) == null,
+        "Must reject Tailscale peer when Tailscale NIC is not active");
+    Assert(HostRuntime.ClassifyAcceptedConnection(cgnatOther, tsPeer, noTailscale) == null,
+        "Must reject CGNAT peer on non-Tailscale NIC");
+    Assert(HostRuntime.ClassifyAcceptedConnection(lanLocal, lanPeer, noTailscale) == ListenerKind.Lan,
+        "LAN peer on LAN NIC must classify as Lan");
+    Assert(HostRuntime.ClassifyAcceptedConnection(IPAddress.Loopback, IPAddress.Loopback, noTailscale) == ListenerKind.Lan,
+        "Loopback USB-C peer must classify as Lan");
+
+    // Tailscale が後から稼働した場合: Tailscale NIC 宛ての Tailscale ピアは Tailscale 経路へ分類
+    IPAddress[] withTailscale = [tsLocal];
+    Assert(HostRuntime.ClassifyAcceptedConnection(tsLocal, tsPeer, withTailscale) == ListenerKind.Tailscale,
+        "Tailscale peer on active Tailscale NIC must classify as Tailscale");
+    Assert(HostRuntime.ClassifyAcceptedConnection(tsLocal, lanPeer, withTailscale) == null,
+        "LAN peer arriving on Tailscale NIC must be rejected");
+    Assert(HostRuntime.ClassifyAcceptedConnection(lanLocal, tsPeer, withTailscale) == null,
+        "Tailscale peer arriving on LAN NIC must be rejected");
+    Assert(HostRuntime.ClassifyAcceptedConnection(cgnatOther, tsPeer, withTailscale) == null,
+        "Tailscale peer arriving on non-Tailscale CGNAT NIC must be rejected");
+    Assert(HostRuntime.ClassifyAcceptedConnection(lanLocal, publicPeer, withTailscale) == null,
+        "Public IP must be rejected on LAN NIC");
+    Assert(HostRuntime.ClassifyAcceptedConnection(tsLocal, publicPeer, withTailscale) == null,
+        "Public IP must be rejected on Tailscale NIC");
+    Assert(HostRuntime.ClassifyAcceptedConnection(lanLocal, lanPeer, withTailscale) == ListenerKind.Lan,
+        "LAN peer on LAN NIC must still classify as Lan when Tailscale is active");
+
+    return Task.CompletedTask;
+});
+
 Console.WriteLine(failures == 0 ? "ALL CHECKS PASSED" : $"{failures} CHECK(S) FAILED");
 return failures == 0 ? 0 : 1;
 

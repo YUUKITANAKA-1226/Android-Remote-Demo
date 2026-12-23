@@ -5,9 +5,12 @@ import android.content.SharedPreferences;
 
 import java.math.BigDecimal;
 import java.math.BigInteger;
+import java.util.ArrayList;
 import java.util.Collections;
 import java.util.HashMap;
 import java.util.HashSet;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 import java.util.Set;
 
@@ -33,6 +36,7 @@ final class RemotePrefs {
     static final String KEY_PREFER_OPUS = "prefer_opus";
     static final String KEY_PREFER_UDP = "prefer_udp";
     static final String KEY_PREFER_SUBFRAMES = "prefer_subframes";
+    static final String KEY_LOCAL_CURSOR = "local_cursor";
     static final String KEY_DUAL_HEIGHT = "dual_height";
     static final String KEY_DUAL_FPS = "dual_fps";
     static final String KEY_DUAL_BITRATE = "dual_bitrate";
@@ -48,6 +52,7 @@ final class RemotePrefs {
     // インターネットモード（設計書 4.）：PC ごとの設定。tailscale_ip はホストの Tailscale IP。
     static final String KEY_INTERNET_MODE = "internet_mode";
     static final String KEY_TAILSCALE_IP = "tailscale_ip";
+    private static final String KEY_WOL_RELAY_FP = "wol_relay_fp";
     static final String KEY_ULTRA_LOW = "ultra_low";
     static final String KEY_NO_AUDIO = "no_audio";
     static final int WIFI_MODE_NORMAL = 0;
@@ -394,6 +399,47 @@ final class RemotePrefs {
         editor.apply();
     }
 
+    List<String> monitorNamesForHost(String ip, String fingerprintId) {
+        String fp = Wire.normalizeFingerprint(fingerprintId);
+        if (!fp.isEmpty()) {
+            String byFp = prefs.getString("host_monitors_fp_" + fp, "");
+            if (!byFp.isEmpty()) return MediaOffer.parseMonitorList(byFp);
+        }
+        if (ip != null && !ip.isEmpty() && !Wire.USB_LOOPBACK_HOST.equals(ip)) {
+            String byIp = prefs.getString("host_monitors_ip_" + ip, "");
+            if (!byIp.isEmpty()) return MediaOffer.parseMonitorList(byIp);
+        }
+        return Collections.emptyList();
+    }
+
+    void saveMonitorNames(String ip, String fingerprintId, List<String> names) {
+        if (names == null || names.isEmpty()) return;
+        String joined = String.join("|", names);
+        if (joined.isEmpty()) return;
+        String fp = Wire.normalizeFingerprint(fingerprintId);
+        boolean hasIp = ip != null && !ip.isEmpty() && !Wire.USB_LOOPBACK_HOST.equals(ip);
+        var editor = prefs.edit();
+        if (!fp.isEmpty()) editor.putString("host_monitors_fp_" + fp, joined);
+        if (hasIp) editor.putString("host_monitors_ip_" + ip, joined);
+        editor.apply();
+    }
+
+    static String formatMonitorLabel(int index, List<String> names) {
+        if (index < 0) return "PC設定";
+        if (names != null && index < names.size()) {
+            String name = names.get(index);
+            if (name != null && !name.isEmpty()) return name;
+        }
+        return "モニター" + (index + 1);
+    }
+
+    static String formatMonitorShortName(int index, List<String> names) {
+        String full = formatMonitorLabel(index, names);
+        int sep = full.indexOf(" · ");
+        String base = sep > 0 ? full.substring(0, sep).trim() : full;
+        return base.length() > 14 ? base.substring(0, 14) + "…" : base;
+    }
+
     record QualityProfile(int height, int fps, int bitrate, int videoCodec,
                           boolean preferOpus, boolean preferUdp, boolean adaptiveBitrate, int audioBufferMs) {
         QualityProfile withQuality(int height, int fps, int bitrate) {
@@ -489,6 +535,8 @@ final class RemotePrefs {
     boolean preferOpus() { return getBoolPc(KEY_PREFER_OPUS, true); }
     boolean preferUdp() { return getBoolPc(KEY_PREFER_UDP, true); }
     boolean preferSubframes() { return prefs.getBoolean(KEY_PREFER_SUBFRAMES, false); }
+    boolean localCursor() { return prefs.getBoolean(KEY_LOCAL_CURSOR, false); }
+    void setLocalCursor(boolean enabled) { prefs.edit().putBoolean(KEY_LOCAL_CURSOR, enabled).apply(); }
 
     QualityProfile singleProfile() {
         return new QualityProfile(height(), fps(), bitrate(), videoCodec(),
@@ -530,7 +578,7 @@ final class RemotePrefs {
     }
 
     void saveQualitySettings(QualityProfile single, QualityProfile dual, QualityProfile usb,
-                             int monitor, int volume, boolean miniStats,
+                             int volume, boolean miniStats,
                              boolean preferSubframes, Map<TuningSetting, String> tuning) {
         int sAudio = StreamAudio.clampBufferMs(single.audioBufferMs());
         int dAudio = StreamAudio.clampBufferMs(dual.audioBufferMs());
@@ -552,7 +600,6 @@ final class RemotePrefs {
         putBoolPc(editor, KEY_DUAL_PREFER_OPUS, dual.preferOpus());
         putBoolPc(editor, KEY_DUAL_ADAPTIVE_BITRATE, dual.adaptiveBitrate());
         putIntPc(editor, KEY_DUAL_AUDIO_BUFFER_MS, dAudio);
-        putIntPc(editor, KEY_MONITOR, monitor);
         editor.putInt("usb_height", usb.height()).putInt("usb_fps", usb.fps())
                 .putInt("usb_bitrate", usb.bitrate()).putInt("usb_video_codec", usb.videoCodec())
                 .putBoolean("usb_opus", usb.preferOpus()).putBoolean("usb_abr", usb.adaptiveBitrate())
@@ -601,6 +648,47 @@ final class RemotePrefs {
         var editor = prefs.edit();
         putStringPc(editor, KEY_TAILSCALE_IP, ip == null ? "" : ip.trim());
         editor.apply();
+    }
+
+    String tailscaleIpForFingerprint(String fingerprintId) {
+        String fp = Wire.normalizeFingerprint(fingerprintId);
+        if (fp.isEmpty() || !isRegistered(fp)) return "";
+        String suffix = "_" + fp.substring(0, Math.min(16, fp.length()));
+        return prefs.getString(KEY_TAILSCALE_IP + suffix, "").trim();
+    }
+
+    String wolRelayFingerprint() { return Wire.normalizeFingerprint(prefs.getString(KEY_WOL_RELAY_FP, "")); }
+    void setWolRelayFingerprint(String fingerprintId) {
+        prefs.edit().putString(KEY_WOL_RELAY_FP, Wire.normalizeFingerprint(fingerprintId)).apply();
+    }
+
+    record RelayCandidate(String fingerprintId, String label, String tailscaleIp) { }
+
+    List<RelayCandidate> wolRelayCandidates(String excludeFingerprint) {
+        String excluded = Wire.normalizeFingerprint(excludeFingerprint);
+        var byFp = new LinkedHashMap<String, RelayCandidate>();
+        for (String ip : savedHosts()) {
+            String fp = fingerprintForHost(ip);
+            if (fp.isEmpty() || fp.equals(excluded) || !isRegistered(fp) || byFp.containsKey(fp)) continue;
+            String tsIp = tailscaleIpForFingerprint(fp);
+            if (!Wire.validIp(tsIp)) continue;
+            String name = hostNameForHost(ip, fp);
+            String label = name.isEmpty() ? tsIp : name + " (" + tsIp + ")";
+            byFp.put(fp, new RelayCandidate(fp, label, tsIp));
+        }
+        return new ArrayList<>(byFp.values());
+    }
+
+    RelayCandidate resolveWolRelay(String excludeFingerprint) {
+        var candidates = wolRelayCandidates(excludeFingerprint);
+        if (candidates.isEmpty()) return null;
+        String configured = wolRelayFingerprint();
+        if (!configured.isEmpty()) {
+            for (var c : candidates) {
+                if (c.fingerprintId().equals(configured)) return c;
+            }
+        }
+        return candidates.size() == 1 ? candidates.get(0) : null;
     }
     String hotspotPass() { return getStringPc(KEY_HOTSPOT_PASS, ""); }
     boolean hotspotWpa3() { return getBoolPc(KEY_HOTSPOT_WPA3, true); }
@@ -667,14 +755,12 @@ final class RemotePrefs {
     }
 
     String formatQualitySummary() {
-        int mon = monitor();
-        String monLabel = mon < 0 ? "" : " · モニター" + (mon + 1);
         var single = singleProfile();
         boolean ultra = ultraLow();
         boolean mute = noAudio();
         return formatProfileLine("USB", usbProfile(), false, false, mute) + "\n"
                 + formatProfileLine("1回線", single, false, ultra, mute)
-                + " · " + formatDataUsageCompact(single, false, false, false, ultra, mute) + monLabel + "\n"
+                + " · " + formatDataUsageCompact(single, false, false, false, ultra, mute) + "\n"
                 + formatProfileLine("2回線", dualProfile(), true, ultra, mute);
     }
 

@@ -17,11 +17,16 @@ internal static class Wire
     // bitrateMbps(2B BE). Sent on the TCP control channel before the new
     // format's first keyframe, so the client can adapt its expectations.
     public const byte VideoFormat = 28;
+    // Issue #48: response to an authenticated Wake-on-LAN relay request.
+    public const byte WakeResult = 29;
+    // Local cursor state: visible(1B: 0/1) + x(2B BE: 0..65535) + y(2B BE: 0..65535).
+    public const byte CursorState = 30;
     public const int MaxFrame = 4 * 1024 * 1024;
 
     public static byte[] EncodeReady((int Width, int Height) size, int audioRate, int channels,
         int fps, int monitorCount, int activeMonitorIndex, VideoCodec videoCodec,
-        IReadOnlyList<string> readyFeatures, string? bluetoothAddress, string? wolMacAddress = null)
+        IReadOnlyList<string> readyFeatures, string? bluetoothAddress, string? wolMacAddress = null,
+        string? monitorList = null)
     {
         string mediaSettings = $"{size.Width}\n{size.Height}\n{audioRate}\n{channels}\n{fps}\n{monitorCount}\n{activeMonitorIndex}";
         if (videoCodec != VideoCodec.H264 || readyFeatures.Count > 0)
@@ -39,6 +44,8 @@ internal static class Wire
             // inspect fields[9] for btaddr= remain unaffected.
             if (readyFeatures.Count > 0 && wolMacAddress != null)
                 mediaSettings += $"\nwolmac={wolMacAddress}";
+            if (readyFeatures.Count > 0 && !string.IsNullOrEmpty(monitorList))
+                mediaSettings += $"\nmonitors={monitorList}";
         }
         return Encoding.UTF8.GetBytes(mediaSettings);
     }

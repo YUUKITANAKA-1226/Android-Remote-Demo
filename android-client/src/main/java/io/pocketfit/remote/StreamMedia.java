@@ -119,11 +119,13 @@ final class StreamMedia implements AutoCloseable {
         // fails, fall back to the direct display path.
         // Interpolation is independent of the upscale mode, so the renderer is
         // also needed when interpolation is on even with a direct (mode 0) upscale.
+        // Disable interpolation below 30 fps (excessive latency and blend artifacts).
+        boolean interpolate = tuning.useInterpolation() && fps >= 30;
         GlVideoRenderer renderer = null;
         Surface decoderSurface = surface;
-        if (tuning.glUpscaleMode() != GlVideoRenderer.MODE_DIRECT || tuning.useInterpolation()) {
+        if (tuning.glUpscaleMode() != GlVideoRenderer.MODE_DIRECT || interpolate) {
             try {
-                renderer = new GlVideoRenderer(surface, width, height, tuning.glUpscaleMode(), tuning.useInterpolation(), timing);
+                renderer = new GlVideoRenderer(surface, width, height, tuning.glUpscaleMode(), interpolate, timing);
                 decoderSurface = renderer.inputSurface();
             } catch (RuntimeException e) {
                 Log.w("PocketFitStream", "GL renderer failed, falling back to direct display", e);
@@ -285,9 +287,10 @@ final class StreamMedia implements AutoCloseable {
         // Interpolation is independent of the upscale mode: recreate the
         // renderer when it is on even with a direct (mode 0) upscale, or a
         // format change would silently drop interpolation mid-session.
-        if (mode != GlVideoRenderer.MODE_DIRECT || tuning.useInterpolation()) {
+        boolean interpolate = tuning.useInterpolation() && fps >= 30;
+        if (mode != GlVideoRenderer.MODE_DIRECT || interpolate) {
             try {
-                glRenderer = new GlVideoRenderer(displaySurface, newWidth, newHeight, mode, tuning.useInterpolation(), timing);
+                glRenderer = new GlVideoRenderer(displaySurface, newWidth, newHeight, mode, interpolate, timing);
                 decoderSurface = glRenderer.inputSurface();
             } catch (RuntimeException e) {
                 Log.w("PocketFitStream", "GL renderer failed on format change, falling back to direct display", e);

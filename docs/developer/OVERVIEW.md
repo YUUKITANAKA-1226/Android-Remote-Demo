@@ -14,7 +14,7 @@ KONKR Pocket Fit のような画面付きの Android コントローラーを、
 - **段階的に自動化する**: 手動設定から始め、自動検出、PIN なしの確認コード、USB-C の自動ブリッジ、ホットスポット情報の同期などを追加してきました。
 - **ゲームの互換性を優先する**: ゲーム側に入力設定を求めない方針です。XInput が必要なゲーム向けに、VIIPER による仮想 Xbox 360 を用意しています。
 - **既存のものを使い、誤魔化さない**: 純正ファームウェアの複製、認証の回避、機器識別子の偽装は行いません。外部コンポーネントはライセンスを確認し、[THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md) に記載します。
-- **ローカルネットワークが基本**: インターネットへの直接のポート公開は対象外です。LAN 外からの利用は Tailscale 経由のインターネットモードで行います（[protocol/ARCHITECTURE.md](protocol/ARCHITECTURE.md) の「8. インターネットモード」を参照）。制御系は Tailscale に閉じ込め、映像・音声もまず Tailscale P2P で流します。
+- **ローカルネットワークが基本**: インターネットへの直接のポート公開は対象外です。LAN 外からの利用は Tailscale 経由のインターネットモードで行います（[protocol/ARCHITECTURE.md](protocol/ARCHITECTURE.md) の「9. インターネットモード」を参照）。制御系は Tailscale に閉じ込め、映像・音声もまず Tailscale P2P で流します。
 
 ## 3. 全体像
 
@@ -85,11 +85,14 @@ flowchart LR
 | ホットスポット | 専用実装は作らず、2 回線（UDP×2、FEC 分離）まで含めて同じ配信方式で扱う |
 | USB | AOA は使わず、`adb reverse` による USB-C 配信（入力・振動も含む） |
 | 振動フィードバック | 対応済み（既定オフ） |
-| モニター選択 | 対応済み。配信中でも切り替えられる |
+| モニター選択 | 対応済み。Windows DisplayConfig 由来の実名・GPU・解像度一覧を Android へ共有し、ホーム画面から直接選択・配信中切替が可能 |
+| 外出先からの PC 起動（WoL 中継、#48） | 対応済み。常時起動ホストへの認証済み Tailscale 経由依頼で LAN へマジックパケットを中継送信 |
+| 仮想ディスプレイ（IDD、#49） | 見送り（署名・保守コスト大。ヘッドレス固定が必要ならダミープラグ、または任意導入の外部 IDD を既存モニター選択で利用） |
+| NVENC／AMF SDK 全面直接制御移行（#50） | 見送り（NVIDIA 直結は既存の `PocketFitNvenc.exe` で直接制御済み、その他は FFmpeg に任せるハイブリッド構成を維持） |
 
 ## 6. 範囲外・制約
 
-- インターネット越しの利用（ポート公開、リレーなど）。ただし Tailscale 経由のインターネットモードは実装済み（[protocol/ARCHITECTURE.md](protocol/ARCHITECTURE.md) の「8. インターネットモード」を参照）
+- インターネット越しの利用（ポート公開、リレーなど）。ただし Tailscale 経由のインターネットモードは実装済み（[protocol/ARCHITECTURE.md](protocol/ARCHITECTURE.md) の「9. インターネットモード」を参照）
 - 純正機器の識別子の偽装、純正ソフトウェアの流用
 - Pocket Fit のファームウェアや端末固有の機能に依存する動作は、端末ごとに確認が必要です（例: Bluetooth HID Device プロファイルの許可、`FEATURE_PartialFrame` の対応）。詳細は [video/android の設計](video/android/DESIGN.md) を参照してください。
 

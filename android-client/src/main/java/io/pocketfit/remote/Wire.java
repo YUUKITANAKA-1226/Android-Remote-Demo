@@ -20,6 +20,10 @@ final class Wire {
     // / dynamic resolution). Payload: width(2B BE) + height(2B BE) + fps(1B) +
     // bitrateMbps(2B BE). Sent before the new format's first keyframe.
     static final int VIDEO_FORMAT = 28;
+    // Issue #48: response to an authenticated Wake-on-LAN relay request.
+    static final int WAKE_RESULT = 29;
+    // Local cursor state: visible(1B: 0/1) + x(2B BE: 0..65535) + y(2B BE: 0..65535).
+    static final int CURSOR_STATE = 30;
 
     private Wire() { }
 

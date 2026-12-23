@@ -22,6 +22,7 @@ import java.security.MessageDigest;
 import java.security.cert.CertificateException;
 import java.security.cert.X509Certificate;
 import java.util.Arrays;
+import java.util.List;
 import java.util.Locale;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
@@ -90,7 +91,12 @@ final class StreamClient implements AutoCloseable {
         // Issue #46: host wired LAN MAC address from the READY response (wolmac=...).
         // Saved alongside the host so the app can send Wake-on-LAN magic packets.
         default void hostWolMacAddress(String macAddress, String fingerprintId) { }
+        default void hostMonitorNames(List<String> monitorNames, String fingerprintId) { }
         default void wifiScanActive(boolean scanning) { }
+        default void localCursorActive(boolean active) { }
+        default void cursorState(boolean visible, int x, int y) { }
+        default void localCursorPredictAbsolute(int x, int y) { }
+        default void localCursorPredictRelative(int dx, int dy) { }
         default void hotspotCredentialsSynced(String ssid, String passphrase, boolean wpa3) { }
         default void sessionSummary(String summary) { }
         void closed(String reason);
@@ -120,6 +126,7 @@ final class StreamClient implements AutoCloseable {
     private volatile IOException mediaFailure;
     private volatile boolean closed, ready;
     private volatile boolean udpInput;
+    private volatile boolean localCursorActive;
     private volatile float volume;
 
     StreamClient(Context appContext, Options options, Surface surface, float volume, int audioBufferMs, Listener listener) {
@@ -152,6 +159,7 @@ final class StreamClient implements AutoCloseable {
 
     void pointer(boolean move, int buttons, int x, int y, int wheel) {
         if (!ready()) return;
+        if (localCursorActive && move) listener.localCursorPredictAbsolute(x, y);
         // UDP input: absolute pointer (mode 0/1) goes over UDP for lower latency.
         // If the UDP send fails, fall through to the TCP control queue.
         if (udpInput) {
@@ -167,6 +175,7 @@ final class StreamClient implements AutoCloseable {
 
     void relativePointer(int buttons, int x, int y, int wheel) {
         if (!ready()) return;
+        if (localCursorActive && (x != 0 || y != 0)) listener.localCursorPredictRelative(x, y);
         synchronized (controls) {
             if (ready() && controls.relativePointer(buttons & 0x1F, x, y, wheel)) controls.notifyAll();
         }
@@ -302,8 +311,9 @@ final class StreamClient implements AutoCloseable {
             sessionPrefs.setActiveHostFingerprint(options.fingerprintId());
             boolean ultraLow = !isUsb() && sessionPrefs.ultraLow();
             boolean noAudio = sessionPrefs.noAudio();
+            boolean localCursor = sessionPrefs.localCursor();
             var attempts = new MediaOffer.Attempts(options, av1Decoder != null, hevcDecoder != null,
-                    opus, udp, dualUdp, largeVbv, ultraLow, noAudio);
+                    opus, udp, dualUdp, largeVbv, ultraLow, noAudio, localCursor);
             while (!closed) {
                 try {
                     var offer = attempts.offer(legacy);
@@ -341,6 +351,10 @@ final class StreamClient implements AutoCloseable {
             options.clearRemotePin();
             activeUdpReceiver.set(null);
             if (secondaryWifi != null) secondaryWifi.close();
+            if (localCursorActive) {
+                localCursorActive = false;
+                listener.localCursorActive(false);
+            }
             listener.rumble(0, 0);
             close();
             Log.i("PocketFitInput", "Stream " + controls.waitSummary());
@@ -465,10 +479,13 @@ final class StreamClient implements AutoCloseable {
                 // timeout would kill the session before ProbeEnd arrives.
                 ssl.setSoTimeout(options.probeMode() != PROBE_MODE_OFF ? 60_000 : 5_000);
                 ready = true;
+                localCursorActive = settings.localCursor();
                 listener.ready(settings.width(), settings.height(), certHexLower,
                         settings.monitorCount(), settings.activeMonitor(), settings.videoCodec());
+                listener.localCursorActive(localCursorActive);
                 if (settings.bluetoothAddress() != null) listener.hostBluetoothAddress(settings.bluetoothAddress());
                 if (settings.wolMacAddress() != null) listener.hostWolMacAddress(settings.wolMacAddress(), certHexLower);
+                if (!settings.monitorNames().isEmpty()) listener.hostMonitorNames(settings.monitorNames(), certHexLower);
                 sender = new Thread(() -> sendControls(out), "PocketFit controls");
                 sender.setPriority(Thread.MAX_PRIORITY - 2);
                 sender.start();
@@ -763,6 +780,13 @@ final class StreamClient implements AutoCloseable {
                     case RUMBLE -> {
                         if (size != 2) throw new IOException("振動データの形式が無効です");
                         listener.rumble(packetBuffer[0] & 0xFF, packetBuffer[1] & 0xFF);
+                    }
+                    case CURSOR_STATE -> {
+                        if (size != 5) throw new IOException("カーソル状態の形式が無効です");
+                        boolean visible = packetBuffer[0] != 0;
+                        int cx = ((packetBuffer[1] & 0xFF) << 8) | (packetBuffer[2] & 0xFF);
+                        int cy = ((packetBuffer[3] & 0xFF) << 8) | (packetBuffer[4] & 0xFF);
+                        listener.cursorState(visible, cx, cy);
                     }
                     case PROBE_START -> {
                         if (size != 3) throw new IOException("回線診断の開始通知が無効です");

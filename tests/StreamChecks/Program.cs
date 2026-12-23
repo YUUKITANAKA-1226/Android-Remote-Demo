@@ -9,6 +9,47 @@ static void Check(bool ok, string reason)
     if (!ok) throw new Exception(reason);
 }
 
+static void CheckAccessControls()
+{
+    var state = new HostState(_ => { });
+    Check(!state.CheckPin(""), "no PIN issued");
+    string pin = state.NewPin();
+    string wrong = (pin[0] == '0' ? "1" : "0") + pin[1..];
+    for (int i = 0; i < 5; i++)
+        Check(!state.CheckPin(wrong), "wrong PIN rejected");
+    Check(!state.CheckPin(pin), "five failures invalidate the PIN");
+    string fresh = state.NewPin();
+    Check(state.CheckPin(fresh) && !state.CheckPin(fresh), "replacement PIN works once");
+
+    var directory = Directory.CreateTempSubdirectory("PocketFitChecks-");
+    try
+    {
+        var devices = new TrustedDevices(directory.FullName);
+        Check(!devices.Contains("a"), "empty store trusts no device");
+        devices.Register("a", "Phone");
+        devices.Register("b", "Phone");
+        var reopened = new TrustedDevices(directory.FullName);
+        Check(reopened.Contains("a") && reopened.Contains("b"), "same name, distinct keys");
+        Check(reopened.Forget("a") && !reopened.Forget("a"), "forget only once");
+        Check(!devices.Contains("a") && devices.Contains("b"), "revocation persists by key");
+    }
+    finally { directory.Delete(recursive: true); }
+
+    using var first = new TcpClient();
+    using var second = new TcpClient();
+    var handle = first.Client.SafeHandle;
+    Check(state.TryBeginHandshake(first, IPAddress.Loopback) &&
+        state.TryActivateSession(first, "a"), "activate first session");
+    Check(!state.TryActivateSession(second, "b"), "active session remains exclusive");
+    state.Disconnect("b");
+    Check(!handle.IsClosed, "unrelated revocation leaves session open");
+    state.Disconnect("a");
+    Check(handle.IsClosed, "matching revocation closes session");
+    state.Release(first);
+}
+
+CheckAccessControls();
+
 static string ReadyText(VideoCodec codec, params string[] features) =>
     System.Text.Encoding.UTF8.GetString(Wire.EncodeReady((1920, 1080), 48000, 2, 60,
         2, 1, codec, features, "02:00:00:00:00:01"));
@@ -150,6 +191,50 @@ Check(!UsbAdbBridge.IsUsbCandidate("192.168.0.2:5555") &&
 const string usbSpec = "tcp:47990";
 Check(UsbAdbBridge.HasReverseTunnel("UsbFfs tcp:47990 tcp:47990", usbSpec) &&
       !UsbAdbBridge.HasReverseTunnel("host-24 tcp:47990 tcp:47990", usbSpec), "ADB reverse owner");
+
+// Issue #48: Wake-on-LAN relay parsing and magic packet validation.
+Check(WakeOnLanSender.NormalizeMac("aa-bb-cc-dd-ee-ff") == "AA:BB:CC:DD:EE:FF", "normalize hyphen MAC");
+Check(WakeOnLanSender.NormalizeMac("00:00:00:00:00:00") == "" &&
+      WakeOnLanSender.NormalizeMac("FF:FF:FF:FF:FF:FF") == "" &&
+      WakeOnLanSender.NormalizeMac("01:00:5E:00:00:01") == "", "reject zero/broadcast/multicast MAC");
+byte[] magic = WakeOnLanSender.BuildMagicPacket("02:11:22:33:44:55");
+Check(magic.Length == 102 && magic.Take(6).All(b => b == 0xFF) &&
+      magic[6] == 0x02 && magic[101] == 0x55, "magic packet layout");
+var wolHello = StreamHello.Parse(Wire.Hello,
+    System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nWOL\n02-11-22-33-44-55\nPUBKEY"));
+Check(wolHello is { Method: LoginMethod.WakeRelay, WakeTargetMac: "02:11:22:33:44:55" }, "parse valid WOL hello");
+Check(StreamHello.Parse(Wire.Hello,
+    System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nWOL\nFF:FF:FF:FF:FF:FF\nPUBKEY")) == null, "reject invalid WOL MAC");
+Console.WriteLine("Wake-on-LAN relay checks passed");
+
+// Low FPS (15 / 20 / 24): handshake parsing and AdaptiveTier floor behaviour.
+foreach (int lowFps in new[] { 15, 20, 24 })
+{
+    var lowHello = StreamHello.Parse(Wire.Hello,
+        System.Text.Encoding.UTF8.GetBytes($"PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n720\n{lowFps}\n2\n0\nh264+abr+maxfps{lowFps}"));
+    Check(lowHello is { Height: 720, Bitrate: 2 } && lowHello.Fps == lowFps && lowHello.MaxFpsOrDefault == lowFps,
+        $"parse low-FPS hello ({lowFps} fps)");
+    var lowTiers = new AdaptiveTier(720, lowFps, 720, lowFps, 2);
+    Check(lowTiers.Current == new AdaptiveTier.Tier(720, lowFps) && lowTiers.CanStep,
+        $"low-FPS tier starts at 720p{lowFps}");
+    Check(lowTiers.MoveTo(1) && lowTiers.Current == new AdaptiveTier.Tier(540, lowFps),
+        $"low-FPS resolution step stays at {lowFps} fps");
+    Check(lowTiers.MoveTo(2) && lowTiers.Current == new AdaptiveTier.Tier(480, lowFps) && lowTiers.AtFloor,
+        $"low-FPS floor is 480p{lowFps}");
+    var floorOnly = new AdaptiveTier(480, lowFps, 480, lowFps, 1);
+    Check(floorOnly.Current == new AdaptiveTier.Tier(480, lowFps) && !floorOnly.CanStep && floorOnly.AtFloor,
+        $"480p{lowFps} is a single-rung floor");
+}
+Console.WriteLine("Low-FPS (15/20/24) checks passed");
+
+// Local cursor handshake token parsing.
+var localCursorHello = StreamHello.Parse(Wire.Hello,
+    System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n720\n15\n2\n0\nh264+abr+localcursor"));
+Check(localCursorHello is { LocalCursor: true, Fps: 15 }, "parse localcursor hello");
+var defaultCursorHello = StreamHello.Parse(Wire.Hello,
+    System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n720\n60\n20\n0\nh264+abr"));
+Check(defaultCursorHello is { LocalCursor: false, Fps: 60 }, "default localcursor is false");
+Console.WriteLine("Local cursor checks passed");
 
 sealed class StalledStream : MemoryStream
 {

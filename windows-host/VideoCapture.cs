@@ -123,7 +123,7 @@ internal static class VideoCapture
     public static DesktopProcess CaptureDda(string ffmpeg, string encoder, DxgiMonitor target, bool allowZeroCopy,
         (int Width, int Height) desktop, (int Width, int Height) size, int fps, int bitrate, Action<string> log,
         string? desktopName = null, VideoCodec codec = VideoCodec.H264, int keyframeIntervalMs = 1000,
-        bool largeVbv = false, bool ultraLowBitrate = false)
+        bool largeVbv = false, bool ultraLowBitrate = false, bool drawMouse = true)
     {
         bool nativeZeroCopy = allowZeroCopy && size == desktop && encoder == "nvenc" && target.IsNvidia;
         string? gpuScaleStep = allowZeroCopy && size != desktop
@@ -139,7 +139,7 @@ internal static class VideoCapture
         // the hardware fps filter so ddagrab never bursts above the requested frame rate (e.g. 120 fps).
         int captureFps = fps == 60 ? 90 : fps;
         bool traceDownload = !allowZeroCopy && Environment.GetEnvironmentVariable("POCKETFIT_FRAME_TRACE") == "1";
-        string filterGraph = $"ddagrab=output_idx={target.OutputIndex}:framerate={captureFps}:draw_mouse=1:dup_frames=1:output_fmt=bgra,fps={fps}";
+        string filterGraph = $"ddagrab=output_idx={target.OutputIndex}:framerate={captureFps}:draw_mouse={(drawMouse ? 1 : 0)}:dup_frames=1:output_fmt=bgra,fps={fps}";
         if (gpuScaleStep != null)
         {
             filterGraph += gpuScaleStep;
@@ -186,7 +186,7 @@ internal static class VideoCapture
 
     public static DesktopProcess CaptureGdi(string ffmpeg, string encoder, (int Left, int Top, int Width, int Height) monitor,
         (int Width, int Height) size, int fps, int bitrate, Action<string> log, string? desktopName = null, VideoCodec codec = VideoCodec.H264,
-        int keyframeIntervalMs = 1000, bool largeVbv = false, bool ultraLowBitrate = false)
+        int keyframeIntervalMs = 1000, bool largeVbv = false, bool ultraLowBitrate = false, bool drawMouse = true)
     {
         string scaleStep = (size.Width == monitor.Width && size.Height == monitor.Height)
             ? ""
@@ -195,7 +195,7 @@ internal static class VideoCapture
         {
             "-nostdin", "-hide_banner", "-loglevel", "warning",
             "-fflags", "nobuffer", "-flags", "low_delay",
-            "-f", "gdigrab", "-draw_mouse", "1", "-framerate", $"{fps}",
+            "-f", "gdigrab", "-draw_mouse", drawMouse ? "1" : "0", "-framerate", $"{fps}",
             "-offset_x", $"{monitor.Left}", "-offset_y", $"{monitor.Top}",
             "-video_size", $"{monitor.Width}x{monitor.Height}", "-i", "desktop", "-an",
             // gdigrab does not cap its output rate (it produced ~380 fps at -framerate 90), so

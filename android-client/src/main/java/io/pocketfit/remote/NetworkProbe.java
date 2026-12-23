@@ -6,7 +6,7 @@ import java.util.List;
 // Pre-flight network probe: measures the actual delivery path (host -> client UDP)
 // at stepped bitrates and recommends initial streaming settings.
 final class NetworkProbe {
-    static final int[] DEFAULT_RATES_KBPS = {1000, 2000, 4000, 6000, 8000, 10000};
+    static final int[] DEFAULT_RATES_KBPS = {1000, 2000, 4000, 6000, 8000, 10000, 15000, 20000, 30000};
     static final int DEFAULT_STEP_DURATION_MS = 2000;
     static final int PACKET_BYTES = 1200;
 
@@ -100,6 +100,7 @@ final class NetworkProbe {
         int fps;
         String quality;
         if (bitrateMbps >= 15) { height = 1080; fps = 60; quality = "良好"; }
+        else if (bitrateMbps >= 10) { height = 1080; fps = 40; quality = "やや良好"; }
         else if (bitrateMbps >= 6) { height = 1080; fps = 30; quality = "普通"; }
         else if (bitrateMbps >= 4) { height = 900; fps = 30; quality = "やや不安定"; }
         else if (bitrateMbps >= 2) { height = 720; fps = 30; quality = "不安定"; }

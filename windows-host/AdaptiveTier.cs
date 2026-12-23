@@ -72,19 +72,30 @@ internal sealed class AdaptiveTier
 
     public AdaptiveTier(int sessionHeight, int sessionFps, int ceilingHeight, int ceilingFps, int sessionBitrate)
     {
-        int ceilingH = ceilingHeight is 480 or 540 or 720 or 1080 or 1440 ? ceilingHeight : sessionHeight;
-        int ceilingF = ceilingFps is 30 or 40 or 60 or 90 or 120 ? ceilingFps : sessionFps;
+        int ceilingH = PocketFit.Hosting.StreamHello.IsValidHeight(ceilingHeight) ? ceilingHeight : sessionHeight;
+        int ceilingF = PocketFit.Hosting.StreamHello.IsValidFps(ceilingFps) ? ceilingFps : sessionFps;
+        int floorFps = Math.Min(ceilingF, 30);
         var list = new List<Tier>();
-        // FPS ladder at the ceiling height.
-        foreach (int candidate in new[] { ceilingF, 60, 40, 30 })
+        // FPS ladder at the ceiling height. Sessions starting at 30+ fps never
+        // auto-step below 30 fps; sessions explicitly started at 15/20/24 fps
+        // stay at that frame rate and only adapt resolution.
+        if (ceilingF >= 30)
         {
-            if (candidate <= ceilingF && candidate >= 30 && !list.Any(t => t.Height == ceilingH && t.Fps == candidate))
-                list.Add(new Tier(ceilingH, candidate));
+            foreach (int candidate in new[] { ceilingF, 60, 40, 30 })
+            {
+                if (candidate <= ceilingF && candidate >= 30 && !list.Any(t => t.Height == ceilingH && t.Fps == candidate))
+                    list.Add(new Tier(ceilingH, candidate));
+            }
         }
-        // Resolution steps at 30 fps, below the ceiling height.
+        else
+        {
+            list.Add(new Tier(ceilingH, ceilingF));
+        }
+        // Resolution steps at floorFps (30 fps for 30+ ceilings, or the
+        // user's low FPS), below the ceiling height.
         foreach (int h in new[] { 1080, 900, 720, 540, 480 })
         {
-            if (h < ceilingH && h >= 480) list.Add(new Tier(h, 30));
+            if (h < ceilingH && h >= 480) list.Add(new Tier(h, floorFps));
         }
         tiers = [.. list];
         // Start at the session size/FPS (possibly lowered by diagnosis):

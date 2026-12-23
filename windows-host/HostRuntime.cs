@@ -154,37 +154,22 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
         await VideoCapture.CheckAvailable(options.Ffmpeg, options.Encoder);
         stop.ThrowIfCancellationRequested();
         using var certificate = LoadCertificate();
-        // インターネットモード（設計書 3.）：LAN リスナーと Tailscale リスナーを分離する。
-        // Tailscale リスナーがある場合、LAN リスナーは特定の LAN アドレスに束縛する
-        // （Any に束縛すると Tailscale 側も含んでしまい、2つ目のリスナーと衝突するため）。
-        // ListenAllLocal の場合は、モバイルホットスポット等の他ローカル IPv4 でも追加待ち受けする。
-        IPAddress? tailscaleAddress = HostNetwork.GetTailscaleAddresses().FirstOrDefault();
-        IPAddress lanAddress = options.ListenAllLocal && tailscaleAddress == null ? IPAddress.Any : address;
+        // インターネットモード（設計書 3.）：
+        // ListenAllLocal のときは 0.0.0.0 1本で待ち受け、着信ソケットの LocalEndPoint が
+        // 稼働中の Tailscale NIC かどうかで LAN / Tailscale を動的に振り分ける。
+        // これにより PC 起動後に Tailscale やモバイルホットスポットが遅れて有効化されても
+        // 再起動なしで即座に受け付けられる。特定 IP 指定時のみ専用 Tailscale リスナーを動的に管理する。
+        var listenerGate = new object();
+        bool listenersDisposed = false;
+        IReadOnlyList<IPAddress> activeTailscaleAddresses = HostNetwork.GetTailscaleAddresses();
+        IPAddress? currentTailscaleAddress = activeTailscaleAddresses.FirstOrDefault();
+
+        IPAddress lanAddress = options.ListenAllLocal ? IPAddress.Any : address;
         using var listener = new TcpListener(lanAddress, HostNetwork.StreamingPort);
         listener.Start(4);
-        var extraLanListeners = new List<TcpListener>();
-        if (options.ListenAllLocal && tailscaleAddress != null)
-        {
-            foreach (var localIp in HostNetwork.GetLocalAddresses())
-            {
-                if (IPAddress.IsLoopback(localIp) || localIp.Equals(lanAddress)) continue;
-                TcpListener? extra = null;
-                try
-                {
-                    extra = new TcpListener(localIp, HostNetwork.StreamingPort);
-                    extra.Start(4);
-                    extraLanListeners.Add(extra);
-                }
-                catch (SocketException ex)
-                {
-                    log($"Additional LAN listener ({localIp}) could not start: {ex.Message}");
-                    extra?.Dispose();
-                }
-            }
-        }
         TcpListener? loopbackListener = null;
-        // LAN リスナーが特定アドレスに束縛されている場合（Tailscale あり等）は、USB-C 用に
-        // ループバックも別途待ち受ける。Any に束縛している場合は既にループバックを含むため不要。
+        // LAN リスナーが特定アドレスに束縛されている場合は、USB-C 用にループバックも別途待ち受ける。
+        // Any に束縛している場合は既にループバックを含むため不要。
         if (!IPAddress.IsLoopback(lanAddress) && !lanAddress.Equals(IPAddress.Any))
         {
             try
@@ -198,28 +183,123 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                 loopbackListener = null;
             }
         }
+
+        var baseInfo = new VideoListener(address, HostNetwork.StreamingPort, certificate.GetCertHashString(HashAlgorithmName.SHA256), currentTailscaleAddress);
         TcpListener? tailscaleListener = null;
-        if (tailscaleAddress != null)
+
+        async Task AcceptLoop(TcpListener source, ListenerKind? fixedKind, bool dynamicTailscale = false)
         {
             try
             {
-                tailscaleListener = new TcpListener(tailscaleAddress, HostNetwork.StreamingPort);
-                tailscaleListener.Start(4);
+                while (!stop.IsCancellationRequested)
+                {
+                    var socket = await source.AcceptTcpClientAsync(stop);
+                    if (socket.Client.RemoteEndPoint is not IPEndPoint peer)
+                    {
+                        socket.Dispose();
+                        continue;
+                    }
+                    ListenerKind? resolvedKind;
+                    if (fixedKind is { } fk)
+                    {
+                        bool allowed = fk == ListenerKind.Lan
+                            ? HostNetwork.IsLocal(peer.Address)
+                            : HostNetwork.IsTailscale(peer.Address);
+                        resolvedKind = allowed ? fk : null;
+                    }
+                    else
+                    {
+                        var localAddress = (socket.Client.LocalEndPoint as IPEndPoint)?.Address;
+                        var tailscaleSnapshot = Volatile.Read(ref activeTailscaleAddresses);
+                        resolvedKind = ClassifyAcceptedConnection(localAddress, peer.Address, tailscaleSnapshot);
+                        if (resolvedKind == null && localAddress != null && HostNetwork.IsTailscale(localAddress))
+                        {
+                            // NetworkAddressChanged の反映前に Tailscale 経由で着信した場合に即時再取得する。
+                            RefreshTailscaleState();
+                            tailscaleSnapshot = Volatile.Read(ref activeTailscaleAddresses);
+                            resolvedKind = ClassifyAcceptedConnection(localAddress, peer.Address, tailscaleSnapshot);
+                        }
+                    }
+                    if (resolvedKind is not { } actualKind || !streaming.TryBeginHandshake(socket, peer.Address))
+                    {
+                        socket.Dispose();
+                        continue;
+                    }
+                    _ = Serve(socket, peer, certificate, actualKind, stop);
+                }
             }
-            catch (SocketException ex)
+            catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
+            catch (ObjectDisposedException) when (dynamicTailscale || stop.IsCancellationRequested) { }
+            catch (SocketException) when (dynamicTailscale || stop.IsCancellationRequested) { }
+        }
+
+        void RefreshTailscaleState(bool initial = false)
+        {
+            var latest = HostNetwork.GetTailscaleAddresses();
+            IPAddress? nextAddress = latest.FirstOrDefault();
+            lock (listenerGate)
             {
-                log($"Tailscale listener could not start: {ex.Message}");
+                if (listenersDisposed) return;
+                Volatile.Write(ref activeTailscaleAddresses, latest);
+
+                if (options.ListenAllLocal)
+                {
+                    if (!initial && Equals(nextAddress, currentTailscaleAddress)) return;
+                    currentTailscaleAddress = nextAddress;
+                    video = baseInfo with { TailscaleAddress = currentTailscaleAddress };
+                    if (!initial)
+                    {
+                        log(currentTailscaleAddress != null
+                            ? $"Pocket Fit Host Tailscale ready on {currentTailscaleAddress}:{HostNetwork.StreamingPort}"
+                            : "Pocket Fit Host Tailscale interface offline.");
+                    }
+                    return;
+                }
+
+                if (!initial && Equals(nextAddress, currentTailscaleAddress) && (nextAddress == null || tailscaleListener != null))
+                    return;
+
                 tailscaleListener?.Dispose();
                 tailscaleListener = null;
-                tailscaleAddress = null;
+                IPAddress? boundAddress = null;
+                if (nextAddress != null)
+                {
+                    TcpListener? created = null;
+                    try
+                    {
+                        created = new TcpListener(nextAddress, HostNetwork.StreamingPort);
+                        created.Start(4);
+                        tailscaleListener = created;
+                        boundAddress = nextAddress;
+                        _ = AcceptLoop(created, ListenerKind.Tailscale, dynamicTailscale: true);
+                    }
+                    catch (SocketException ex)
+                    {
+                        log($"Tailscale listener could not start: {ex.Message}");
+                        created?.Dispose();
+                    }
+                }
+                currentTailscaleAddress = boundAddress;
+                video = baseInfo with { TailscaleAddress = currentTailscaleAddress };
+                if (!initial)
+                {
+                    log(currentTailscaleAddress != null
+                        ? $"Pocket Fit Host listening on Tailscale {currentTailscaleAddress}:{HostNetwork.StreamingPort}"
+                        : "Pocket Fit Host Tailscale listener stopped.");
+                }
             }
         }
-        var info = new VideoListener(address, HostNetwork.StreamingPort, certificate.GetCertHashString(HashAlgorithmName.SHA256), tailscaleAddress);
-        video = info;
+
+        RefreshTailscaleState(initial: true);
+        var info = video ?? baseInfo;
         log($"Pocket Fit Host listening on {(options.ListenAllLocal ? $"all local interfaces ({address}:{HostNetwork.StreamingPort})" : listener.LocalEndpoint)} ({options.Encoder})");
-        if (tailscaleAddress != null) log($"Pocket Fit Host listening on Tailscale {tailscaleAddress}:{HostNetwork.StreamingPort}");
+        if (info.TailscaleAddress != null) log($"Pocket Fit Host listening on Tailscale {info.TailscaleAddress}:{HostNetwork.StreamingPort}");
         videoStarted?.Invoke(info);
         NewPin();
+
+        NetworkAddressChangedEventHandler onNetworkChanged = (_, _) => RefreshTailscaleState();
+        NetworkChange.NetworkAddressChanged += onNetworkChanged;
+
         using var discoveryStop = CancellationTokenSource.CreateLinkedTokenSource(stop);
         using var discovery = HostDiscovery.TryStart(info, options.ListenAllLocal, log,
             options.HotspotCredentialsProvider != null ? () => options.HotspotCredentialsProvider()?.Ssid : null);
@@ -227,36 +307,24 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
         using var adbBridge = options.EnableUsbAdb ? new UsbAdbBridge(HostNetwork.StreamingPort, log) : null;
         usbBridge = adbBridge;
         var usbTask = adbBridge?.RunAsync(discoveryStop.Token) ?? Task.CompletedTask;
-        async Task AcceptLoop(TcpListener source, ListenerKind kind)
-        {
-            while (!stop.IsCancellationRequested)
-            {
-                var socket = await source.AcceptTcpClientAsync(stop);
-                if (socket.Client.RemoteEndPoint is not IPEndPoint peer ||
-                    (kind == ListenerKind.Lan ? !HostNetwork.IsLocal(peer.Address) : !HostNetwork.IsTailscale(peer.Address)) ||
-                    !streaming.TryBeginHandshake(socket, peer.Address))
-                {
-                    socket.Dispose();
-                    continue;
-                }
-                _ = Serve(socket, peer, certificate, kind, stop);
-            }
-        }
         try
         {
             var loops = new List<Task>();
-            loops.Add(AcceptLoop(listener, ListenerKind.Lan));
-            foreach (var extra in extraLanListeners) loops.Add(AcceptLoop(extra, ListenerKind.Lan));
+            loops.Add(AcceptLoop(listener, options.ListenAllLocal ? null : ListenerKind.Lan));
             if (loopbackListener != null) loops.Add(AcceptLoop(loopbackListener, ListenerKind.Lan));
-            if (tailscaleListener != null) loops.Add(AcceptLoop(tailscaleListener, ListenerKind.Tailscale));
             await Task.WhenAll(loops);
         }
         catch (OperationCanceledException) when (stop.IsCancellationRequested) { }
         finally
         {
-            foreach (var extra in extraLanListeners) extra.Dispose();
+            NetworkChange.NetworkAddressChanged -= onNetworkChanged;
+            lock (listenerGate)
+            {
+                listenersDisposed = true;
+                tailscaleListener?.Dispose();
+                tailscaleListener = null;
+            }
             loopbackListener?.Dispose();
-            tailscaleListener?.Dispose();
             await discoveryStop.CancelAsync();
             discovery?.Dispose();
             await discoveryTask;
@@ -266,6 +334,28 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
             streaming.Disconnect();
             await streaming.WhenIdle();
         }
+    }
+
+    internal static ListenerKind? ClassifyAcceptedConnection(
+        IPAddress? localAddress,
+        IPAddress? remoteAddress,
+        IReadOnlyCollection<IPAddress> activeTailscaleAddresses)
+    {
+        if (localAddress == null || remoteAddress == null) return null;
+        IPAddress local = localAddress.IsIPv4MappedToIPv6 ? localAddress.MapToIPv4() : localAddress;
+        IPAddress remote = remoteAddress.IsIPv4MappedToIPv6 ? remoteAddress.MapToIPv4() : remoteAddress;
+        bool arrivedOnTailscale = false;
+        foreach (var ts in activeTailscaleAddresses)
+        {
+            if (local.Equals(ts))
+            {
+                arrivedOnTailscale = true;
+                break;
+            }
+        }
+        if (arrivedOnTailscale)
+            return HostNetwork.IsTailscale(remote) ? ListenerKind.Tailscale : null;
+        return HostNetwork.IsLocal(remote) ? ListenerKind.Lan : null;
     }
 
     private async Task Serve(TcpClient socket, IPEndPoint peer, X509Certificate2 certificate, ListenerKind listenerKind, CancellationToken stop)
@@ -307,12 +397,18 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                     return;
                 }
 
+                if (hello.Method == LoginMethod.WakeRelay)
+                {
+                    await HandleWakeRelayAsync(ssl, peer.Address, hello, listenerKind, handshake.Token, stop);
+                    return;
+                }
+
                 string device = $"{hello.Name} ({peer.Address})";
                 if (!await Authorize(ssl, socket, peer.Address, hello, device, listenerKind, handshake.Token, stop)) return;
 
                 VideoCodec codec = await SelectVideoCodecAsync(hello);
                 stop.ThrowIfCancellationRequested();
-                var (selectedMonitor, monitorBounds, monitorCount, activeMonitorIndex, displayMode) = ResolveMonitorAndMode(hello);
+                var (selectedMonitor, monitorBounds, monitorCount, activeMonitorIndex, monitorList, displayMode) = ResolveMonitorAndMode(hello);
                 using (displayMode)
                 {
                     var size = VideoCapture.Fit(monitorBounds.Width, monitorBounds.Height, hello.Height);
@@ -343,7 +439,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                         hello.AdaptiveBitrate, hello.PreferOpus, hello.SupportsRumble, hello.PreferSubframes,
                         hello.PreferUdpPcm, hello.PreferOpus5, hello.ProbeOnly, hello.MaxFpsOrDefault,
                         hello.MaxHeightOrDefault, hello.PreferLargeVbv, rfcomm?.LocalAddress,
-                        HostNetwork.GetWiredMacAddress(localIp), hello.UltraLowBitrate, hello.NoAudio);
+                        HostNetwork.GetWiredMacAddress(localIp), hello.UltraLowBitrate, hello.NoAudio, monitorList, hello.LocalCursor);
                     await using var stream = new RemoteSession(ssl, sessionConfig, sharedGamepad, log, udpMedia);
                     streaming.SetStreamingClient(isUsb ? $"{hello.Name} (USB-C)" : device);
                     string codecName = codec.ToDisplayName();
@@ -384,7 +480,7 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
         return VideoCodec.H264;
     }
 
-    private (DxgiMonitor? Monitor, (int Left, int Top, int Width, int Height) Bounds, int MonitorCount, int ActiveIndex, IDisposable? DisplayMode)
+    private (DxgiMonitor? Monitor, (int Left, int Top, int Width, int Height) Bounds, int MonitorCount, int ActiveIndex, string MonitorList, IDisposable? DisplayMode)
         ResolveMonitorAndMode(StreamHello hello)
     {
         var allMonitors = DxgiDisplay.EnumerateMonitors();
@@ -404,11 +500,12 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
             }
         }
         int monitorCount = Math.Max(1, allMonitors.Count);
+        string monitorList = DxgiDisplay.FormatMonitorList(allMonitors, maxUtf8Bytes: 512);
         var primary = WindowsInput.DesktopBounds();
         (int Left, int Top, int Width, int Height) monitorBounds = selectedMonitor != null
             ? (selectedMonitor.Left, selectedMonitor.Top, selectedMonitor.Width, selectedMonitor.Height)
             : (0, 0, primary.Width, primary.Height);
-        return (selectedMonitor, monitorBounds, monitorCount, activeMonitorIndex, displayMode);
+        return (selectedMonitor, monitorBounds, monitorCount, activeMonitorIndex, monitorList, displayMode);
     }
 
     private async Task HandleHotspotSyncAsync(Stream ssl, IPAddress peerAddress, StreamHello hello, CancellationToken token)
@@ -439,6 +536,69 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
         byte[] body = hello.HotspotResponse(cleanSsid, cleanPass, creds.Authentication);
         await Wire.Write(ssl, Wire.HotspotConfig, body, token);
         log($"Synced mobile hotspot credentials over TLS to registered device {hello.Name} ({peerAddress}).");
+    }
+
+    // Issue #48: authenticated Wake-on-LAN relay. Accepts requests only from
+    // registered devices (and on Tailscale, only with RemoteAllowed + PIN/token).
+    private async Task HandleWakeRelayAsync(Stream ssl, IPAddress peerAddress, StreamHello hello,
+        ListenerKind listenerKind, CancellationToken handshake, CancellationToken stop)
+    {
+        using var key = hello.ReadKey(out string keyId);
+        byte[]? challenge = key == null ? null : await StreamHello.VerifyAsync(ssl, key, handshake);
+        if (challenge == null)
+        {
+            streaming.RecordAuthFailure(peerAddress);
+            await WriteErrorAsync(ssl, "端末の鍵を確認できませんでした。", handshake);
+            return;
+        }
+        bool trusted;
+        bool remoteNotAllowed = false;
+        lock (trustGate)
+        {
+            var device = devices.Get(keyId);
+            trusted = device != null;
+            if (trusted && listenerKind == ListenerKind.Tailscale && device!.RemoteAllowed != true)
+            {
+                trusted = false;
+                remoteNotAllowed = true;
+            }
+        }
+        if (remoteNotAllowed)
+        {
+            await WriteErrorAsync(ssl, RemoteNotAllowedMessage, handshake);
+            return;
+        }
+        if (!trusted)
+        {
+            await Wire.Write(ssl, Wire.PairingRequired, [], handshake);
+            return;
+        }
+        CancellationToken opStop = stop.CanBeCanceled ? stop : handshake;
+        if (listenerKind == ListenerKind.Tailscale)
+        {
+            if (!await AuthenticateRemotePinAsync(ssl, keyId, hello.Name, peerAddress, opStop))
+                return;
+            string? rejectReason = CheckRemoteAccessStillAllowed(keyId);
+            if (rejectReason != null)
+            {
+                using var postPin = CancellationTokenSource.CreateLinkedTokenSource(opStop);
+                postPin.CancelAfter(TimeSpan.FromSeconds(2));
+                await WriteErrorAsync(ssl, rejectReason, postPin.Token);
+                return;
+            }
+        }
+        using var sendTimeout = CancellationTokenSource.CreateLinkedTokenSource(opStop);
+        sendTimeout.CancelAfter(TimeSpan.FromSeconds(5));
+        try
+        {
+            int sent = await WakeOnLanSender.SendBurstAsync(hello.WakeTargetMac, token: sendTimeout.Token);
+            await Wire.Write(ssl, Wire.WakeResult, "OK"u8.ToArray(), sendTimeout.Token);
+            log($"Wake-on-LAN relay: sent {sent} magic packets for {hello.WakeTargetMac} (requested by {hello.Name} / {peerAddress}).");
+        }
+        catch (Exception ex) when (ex is IOException or ArgumentException)
+        {
+            await WriteErrorAsync(ssl, $"マジックパケットを送信できませんでした: {ex.Message}", sendTimeout.Token);
+        }
     }
 
     private static Task WriteErrorAsync(Stream ssl, string message, CancellationToken token) =>

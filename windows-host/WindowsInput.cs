@@ -59,6 +59,21 @@ internal sealed class WindowsInput : IDisposable
     public static (int Left, int Top, int Width, int Height) VirtualDesktopBounds() =>
         (GetSystemMetrics(76), GetSystemMetrics(77), GetSystemMetrics(78), GetSystemMetrics(79));
 
+    public static bool TryGetCursorState(out bool visible, out int x, out int y)
+    {
+        var info = new CursorInfo { Size = Marshal.SizeOf<CursorInfo>() };
+        if (!GetCursorInfo(ref info))
+        {
+            visible = false;
+            x = y = 0;
+            return false;
+        }
+        visible = (info.Flags & CursorShowing) != 0;
+        x = info.ScreenPos.X;
+        y = info.ScreenPos.Y;
+        return true;
+    }
+
     public static string? GetInputDesktopName()
     {
         var desktop = OpenInputDesktop(0, false, 0x0001);
@@ -363,6 +378,7 @@ internal sealed class WindowsInput : IDisposable
         vk is (>= 0x21 and <= 0x28) or 0x2D or 0x2E or 0x5B or 0x5C or 0x5D or 0x6F or 0x90 or 0xA3 or 0xA5;
 
     private const uint DesktopInputAccess = 0x01FF;
+    private const uint CursorShowing = 0x00000001;
 
     private enum InputKind : byte { Pointer, Keyboard, Release }
 
@@ -405,6 +421,14 @@ internal sealed class WindowsInput : IDisposable
     [StructLayout(LayoutKind.Sequential)]
     private struct HardwareInput { public uint Msg; public ushort ParamL, ParamH; }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Point { public int X, Y; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct CursorInfo { public int Size; public uint Flags; public IntPtr Cursor; public Point ScreenPos; }
+
+    [DllImport("user32.dll")]
+    private static extern bool GetCursorInfo(ref CursorInfo info);
     [DllImport("user32.dll")]
     private static extern uint SendInput(uint count, ref Input input, int size);
     [DllImport("user32.dll")]

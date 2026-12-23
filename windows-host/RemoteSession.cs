@@ -41,7 +41,9 @@ internal sealed record RemoteSessionConfig(
     // packets when the host is offline. Null when no physical wired NIC is found.
     string? WolMacAddress = null,
     bool UltraLowBitrate = false,
-    bool NoAudio = false);
+    bool NoAudio = false,
+    string? MonitorList = null,
+    bool LocalCursor = false);
 
 internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
     SharedVirtualGamepad sharedGamepad, Action<string> log, UdpMediaSession? udpMedia = null) : IAsyncDisposable
@@ -165,6 +167,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         if (supportsRumble) readyFeatures.Add("rumble");
         // This token permits fragments. Whole H.264 pictures can still follow if capture falls back to FFmpeg.
         if (subframeExecutable != null) readyFeatures.Add("subframe");
+        if (config.LocalCursor) readyFeatures.Add("localcursor");
         if (udpMedia?.AltHostIp != null) readyFeatures.Add($"altudp={udpMedia.AltHostIp}");
         if (udpMedia?.FecSplit == true) readyFeatures.Add("fecsplit");
         if (udpMedia != null) readyFeatures.Add("udpinput");
@@ -181,7 +184,8 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             ? (0, 0)
             : audio.Start(packet => SendAudioOrControl(Wire.Audio, packet));
         var payload = Wire.EncodeReady(size, audioRate, channels, config.Fps, monitorCount,
-            activeMonitorIndex, videoCodec, ReadyFeatures(), config.BluetoothAddress, config.WolMacAddress);
+            activeMonitorIndex, videoCodec, ReadyFeatures(), config.BluetoothAddress, config.WolMacAddress,
+            config.MonitorList);
         await Wire.Write(stream, Wire.Ready, payload, stop.Token);
 
         if (supportsRumble) sharedGamepad.RumbleChanged += OnRumbleChanged;
@@ -196,6 +200,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             taskList.Add(WriteMedia(stop.Token));
             taskList.Add(RunVideo(stop.Token));
             taskList.Add(WatchVideoThroughput(stop.Token));
+            if (config.LocalCursor) taskList.Add(WatchCursor(stop.Token));
         }
         if (udpMedia != null)
         {
@@ -222,6 +227,40 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             }
             if (inputRouter != null) log($"Stream input: {inputRouter.TimingSummary}");
             LogSessionSummary();
+        }
+    }
+
+    private async Task WatchCursor(CancellationToken token)
+    {
+        bool? lastVisible = null;
+        ushort lastX = 0, lastY = 0;
+        while (!token.IsCancellationRequested)
+        {
+            if (WindowsInput.TryGetCursorState(out bool osVisible, out int px, out int py))
+            {
+                var bounds = monitorBounds;
+                bool inside = osVisible && bounds.Width > 0 && bounds.Height > 0 &&
+                              px >= bounds.Left && px < bounds.Left + bounds.Width &&
+                              py >= bounds.Top && py < bounds.Top + bounds.Height;
+                ushort nx = inside
+                    ? (ushort)Math.Clamp((long)(px - bounds.Left) * 65535 / Math.Max(1, bounds.Width - 1), 0, 65535)
+                    : lastX;
+                ushort ny = inside
+                    ? (ushort)Math.Clamp((long)(py - bounds.Top) * 65535 / Math.Max(1, bounds.Height - 1), 0, 65535)
+                    : lastY;
+                if (lastVisible != inside || (inside && (nx != lastX || ny != lastY)))
+                {
+                    lastVisible = inside;
+                    lastX = nx;
+                    lastY = ny;
+                    var packet = new byte[5];
+                    packet[0] = inside ? (byte)1 : (byte)0;
+                    BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(1), nx);
+                    BinaryPrimitives.WriteUInt16BigEndian(packet.AsSpan(3), ny);
+                    SendAudioOrControl(Wire.CursorState, packet);
+                }
+            }
+            await Task.Delay(16, token);
         }
     }
 
@@ -370,7 +409,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 log($"Video capture: DXGI ddagrab zero-copy ({captureTarget})");
                 if (await StreamProcess(
                     VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
-                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate),
+                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate, drawMouse: !config.LocalCursor),
                     token, firstFrameTimeoutMs: 3000)) return true;
                 if (token.IsCancellationRequested) return false;
                 log("DXGI zero-copy produced no frames; retrying ddagrab with download.");
@@ -382,7 +421,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                 log($"Video capture: DXGI ddagrab GPU scale ({filterName}, {captureTarget})");
                 if (await StreamProcess(
                     VideoCapture.CaptureDda(ffmpeg, encoder, target, true, desktop, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
-                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate),
+                        keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate, drawMouse: !config.LocalCursor),
                     token, firstFrameTimeoutMs: 2000)) return true;
                 if (token.IsCancellationRequested) return false;
                 gpuScaleDisabled = true;
@@ -393,7 +432,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             log($"Video capture: DXGI ddagrab ({captureTarget})");
             if (await StreamProcess(
                 VideoCapture.CaptureDda(ffmpeg, encoder, target, false, desktop, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
-                    keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate),
+                    keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate, drawMouse: !config.LocalCursor),
                 token, firstFrameTimeoutMs: isDefaultDesktop ? 3000 : 1800)) return true;
             if (token.IsCancellationRequested) return false;
             log($"DXGI ddagrab produced no frames on {targetDesktop}; falling back to gdigrab.");
@@ -404,7 +443,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
         log($"Video capture: gdigrab ({monitorBounds.Width}x{monitorBounds.Height} at {monitorBounds.Left},{monitorBounds.Top}, desktop {targetDesktop})");
         return await StreamProcess(
             VideoCapture.CaptureGdi(ffmpeg, encoder, monitorBounds, targetSize, targetFps, targetRate, log, explicitDesktop, videoCodec,
-                keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate),
+                keyframeIntervalMs: keyframeIntervalMs, largeVbv: largeVbv, ultraLowBitrate: config.UltraLowBitrate, drawMouse: !config.LocalCursor),
             token, firstFrameTimeoutMs: 0);
     }
 
@@ -417,6 +456,7 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
             "--gop-frames", $"{VideoCapture.GopFrames(targetFps, keyframeIntervalMs)}"];
         bool eventCapture = adaptiveRate == null && nvencEventCapture;
         if (eventCapture) arguments = [.. arguments, "--event-capture"];
+        if (config.LocalCursor) arguments = [.. arguments, "--hide-cursor"];
         int processId = 0;
         try
         {

@@ -45,6 +45,7 @@ final class PlaybackOverlayController {
     private final PadInput pad;
     private final FrameLayout container;
     private final SurfaceView picture;
+    private final LocalCursorView localCursor;
     private final TouchInput touch;
     private final FrameLayout hudHandle;
     private final LinearLayout playbackOverlay;
@@ -80,6 +81,8 @@ final class PlaybackOverlayController {
 
         picture = new SurfaceView(activity);
         container.addView(picture, new FrameLayout.LayoutParams(1, 1, Gravity.CENTER));
+        localCursor = new LocalCursorView(activity);
+        container.addView(localCursor, new FrameLayout.LayoutParams(1, 1, Gravity.CENTER));
         touch = new TouchInput(pad, picture);
         picture.setOnTouchListener(touch);
         picture.getHolder().addCallback(new SurfaceHolder.Callback() {
@@ -231,6 +234,7 @@ final class PlaybackOverlayController {
     void enterPlayback(int requestedFps, boolean maxRefreshRate, String statusText) {
         inPlayback = true;
         streamReady = false;
+        localCursor.reset();
         mouseLayer = MouseMapping.Layer.NORMAL;
         streamWidth = streamHeight = 0;
         setPreferredRefreshRate(maxRefreshRate ? maxDisplayRefreshRate(requestedFps)
@@ -273,22 +277,35 @@ final class PlaybackOverlayController {
                 : ActivityInfo.SCREEN_ORIENTATION_PORTRAIT);
     }
 
-    void markStreamReady(int width, int height, int monitorCount, int activeMonitor) {
+    void markStreamReady(int width, int height, int monitorCount, int activeMonitor, String activeMonitorShortName) {
         streamReady = true;
         streamWidth = width;
         streamHeight = height;
+        localCursor.setStreamResolution(width, height);
         fitPicture();
+        updateMonitorSwitchButton(monitorCount, activeMonitor, activeMonitorShortName);
+        showHudTemporarily(AUTO_HIDE_READY_MS);
+    }
+
+    void updateMonitorSwitchButton(int monitorCount, int activeMonitor, String activeMonitorShortName) {
         if (monitorCount > 1) {
-            switchMonitorButton.setText("画面 " + (activeMonitor + 1) + "/" + monitorCount);
+            String suffix = (activeMonitorShortName != null && !activeMonitorShortName.isEmpty())
+                    ? " · " + activeMonitorShortName : "";
+            switchMonitorButton.setText("画面 " + (activeMonitor + 1) + "/" + monitorCount + suffix);
             switchMonitorButton.setVisibility(View.VISIBLE);
         } else {
             switchMonitorButton.setVisibility(View.GONE);
         }
-        showHudTemporarily(AUTO_HIDE_READY_MS);
     }
+
+    void setLocalCursorActive(boolean active) { localCursor.setActive(active); }
+    void updateLocalCursorHost(boolean visible, int x, int y) { localCursor.applyHostState(visible, x, y); }
+    void predictLocalCursorAbsolute(int x, int y) { localCursor.predictAbsolute(x, y); }
+    void predictLocalCursorRelative(int dx, int dy) { localCursor.predictRelative(dx, dy); }
 
     void prepareMonitorSwitch(String statusText) {
         streamReady = false;
+        localCursor.reset();
         streamState.setText(statusText);
         setHudVisible(true);
     }
@@ -519,6 +536,12 @@ final class PlaybackOverlayController {
             params.width = w;
             params.height = h;
             picture.setLayoutParams(params);
+        }
+        var cursorParams = (FrameLayout.LayoutParams) localCursor.getLayoutParams();
+        if (cursorParams.width != w || cursorParams.height != h) {
+            cursorParams.width = w;
+            cursorParams.height = h;
+            localCursor.setLayoutParams(cursorParams);
         }
     }
 

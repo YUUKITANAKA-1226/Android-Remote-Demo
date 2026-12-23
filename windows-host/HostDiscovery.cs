@@ -57,9 +57,17 @@ internal sealed class HostDiscovery : IDisposable
                 if (!v1 && !v2) continue;
 
                 IPAddress replyAddress = matchSubnet ? FindMatchingLocalAddress(received.RemoteEndPoint.Address) ?? video.Address : video.Address;
-                string payload = v2
-                    ? $"PFR-HOST2\n{machine}\n{replyAddress}\n{video.Port}\n{video.Fingerprint}\n{FormatHotspotStatus(received.RemoteEndPoint.Address)}"
-                    : $"PFR-HOST1\n{machine}\n{replyAddress}\n{video.Port}\n{video.Fingerprint}";
+                string payload;
+                if (v2)
+                {
+                    payload = $"PFR-HOST2\n{machine}\n{replyAddress}\n{video.Port}\n{video.Fingerprint}\n{FormatHotspotStatus(received.RemoteEndPoint.Address)}";
+                    string monitors = DxgiDisplay.FormatMonitorList(DxgiDisplay.EnumerateMonitors(), maxUtf8Bytes: 200);
+                    if (monitors.Length > 0) payload += $"\nmonitors={monitors}";
+                }
+                else
+                {
+                    payload = $"PFR-HOST1\n{machine}\n{replyAddress}\n{video.Port}\n{video.Fingerprint}";
+                }
                 byte[] response = Encoding.UTF8.GetBytes(payload);
                 try { await udp.SendAsync(response, received.RemoteEndPoint, stop); }
                 catch (SocketException) { }

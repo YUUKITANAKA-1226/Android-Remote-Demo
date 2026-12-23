@@ -5,7 +5,7 @@ internal static class FramePacingChecks
 {
     public static async Task Run()
     {
-        foreach (int fps in new[] { 30, 60, 90, 120 })
+        foreach (int fps in new[] { 15, 20, 24, 30, 60, 90, 120 })
         {
             var pacer = new FfmpegFramePacer(fps);
             if (pacer.RemainingTicks(0) != 0) throw new Exception("First frame delayed");

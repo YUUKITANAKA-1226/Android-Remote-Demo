@@ -65,7 +65,7 @@ flowchart LR
   - NVENC サブフレーム配信中、ティアが変わらない場合は `NvencRateControl` から PID ごとの共有メモリに目標値（1〜50 Mbps）を書き込みます。ヘルパーはフレーム境界で `NvEncReconfigureEncoder` を呼び、成功時は 0、失敗時は -1 を返します。VBV は初期値を維持し、強制 IDR は要求しません。
   - 非対応・再設定失敗・応答タイムアウト（500 ms）の場合、そのセッションでは以後もキャプチャ再起動を使います。FFmpeg 経路とティア変更も再起動します。[実機比較と再現手順](../../../../tests/nvenc-rate/README.md)
 - **NVENC サブフレーム転送**: 試験設定を有効にしたセッションで、NVIDIA GPU の DXGI Desktop Duplication と NVENC のサブフレーム読み出しを使います（H.264 / HEVC / AV1 に対応）。
-  - DXGI のハードウェアカーソル情報（`COLOR` / `MASKED_COLOR` / `MONOCHROME`）を、D3D11 のピクセルシェーダーでフレームに合成します。
+  - DXGI のハードウェアカーソル情報（`COLOR` / `MASKED_COLOR` / `MONOCHROME`）を、D3D11 のピクセルシェーダーでフレームに合成します。`localcursor` 要求時は `--hide-cursor`（FFmpeg 経路は `draw_mouse=0`）で映像への焼き込みを止め、`WindowsInput.TryGetCursorState`（`GetCursorInfo`）を約 60 Hz で監視して変化時に `CursorState (30)` をクライアントへ送信します。
   - H.264 / HEVC は 4 スライス、AV1 は 1×4 タイルで圧縮し、読み出せた分から転送します。
   - イベント駆動キャプチャ（`--event-capture`）では、周期の 85% ガードの後に `AcquireNextFrame(16)` で画面の更新を待ち、描画完了からの位相ずれを抑えます。
   - 対応するヘルパー（`PocketFitNvenc.exe`）を起動できない場合や、セキュアデスクトップでは、FFmpeg のフレーム転送を使います。

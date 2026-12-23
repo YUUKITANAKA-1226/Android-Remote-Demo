@@ -4,6 +4,8 @@ import android.bluetooth.BluetoothAdapter;
 
 import java.io.IOException;
 import java.util.ArrayList;
+import java.util.Collections;
+import java.util.List;
 
 // The same offer drives HELLO serialization and READY validation. Each retry
 // builds a fresh offer after the caller has removed unsupported features.
@@ -11,7 +13,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
                   boolean requestOpus5, boolean requestUdp, boolean requestUdpPcm,
                   boolean requestDualUdp, boolean requestFecSplit, boolean requestRumble,
                   boolean requestSubframes, boolean requestLargeVbv, boolean requestUltraLow,
-                  boolean requestNoAudio) {
+                  boolean requestNoAudio, boolean requestLocalCursor) {
     enum Fallback { OPTIONAL, COMPATIBLE, FIXED_RATE, H264, EXHAUSTED }
 
     // State is local to one connection. Authentication retries reuse it;
@@ -19,11 +21,12 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
     static final class Attempts {
         private final boolean hasHevc;
         private int codec;
-        private boolean adaptive, opus, udp, dualUdp, fecSplit, rumble, subframes, largeVbv, ultraLow, noAudio;
+        private boolean adaptive, opus, udp, dualUdp, fecSplit, rumble, subframes, largeVbv, ultraLow, noAudio, localCursor;
         private boolean lowLatencyAudio = true;
 
         Attempts(StreamClient.Options options, boolean hasAv1, boolean hasHevc,
-                 boolean opus, boolean udp, boolean dualUdp, boolean largeVbv, boolean ultraLow, boolean noAudio) {
+                 boolean opus, boolean udp, boolean dualUdp, boolean largeVbv, boolean ultraLow, boolean noAudio,
+                 boolean localCursor) {
             this.hasHevc = hasHevc;
             codec = options.videoCodec() == StreamMedia.CODEC_AV1 && hasAv1 ? StreamMedia.CODEC_AV1
                     : options.videoCodec() >= StreamMedia.CODEC_HEVC && hasHevc ? StreamMedia.CODEC_HEVC
@@ -38,6 +41,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
             this.largeVbv = largeVbv;
             this.ultraLow = ultraLow;
             this.noAudio = noAudio;
+            this.localCursor = localCursor;
         }
 
         MediaOffer offer(boolean legacy) {
@@ -47,11 +51,12 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
             return new MediaOffer(legacy ? StreamMedia.CODEC_H264 : codec, adaptive && !legacy,
                     sendOpus, sendOpus && lowLatencyAudio, sendUdp, !sendOpus && !noAudio && sendUdp && lowLatencyAudio,
                     dual, dual && fecSplit, rumble && !legacy, subframes && !legacy, largeVbv && !legacy,
-                    ultraLow && !legacy, noAudio && !legacy);
+                    ultraLow && !legacy, noAudio && !legacy, localCursor && !legacy);
         }
 
         Fallback fallback() {
             if (fecSplit) fecSplit = false;
+            else if (localCursor) localCursor = false;
             else if (noAudio) noAudio = false;
             else if (ultraLow) ultraLow = false;
             else if (largeVbv) largeVbv = false;
@@ -98,6 +103,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
         if (requestLargeVbv) features.add("vbvbig");
         if (requestUltraLow) features.add("ultralow");
         if (requestNoAudio) features.add("noaudio");
+        if (requestLocalCursor) features.add("localcursor");
 
         String quality = options.height() + "\n" + options.fps() + "\n" + options.bitrate();
         if (!features.isEmpty() || options.monitor() >= 0) quality += "\n" + options.monitor();
@@ -107,9 +113,21 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
 
     record Ready(int width, int height, int audioRate, int fps, int monitorCount,
                  int activeMonitor, int videoCodec, boolean adaptive, boolean opus, boolean opus5,
-                 boolean udpPcm, boolean subframes,
+                 boolean udpPcm, boolean subframes, boolean localCursor,
                  UdpMediaReceiver.Config udpConfig, String altUdpHost, boolean fecSplit,
-                 boolean adaptiveFec, boolean udpInput, String bluetoothAddress, String wolMacAddress) {}
+                 boolean adaptiveFec, boolean udpInput, String bluetoothAddress, String wolMacAddress,
+                 List<String> monitorNames) {}
+
+    static List<String> parseMonitorList(String raw) {
+        if (raw == null || raw.isEmpty()) return Collections.emptyList();
+        var result = new ArrayList<String>();
+        for (String part : raw.split("\\|", -1)) {
+            String clean = part.replaceAll("[\\p{Cntrl}]", "").trim();
+            if (!clean.isEmpty()) result.add(clean);
+            if (result.size() >= 8) break;
+        }
+        return result.isEmpty() ? Collections.emptyList() : Collections.unmodifiableList(result);
+    }
 
     Ready parseReady(String response, boolean hasHevcDecoder) throws IOException {
         String[] fields = response.split("\n");
@@ -134,7 +152,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
             }
         }
 
-        boolean adaptive = false, opus = false, opus5 = false, udpPcm = false, rumble = false, subframes = false;
+        boolean adaptive = false, opus = false, opus5 = false, udpPcm = false, rumble = false, subframes = false, localCursor = false;
         UdpMediaReceiver.Config udpConfig = null;
         String altUdpHost = null;
         boolean fecSplit = false;
@@ -157,6 +175,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
                     else if (token.equals("udppcm")) udpPcm = true;
                     else if (token.equals("rumble")) rumble = true;
                     else if (token.equals("subframe")) subframes = true;
+                    else if (token.equals("localcursor")) localCursor = true;
                     else if (token.equals("fecsplit")) fecSplit = true;
                     else if (token.equals("adfec")) adaptiveFec = true;
                     else if (token.equals("udpinput")) udpInput = true;
@@ -176,7 +195,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
                         || (requestedCodec == StreamMedia.CODEC_AV1 && hasHevcDecoder)));
 
         if (width < 2 || width > 2560 || height < 2 || height > 1440 ||
-                (fps != 30 && fps != 40 && fps != 60 && fps != 90 && fps != 120) ||
+                !isValidFps(fps) ||
                 !codecAllowed ||
                 (adaptive && !requestAdaptive) ||
                 (opus && !requestOpus) ||
@@ -187,6 +206,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
                 (fecSplit && (!requestFecSplit || altUdpHost == null || udpConfig == null)) ||
                 (rumble && !requestRumble) ||
                 (subframes && !requestSubframes) ||
+                (localCursor && !requestLocalCursor) ||
                 !((audioRate == 0 && channels == 0) || (audioRate == 48000 && channels == 2)))
             throw new IOException("配信設定が無効です");
         int monitorCount, activeMonitor;
@@ -200,6 +220,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
         // Old hosts never send them; malformed values are ignored, never fatal.
         String bluetoothAddress = null;
         String wolMacAddress = null;
+        List<String> monitorNames = Collections.emptyList();
         for (int i = 9; i < fields.length; i++) {
             if (fields[i].startsWith("btaddr=")) {
                 String candidate = fields[i].substring("btaddr=".length());
@@ -207,10 +228,17 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
             } else if (fields[i].startsWith("wolmac=")) {
                 String candidate = WakeOnLan.normalizeMac(fields[i].substring("wolmac=".length()));
                 if (!candidate.isEmpty()) wolMacAddress = candidate;
+            } else if (fields[i].startsWith("monitors=")) {
+                monitorNames = parseMonitorList(fields[i].substring("monitors=".length()));
             }
         }
         return new Ready(width, height, audioRate, fps, monitorCount, activeMonitor,
-                videoCodec, adaptive, opus, opus5, udpPcm, subframes, udpConfig, altUdpHost, fecSplit, adaptiveFec, udpInput,
-                bluetoothAddress, wolMacAddress);
+                videoCodec, adaptive, opus, opus5, udpPcm, subframes, localCursor, udpConfig, altUdpHost, fecSplit, adaptiveFec, udpInput,
+                bluetoothAddress, wolMacAddress, monitorNames);
+    }
+
+    static boolean isValidFps(int fps) {
+        return fps == 15 || fps == 20 || fps == 24 || fps == 30
+                || fps == 40 || fps == 60 || fps == 90 || fps == 120;
     }
 }

@@ -3,13 +3,17 @@ using System.Runtime.InteropServices;
 namespace PocketFit.Hosting;
 
 public sealed record DxgiMonitor(int AdapterIndex, int OutputIndex, uint VendorId, string DeviceName,
-    int Left, int Top, int Width, int Height, bool IsPrimary)
+    int Left, int Top, int Width, int Height, bool IsPrimary, string FriendlyName = "")
 {
     public bool IsNvidia => VendorId == 0x10DE;
     public bool IsAmd => VendorId == 0x1002;
     public bool IsIntel => VendorId == 0x8086;
+    public string? GpuVendorName => IsNvidia ? "NVIDIA" : IsAmd ? "AMD" : IsIntel ? "Intel" : null;
     public string Id => $"{AdapterIndex}:{OutputIndex}";
-    public string Label => $"{DeviceName.Replace(@"\\.\", "")} · {Width}×{Height}{(IsPrimary ? "（メイン）" : "")}";
+    public string DisplayTitle => !string.IsNullOrWhiteSpace(FriendlyName) ? FriendlyName : DeviceName.Replace(@"\\.\", "");
+    public string Label => GpuVendorName is { } gpu
+        ? $"{DisplayTitle} · {gpu} · {Width}×{Height}{(IsPrimary ? "（メイン）" : "")}"
+        : $"{DisplayTitle} · {Width}×{Height}{(IsPrimary ? "（メイン）" : "")}";
 }
 
 public static class DxgiDisplay
@@ -19,6 +23,7 @@ public static class DxgiDisplay
     public static IReadOnlyList<DxgiMonitor> EnumerateMonitors()
     {
         var list = new List<DxgiMonitor>();
+        var friendlyNames = GetFriendlyNames();
         try
         {
             Guid iid = IdxgiFactory1Iid;
@@ -46,8 +51,9 @@ public static class DxgiDisplay
                                 int height = Math.Max(0, r.Bottom - r.Top);
                                 if (width < 2 || height < 2) continue;
                                 bool isPrimary = r.Left == 0 && r.Top == 0;
+                                friendlyNames.TryGetValue(desc.DeviceName, out string? friendly);
                                 list.Add(new DxgiMonitor((int)a, (int)o, vendorId, desc.DeviceName,
-                                    r.Left, r.Top, width, height, isPrimary));
+                                    r.Left, r.Top, width, height, isPrimary, friendly ?? ""));
                             }
                             finally { Marshal.Release(output); }
                         }
@@ -60,6 +66,86 @@ public static class DxgiDisplay
         catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or SEHException) { }
         return list.OrderByDescending(m => m.IsPrimary).ThenBy(m => m.AdapterIndex).ThenBy(m => m.OutputIndex).ToArray();
     }
+
+    public static string FormatMonitorList(IReadOnlyList<DxgiMonitor> monitors, int maxUtf8Bytes = 220)
+    {
+        if (monitors.Count == 0) return "";
+        var parts = new List<string>(Math.Min(monitors.Count, 8));
+        int totalBytes = 0;
+        for (int i = 0; i < monitors.Count && parts.Count < 8; i++)
+        {
+            string clean = SanitizeWireLabel(monitors[i].Label, 48);
+            if (clean.Length == 0) clean = $"モニター{i + 1}";
+            int partBytes = System.Text.Encoding.UTF8.GetByteCount(clean);
+            int sepBytes = parts.Count > 0 ? 1 : 0;
+            if (totalBytes + sepBytes + partBytes > maxUtf8Bytes) break;
+            parts.Add(clean);
+            totalBytes += sepBytes + partBytes;
+        }
+        return string.Join('|', parts);
+    }
+
+    private static string SanitizeWireLabel(string text, int maxChars)
+    {
+        if (string.IsNullOrWhiteSpace(text)) return "";
+        var chars = text.Where(c => !char.IsControl(c) && c != '|').ToArray();
+        string cleaned = new string(chars).Trim();
+        return cleaned.Length > maxChars ? cleaned[..maxChars].TrimEnd() : cleaned;
+    }
+
+    private static Dictionary<string, string> GetFriendlyNames()
+    {
+        var map = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+        try
+        {
+            const uint qdcOnlyActivePaths = 2;
+            if (GetDisplayConfigBufferSizes(qdcOnlyActivePaths, out uint pathCount, out uint modeCount) != 0 || pathCount == 0)
+                return map;
+            var paths = new DisplayConfigPathInfo[pathCount];
+            var modes = new DisplayConfigModeInfo[modeCount];
+            if (QueryDisplayConfig(qdcOnlyActivePaths, ref pathCount, paths, ref modeCount, modes, IntPtr.Zero) != 0)
+                return map;
+            for (int i = 0; i < pathCount; i++)
+            {
+                var src = new DisplayConfigSourceDeviceName
+                {
+                    Header = new DisplayConfigDeviceInfoHeader
+                    {
+                        Type = 1,
+                        Size = (uint)Marshal.SizeOf<DisplayConfigSourceDeviceName>(),
+                        AdapterId = paths[i].SourceInfo.AdapterId,
+                        Id = paths[i].SourceInfo.Id
+                    }
+                };
+                if (DisplayConfigGetDeviceInfo(ref src) != 0 || string.IsNullOrWhiteSpace(src.ViewGdiDeviceName))
+                    continue;
+                if (map.ContainsKey(src.ViewGdiDeviceName)) continue;
+
+                var tgt = new DisplayConfigTargetDeviceName
+                {
+                    Header = new DisplayConfigDeviceInfoHeader
+                    {
+                        Type = 2,
+                        Size = (uint)Marshal.SizeOf<DisplayConfigTargetDeviceName>(),
+                        AdapterId = paths[i].TargetInfo.AdapterId,
+                        Id = paths[i].TargetInfo.Id
+                    }
+                };
+                if (DisplayConfigGetDeviceInfo(ref tgt) != 0) continue;
+
+                string name = SanitizeWireLabel(tgt.MonitorFriendlyDeviceName, 32);
+                if (name.Length == 0 && IsInternalDisplay(tgt.OutputTechnology))
+                    name = "内蔵ディスプレイ";
+                if (name.Length > 0)
+                    map[src.ViewGdiDeviceName] = name;
+            }
+        }
+        catch (Exception ex) when (ex is DllNotFoundException or EntryPointNotFoundException or SEHException) { }
+        return map;
+    }
+
+    private static bool IsInternalDisplay(uint outputTechnology) =>
+        outputTechnology is 0x80000000u or 6u or 11u or 13u;
 
     public static IReadOnlyList<string> DetectAvailableEncoders()
     {
@@ -262,6 +348,63 @@ public static class DxgiDisplay
         public uint ICMMethod, ICMIntent, MediaType, DitherType, Reserved1, Reserved2, PanningWidth, PanningHeight;
     }
 
+    [StructLayout(LayoutKind.Sequential)]
+    private struct Luid { public uint LowPart; public int HighPart; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DisplayConfigPathSourceInfo { public Luid AdapterId; public uint Id, ModeInfoIdx, StatusFlags; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DisplayConfigRational { public uint Numerator, Denominator; }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DisplayConfigPathTargetInfo
+    {
+        public Luid AdapterId;
+        public uint Id, ModeInfoIdx, OutputTechnology, Rotation, Scaling;
+        public DisplayConfigRational RefreshRate;
+        public uint ScanLineOrdering;
+        public int TargetAvailable;
+        public uint StatusFlags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DisplayConfigPathInfo
+    {
+        public DisplayConfigPathSourceInfo SourceInfo;
+        public DisplayConfigPathTargetInfo TargetInfo;
+        public uint Flags;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DisplayConfigModeInfo
+    {
+        public uint InfoType, Id;
+        public Luid AdapterId;
+        [MarshalAs(UnmanagedType.ByValArray, SizeConst = 48)] public byte[] ModeInfo;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
+    private struct DisplayConfigDeviceInfoHeader { public uint Type, Size; public Luid AdapterId; public uint Id; }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DisplayConfigSourceDeviceName
+    {
+        public DisplayConfigDeviceInfoHeader Header;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 32)] public string ViewGdiDeviceName;
+    }
+
+    [StructLayout(LayoutKind.Sequential, CharSet = CharSet.Unicode)]
+    private struct DisplayConfigTargetDeviceName
+    {
+        public DisplayConfigDeviceInfoHeader Header;
+        public uint Flags, OutputTechnology;
+        public ushort EdidManufactureId, EdidProductCodeId;
+        public uint ConnectorInstance;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 64)] public string MonitorFriendlyDeviceName;
+        [MarshalAs(UnmanagedType.ByValTStr, SizeConst = 128)] public string MonitorDevicePath;
+    }
+
     [DllImport("dxgi.dll")]
     private static extern int CreateDXGIFactory1(ref Guid riid, out IntPtr ppFactory);
 
@@ -270,4 +413,17 @@ public static class DxgiDisplay
 
     [DllImport("user32.dll", CharSet = CharSet.Unicode, ExactSpelling = true)]
     private static extern int ChangeDisplaySettingsExW(string deviceName, ref DevModeW mode, IntPtr window, uint flags, IntPtr parameter);
+
+    [DllImport("user32.dll")]
+    private static extern int GetDisplayConfigBufferSizes(uint flags, out uint numPathArrayElements, out uint numModeInfoArrayElements);
+
+    [DllImport("user32.dll")]
+    private static extern int QueryDisplayConfig(uint flags, ref uint numPathArrayElements, [Out] DisplayConfigPathInfo[] pathArray,
+        ref uint numModeInfoArrayElements, [Out] DisplayConfigModeInfo[] modeInfoArray, IntPtr currentTopologyId);
+
+    [DllImport("user32.dll")]
+    private static extern int DisplayConfigGetDeviceInfo(ref DisplayConfigSourceDeviceName requestPacket);
+
+    [DllImport("user32.dll")]
+    private static extern int DisplayConfigGetDeviceInfo(ref DisplayConfigTargetDeviceName requestPacket);
 }

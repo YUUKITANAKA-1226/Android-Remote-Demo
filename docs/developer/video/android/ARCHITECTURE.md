@@ -33,13 +33,13 @@ Pocket Fit（Android）が、映像と音声を受信して再生するまでの
 - **ホットスポット接続と副回線**: `SecondaryWifiLink` が、UDP×2・2 回線 FEC 分離・ホットスポット単体（未直結時）で PC ホットスポットへのローカル接続を要求します。登録済み PC からは接続前に `StreamClient.fetchHotspotCredentials` が TLS 経由で `HSYNC2`（旧ホストは `HSYNC` へフォールバック）により SSID・パスフレーズ・認証方式を同期し、`HotspotConfig` で解釈します。副回線スキャン中は Wi-Fi 低遅延ロックを一時解放し、接続後に再取得します。
 - **USB 接続と切断時フォールバック**: USB-C（`adb reverse` TCP `127.0.0.1:47990`）では、Android 10（API 29）以降で `UsbQuickAck` が受信ごとに `TCP_QUICKACK` を設定して遅延 ACK を抑止します。USB 配信中に切断された場合は、`UsbFallback` と `MainActivity.switchToSingleWifi` が USB の TLS 証明書指紋に一致する登録済み LAN IP を探し、Wi-Fi 1 回線へ自動切替します。
 - **ホスト検出**: `HostDiscovery.java` は `PFR-DISCOVER2` を優先して送ります。V1 だけを返した相手には、ユニキャストで V2 を再確認します。
-- **PC ごとの設定と USB プロファイル**: `RemotePrefs` は、現在選択している登録済みホストの証明書フィンガープリントの先頭 16 桁を設定キーに付けます。画質プロファイルは **USB / 1 回線（Wi-Fi） / 2 回線** の 3 つに分かれ、1 回線・2 回線の画質プロファイル、モニター、Wi-Fi モード、ホットスポット情報、詳細調整の値を PC ごとに保持します（個別値がないときは従来の共通キーにフォールバックし、画質画面から個別値を削除可能）。一方、**USB プロファイル**、入力設定、音量、ミニ統計、モード表示バッジ、サブフレームの優先は端末共通（全 PC 共通）です。
+- **PC ごとの設定と USB プロファイル**: `RemotePrefs` は、現在選択している登録済みホストの証明書フィンガープリントの先頭 16 桁を設定キーに付けます。画質プロファイルは **USB / 1 回線（Wi-Fi） / 2 回線** の 3 つに分かれ、1 回線・2 回線の画質プロファイル、モニター、Wi-Fi モード、ホットスポット情報、詳細調整の値を PC ごとに保持します（個別値がないときは従来の共通キーにフォールバックし、画質画面から個別値を削除可能）。一方、**USB プロファイル**、入力設定、音量、ミニ統計、モード表示バッジ、サブフレームの優先、ローカルカーソルは端末共通（全 PC 共通）です。
 - **診断**: ライブ統計と配信ログに、デコーダーの再試行、キーフレーム要求、音声の欠番待ちのカウンターを記録します。
 
 ## 4. 主要モジュール
 
 - **配信メディア**: `StreamClient`、`StreamMedia`、`FrameTiming`、`MediaOffer`、`StreamStats`、`StreamAudio`、`AudioPacketOrder`、`NativeAudioOutput`（`aaudio_output.c`）、`UdpMediaReceiver`、`H264Subframes`、`SecondaryWifiLink`、`HotspotConfig`、`UsbQuickAck`、`UsbFallback`、`HostDiscovery`、`SessionLogStore`、`Wire`、`DeviceKeys`、`NetworkProbe`、`GlVideoRenderer`
-- **画面・UI**: `MainActivity`（ライフサイクル、配信中 Back ガード、USB→Wi-Fi 1 回線自動切替、LAN 入力フォールバック提案）、`HomeScreenController`（2 カラムのホーム画面）、`PlaybackOverlayController`（映像表示、HUD、左右端ジェスチャ除外、画面固定 / Lock Task、右上のモードバッジ、回線診断進捗バー、トースト）、`SettingsDialogs`（画質・低遅延プリセット・詳細調整・接続の詳細）、`UiKit`、`RemotePrefs`
+- **画面・UI**: `MainActivity`（ライフサイクル、配信中 Back ガード、USB→Wi-Fi 1 回線自動切替、LAN 入力フォールバック提案）、`HomeScreenController`（2 カラムのホーム画面）、`PlaybackOverlayController`（映像表示、HUD、左右端ジェスチャ除外、画面固定 / Lock Task、右上のモードバッジ、回線診断進捗バー、トースト）、`LocalCursorView`（クライアント側予測付きローカルカーソル描画）、`QualitySettingsDialog`・`QualityImpactPanel`（リアルタイム 4 ゲージ・セレクトピッカー・コントローラーフォーカス対応の画質・音声設定）、`SettingsDialogs`（詳細調整・接続の詳細）、`UiKit`、`RemotePrefs`
 
 入力まわりのモジュールは、[input/android](../../input/android/ARCHITECTURE.md) を参照してください。
 
@@ -86,7 +86,7 @@ Pocket Fit（Android）が、映像と音声を受信して再生するまでの
 
 ホーム画面の「回線診断」ボタンから、「診断して接続」または「回線診断のみ」を選びます。
 
-- **測定**: ホストの既定は 1 / 2 / 4 / 6 / 8 / 10 / 15 / 20 / 30 Mbps の 9 段階・各 2 秒（計 18 秒）で、進捗バーはホスト通知の段階数×段階時間で進みます（現行 Android 側の `NetworkProbe` は先頭 6 段階の 1〜10 Mbps までを集計します）。段階ごとのロス率・ジッターを計測し、ロス率 1% 未満を満たす最高の段階を安定帯域として、映像ビットレートは安定帯域の 67% を推奨します。
+- **測定**: ホストの既定は 1 / 2 / 4 / 6 / 8 / 10 / 15 / 20 / 30 Mbps の 9 段階・各 2 秒（計 18 秒）で、進捗バーはホスト通知の段階数×段階時間で進みます。段階ごとのロス率・ジッターを計測し、ロス率 1% 未満を満たす最高の段階を安定帯域として、映像ビットレートは安定帯域の 67% を推奨します。
 - **結果**: 回線状態・安定帯域・平均 RTT・パケットロス率・ジッター・推奨配信設定を表示し、ホスト IP ごとに保存します。「診断して接続」では、現在モードのプロファイルの解像度・FPS・ビットレートを上書きして自動的に開始します。
 - **注意**: 診断中の RTT が「-」になることがあります（ホストがプローブ処理で TCP をブロックし、PONG を返さないため）。Tailscale の P2P／DERP 判別は未実装で、結果では「不明」になります。
 

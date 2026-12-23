@@ -10,7 +10,7 @@ Windows ホストと Android クライアントの間で共通の仕様です。
 | UDP `47991` | LAN 自動検出（`PFR-DISCOVER2` / `PFR-HOST2`、旧版は末尾 `1`） | プライベート IP 制限 |
 | UDP `47992` | Wi-Fi 低遅延メディア転送（映像シャードと XOR FEC、Opus 5 ms / 10 ms または 5 ms 非圧縮 PCM 音声） | セッション鍵 AES-256-GCM、カウンターによるリプレイ保護 |
 
-`PFR-HOST2` はホスト名・IPv4・ポート・証明書指紋に加え、ホットスポット状態を返します。状態は `off`、`self:<SSID>`（ホットスポット側から探索した場合）、または `on:<IPv4>:<SSID>` です。
+`PFR-HOST2` はホスト名・IPv4・ポート・証明書指紋に加え、ホットスポット状態を返します。状態は `off`、`self:<SSID>`（ホットスポット側から探索した場合）、または `on:<IPv4>:<SSID>` です。さらに末尾の任意行として `monitors=<ラベル1>|<ラベル2>...`（接続中モニターの製品名／内蔵画面名・GPU・解像度一覧、UTF-8 上限 200B）を付与します（旧クライアントは 6 行目までしか読まないため後方互換）。
 
 USB-C 直接接続は、Windows の `UsbAdbBridge`（ワイヤレス ADB やエミュレーターを除外して 2.5 秒周期で `adb reverse --list` を検証）が `adb reverse tcp:47990 tcp:47990` を張り、全通信を TLS/TCP 47990 へ通します。Android 10（API 29）以降では `UsbQuickAck` が受信ごとに `TCP_QUICKACK` を有効化して遅延 ACK を抑止します。USB 配信中に切断された場合は、`UsbFallback` が USB の TLS 証明書指紋に一致する登録済み PC の LAN IP を探し、Wi-Fi 1 回線へ自動切替します。
 
@@ -32,7 +32,7 @@ USB-C 直接接続は、Windows の `UsbAdbBridge`（ワイヤレス ADB やエ�
 
 `windows-host/Wire.cs` と `android-client/.../Wire.java` が対応します。
 
-- `Hello (1)` / `Ready (2)` / `Error (3)` / `Video (4)` / `Audio (5)` / `Pointer (6)` / `Ping (7)` / `Pong (8)` / `Gamepad (9)` / `Challenge (10)` / `Proof (11)` / `PairingRequired (12)` / `Paired (13)` / `Keyboard (14)` / `NetworkFeedback (15)` / `VideoRate (16)` / `Rumble (17)`（2B、`[left, right]`） / `KeyframeRequest (18)`（0B） / `HotspotConfig (19)` / `PinRequired (20)` / `PinResponse (21)` / `PinOk (22)` / `SessionToken (23)`（インターネットモードの遠隔 PIN 認証。詳細は「9. インターネットモード」を参照） / `ProbeRequest (24)` / `ProbeStart (25)` / `ProbeEnd (26)` / `RetransmitRequest (27)` / `VideoFormat (28)`
+- `Hello (1)` / `Ready (2)` / `Error (3)` / `Video (4)` / `Audio (5)` / `Pointer (6)` / `Ping (7)` / `Pong (8)` / `Gamepad (9)` / `Challenge (10)` / `Proof (11)` / `PairingRequired (12)` / `Paired (13)` / `Keyboard (14)` / `NetworkFeedback (15)` / `VideoRate (16)` / `Rumble (17)`（2B、`[left, right]`） / `KeyframeRequest (18)`（0B） / `HotspotConfig (19)` / `PinRequired (20)` / `PinResponse (21)` / `PinOk (22)` / `SessionToken (23)`（インターネットモードの遠隔 PIN 認証。詳細は「9. インターネットモード」を参照） / `ProbeRequest (24)` / `ProbeStart (25)` / `ProbeEnd (26)` / `RetransmitRequest (27)` / `VideoFormat (28)` / `WakeResult (29)`（WoL 中継の応答） / `CursorState (30)`（5B、`visible(1B) + x(2B BE: 0..65535) + y(2B BE: 0..65535)`、ローカルカーソル同期）
 - 配信経路は、5B のヘッダとペイロードを単一バッファで送り、TLS レコード数を最小にします。
 
 ### 入力パケット
@@ -43,18 +43,22 @@ USB-C 直接接続は、Windows の `UsbAdbBridge`（ワイヤレス ADB やエ�
 
 ## 4. `PFR2` ハンドシェイクと `READY` 応答
 
-- **クライアント要求**（機能トークン、`+` 区切り）: `av1` / `hevc` / `h264`、`abr`、`opus`、`opus5`、`udppcm`、`udp`、`dualudp`、`fecsplit`、`subframe`、`rumble`、`probe`、`vbvbig`、`ultralow`、`noaudio`、`maxfps<N>`、`maxh<N>`（`adfec` と `udpinput` はホストが `READY` で広告する専用トークンで、クライアントからは送りません）。旧ホストが拒否した場合、`MediaOffer.Attempts.fallback` は `fecsplit` → `noaudio` → `ultralow` → `vbvbig` → `opus5`/`udppcm` → `subframe` → `dualudp` → 互換モード（`opus`/`udp`/`rumble`/`av1` を落とす）→ `abr`（固定レート）→ `hevc`（H.264）の順にフォールバックして再接続します。
+- **クライアント要求**（機能トークン、`+` 区切り）: `av1` / `hevc` / `h264`、`abr`、`opus`、`opus5`、`udppcm`、`udp`、`dualudp`、`fecsplit`、`subframe`、`rumble`、`probe`、`vbvbig`、`ultralow`、`noaudio`、`localcursor`、`maxfps<N>`、`maxh<N>`（`adfec` と `udpinput` はホストが `READY` で広告する専用トークンで、クライアントからは送りません）。旧ホストが拒否した場合、`MediaOffer.Attempts.fallback` は `fecsplit` → `localcursor` → `noaudio` → `ultralow` → `vbvbig` → `opus5`/`udppcm` → `subframe` → `dualudp` → 互換モード（`opus`/`udp`/`rumble`/`av1` を落とす）→ `abr`（固定レート）→ `hevc`（H.264）の順にフォールバックして再接続します。
   - `probe`: 事前回線診断のプローブ専用セッションを開始します（`udp` が必要）。映像キャプチャは行いません。
-  - `maxfps<N>` / `maxh<N>`: 適応ティアの上昇上限（事前診断適用前のユーザー指定 FPS／解像度）をホストへ伝えます。解像度は `480` / `540` / `720` / `1080` / `1440` を受け付けます。
+  - `maxfps<N>` / `maxh<N>`: 適応ティアの上昇上限（事前診断適用前のユーザー指定 FPS／解像度）をホストへ伝えます。FPS は `15` / `20` / `24` / `30` / `40` / `60` / `90` / `120`、解像度は `480` / `540` / `720` / `1080` / `1440` を受け付けます。
   - `vbvbig`: キーフレームのちらつき対策として、約 0.5 秒の大きな VBV（AMD AMF かつ固定レート時は CQP QP 28）をホストへ要求します。
   - `ultralow`: 極限省データモードを要求します。ホストは映像を `500 kbps`（0.5 Mbps）・キーフレーム間隔 3 秒、Opus 音声を `48 kbps` でエンコードします（`noaudio` 併用時は音声停止）。
   - `noaudio`: 無音モードを要求します。ホストは音声キャプチャ・音声パケット送信をスキップし、`READY` で `audioRate=0, channels=0` を返します（全画質・プリセットで独立して利用可能）。
+  - `localcursor`: ローカルカーソルを要求します。ホストは映像へのカーソル焼き込みを無効化し（NVENC `--hide-cursor` / FFmpeg `draw_mouse=0`）、`CursorState (30)` で表示状態と正規化座標を同期します。
   - `fecsplit`: FEC 分離（2 回線）。`udp` + `dualudp` が必要です。
 - **ホスト応答**（`READY`）:
   - 0〜6 行目: `width`, `height`, `audioRate`, `channels`, `fps`, `monitorCount`, `activeMonitor`
   - 7 行目: 確定コーデック（`av1` / `hevc` / `h264`）
-  - 8 行目: `+` 区切りの有効機能（`abr`、`opus`、`opus5`、`udppcm`、`rumble`、`subframe`、`adfec`、`fecsplit`、`udpinput`、`altudp=<ホットスポット IPv4>`、`udp=<port>:<sessionIdHex8B>:<keyBase64Url_32B>`）。`udp=` は必ず 8 行目の最後に置きます。Android は `udp=` 以降をすべて UDP 設定として読み取るため、順序を変えると鍵が壊れます。
-  - 9 行目（任意）: `btaddr=<XX:XX:XX:XX:XX:XX>`（ホストの Bluetooth アドレス。8 行目が存在し RFCOMM リスナーが稼働している場合のみ付与。旧クライアントは無視し、対応クライアントは LAN 接続時に RFCOMM へ直接接続するために使います）
+  - 8 行目: `+` 区切りの有効機能（`abr`、`opus`、`opus5`、`udppcm`、`rumble`、`subframe`、`localcursor`、`adfec`、`fecsplit`、`udpinput`、`altudp=<ホットスポット IPv4>`、`udp=<port>:<sessionIdHex8B>:<keyBase64Url_32B>`）。`udp=` は必ず 8 行目の最後に置きます。Android は `udp=` 以降をすべて UDP 設定として読み取るため、順序を変えると鍵が壊れます。
+  - 9 行目以降（任意、`key=value` 形式・順不同で旧クライアントは無視）:
+    - `btaddr=<XX:XX:XX:XX:XX:XX>`: ホストの Bluetooth アドレス（RFCOMM リスナー稼働時。LAN 接続時の RFCOMM 直接接続に使用）。
+    - `wolmac=<XX:XX:XX:XX:XX:XX>`: ホストの有線 LAN MAC アドレス（Issue #46。Wake-on-LAN 用にクライアント側で自動保存）。
+    - `monitors=<ラベル1>|<ラベル2>...`: DisplayConfig から取得したモニター名・GPU・解像度の一覧（UTF-8 上限 512B。Android のホーム画面モニター選択・画面切替表示に使用）。
 
 ### サブフレームのペイロード
 
@@ -109,7 +113,7 @@ TCP の `Video` と UDP の映像シャードは、同じペイロード形式�
 | 5 | 540p | 30 | 1～2 Mbps |
 | 6（下限） | 480p | 30 | 0.5～1 Mbps |
 
-開始時の FPS・解像度（上限）に応じて、はしごの形が変わります。上限解像度では `上限FPS → 60 → 40 → 30` の順に下がり、その後解像度を落とします。1080p60 開始なら上表どおり、1080p30 開始なら 1080p30 → 900p30 → …、720p60 開始なら 720p60 → 720p40 → 720p30 → 540p30 → 480p30、1440p60 開始なら 1440p60 → 1440p40 → 1440p30 → 1080p30 → … と続きます。下限は 480p30 です。
+開始時の FPS・解像度（上限）に応じて、はしごの形が変わります。30 fps 以上で開始した場合は上限解像度で `上限FPS → 60 → 40 → 30` の順に下がり、その後 30 fps のまま解像度を落とします（30 fps 未満へ自動降格しません）。ユーザーが明示的に 15 / 20 / 24 fps を指定した場合は、その FPS を維持したまま解像度のみを適応します。下限解像度は 480p です。
 
 - **混雑の信号**（2 秒ごとの標本で判定）: 欠けたフレームの割合（`lostPermille`、FEC・再送のあとで復元できなかったフレームの割合、1000 分率）が主信号です。10‰超（1% 超）が軽度の混雑、100‰超（10% 超）または「送信キュー詰まり＋到着 FPS が目標の 50% 未満」が深刻な混雑です。到着 FPS が目標の 80% 未満、RTT が 50 ms 以上または基準値より 30 ms 以上の増加、送信キューの詰まりも軽度混雑の信号になります。ゲーム自体の描画 FPS が低いことを混雑と誤認しないよう、ロス率・到着・RTT の判定はキャプチャ FPS が健全なとき（目標の 85% 以上）だけ有効です。
 - **下げる速さ**: 軽度は約 4 秒（2 標本連続）で 1 段階、深刻は約 2 秒（1 標本）で最大 2 段階下げます。段階を変えたあとは 4 秒のクールダウンがあります。
@@ -125,7 +129,7 @@ TCP の `Video` と UDP の映像シャードは、同じペイロード形式�
 接続前に、実際の配信経路の UDP スループット・RTT・ジッター・ロス率を測ります。
 
 - **プロトコル**: HELLO の `probe` トークンでプローブ専用セッションを開始します。ホストは READY を返しますが、映像キャプチャは行わず、入力・プローブ処理だけを動かします。`ProbeRequest (24)`（空なら既定、指定時はパケットサイズ + 段階数 + 段階時間 + 段階ごとの速度）、`ProbeStart (25)`（段階数 + 段階時間）、`ProbeEnd (26)`（0＝正常、1＝UDP 経路なし）を使います。
-- **測定**: ホストの既定段階は 1 / 2 / 4 / 6 / 8 / 10 / 15 / 20 / 30 Mbps の 9 段階・各 2 秒（計 18 秒）で、1200B パケットをペーシング送信します（現行 Android 側の `NetworkProbe` は先頭 6 段階の 1〜10 Mbps までを集計します）。ロス率 1% 未満を満たす最高の段階を安定帯域とし、映像ビットレートは安定帯域の 67% を推奨します（残りは FEC・音声・制御・VPN の余裕）。
+- **測定**: ホストの既定段階は 1 / 2 / 4 / 6 / 8 / 10 / 15 / 20 / 30 Mbps の 9 段階・各 2 秒（計 18 秒）で、1200B パケットをペーシング送信します。ロス率 1% 未満を満たす最高の段階を安定帯域とし、映像ビットレートは安定帯域の 67% を推奨します（残りは FEC・音声・制御・VPN の余裕）。
 - **接続方法**: ホーム画面の「回線診断」ダイアログから「診断して接続」または「回線診断のみ」を選びます。診断結果はホスト IP ごとに保存します。
 - **未実装**: Tailscale の P2P／DERP 判別（結果では「不明」）。診断中の RTT が「-」になることがあります（ホストがプローブ処理で TCP をブロックし、PONG を返さないため）。
 
@@ -171,6 +175,7 @@ LAN 外（旅行先など）から Tailscale 経由で接続する。制御系�
 | 新規ペアリング（Pair／ApprovePair） | 許可 | 禁止 |
 | 旧 PIN（LegacyPin）・ホットスポット同期 | 許可 | 禁止 |
 | 登録済み端末の認証 | 許可 | 許可（端末単位の遠隔接続許可が ON の端末のみ） |
+| Wake-on-LAN 中継（`WOL`） | 許可（登録済み端末のみ） | 許可（遠隔接続許可 ON ＋ PIN／セッショントークン認証済みのみ） |
 | 映像・音声配信／操作入力 | 許可 | 許可 |
 
 Tailscale リスナーは、インターフェース名または説明に `Tailscale` を含む稼働中 NIC の IPv4（100.64.0.0/10）のみに束縛する（非 Tailscale NIC の CGNAT アドレスへはフォールバックしない＝フェイルクローズ）。Tailscale がある場合、LAN リスナーは特定の LAN アドレスに束縛する（`Any` に束縛すると Tailscale 側も含んでしまうため）。UDP メディア（47992）は Tailscale 経由でも使う。
@@ -216,6 +221,15 @@ Tailscale リスナーは、インターフェース名または説明に `Tails
 - PIN 入力ダイアログを表示し、認証完了・終了時にメモリ上の平文 PIN をゼロクリアする。セッショントークンは証明書指紋を小文字正規化したキーでメモリ内にのみ保持する。
 - モバイル・外出先向けに、画質ダイアログに通信量削減プリセット（省データ 720p30/2Mbps、超節約 540p30/1Mbps、極限 480p30/0.5Mbps+Opus 48k）、独立した無音トグル（`noaudio`）、リアルタイム通信量目安（10 分あたり MB／1 時間あたり GB）、および配信中ミニ統計への累計通信量（MB/GB）表示を備える。
 - 通常スマホ向けに、配信中上部オーバーレイの横スクロール、配信開始時の自動横画面化（`SCREEN_ORIENTATION_SENSOR_LANDSCAPE`）とツールバーでの縦／横ワンタップ切替、および Edge-to-Edge・カメラカットアウト余白対応を行う。
+- ホーム画面では **通常Wi-Fiで接続** をメインとし、USB・ホットスポット・2回線接続は **その他の接続** ダイアログへ集約。配信モニター選択は画質ダイアログから外に出し、ホストから取得した実名一覧で直接選択できる。
+
+### 9.8 外出先からの Wake-on-LAN 中継（Issue #48）
+
+常時起動している別のホスト PC（例: サブ PC）を中継役として、外出先から Tailscale 経由でシャットダウン中の別 PC を起動する仕組みです。`WakeOnLanSender.cs`（Windows）と `WakeRelayClient.java`（Android）が対応します。
+
+- **プロトコル**: クライアントは中継ホストへ証明書指紋検証つきの TLS 接続を張り、ワンショットの `Hello` として `PFR2\n<端末名>\nWOL\n<対象MAC>\n<端末公開鍵>` を送ります（ゼロ／ブロードキャスト／マルチキャスト MAC は拒否）。
+- **認証**: 配信セッションを占有せず、`Challenge` / `Proof` による端末鍵認証と `TrustedDevices` の登録確認を行います。Tailscale リスナー経由の場合は、さらに端末単位の遠隔接続許可（`RemoteAllowed`）と 6 桁 PIN／セッショントークン認証（§9.4 と同一、5 回失敗ロック適用）を通過した場合のみ実行します。
+- **中継送信と待機**: ホストは自分のローカル LAN IPv4 サブネット（Tailscale・ループバックを除外）のブロードキャストアドレスおよび `255.255.255.255` へマジックパケット（102B）を UDP 9 番・7 番で 3 回送信し、`WakeResult (29)` を返します。Android 側は送信後、対象 PC の Tailscale IP のポート 47990 へ到達できるまで最大 60 秒間ポーリングし、起動を確認したらそのまま通常のインターネットモード接続へ進みます（60 秒経過またはキャンセルで停止）。
 
 ### 9.6 トレイ UI
 
