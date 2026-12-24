@@ -678,7 +678,12 @@ internal sealed class RemoteSession(Stream stream, RemoteSessionConfig config,
                         bool fragment = subframeExecutable != null && frame.Length >= 7 && frame[0] == NvencSubframe.Marker;
                         uint picture = fragment ? BinaryPrimitives.ReadUInt32BigEndian(frame.AsSpan(3, 4)) : 0;
                         bool last = !fragment || (frame[1] & NvencSubframe.Last) != 0;
-                        log(FormattableString.Invariant($"Video unit: {(udp ? "UDP" : "TCP")} id={id} key={unit.Keyframe} queueUs={queueUs:F0} writeUs={writeUs:F0} picture={picture} last={last} available={unit.AvailableAt} start={started} end={finished}"));
+                        int dataShards = udp ? udpMedia!.LastVideoDataShards : 0;
+                        int parityShards = udp ? udpMedia!.LastVideoParityShards : 0;
+                        int primaryBytes = udp ? udpMedia!.LastVideoPrimaryBytes : frame.Length;
+                        int secondaryBytes = udp ? udpMedia!.LastVideoSecondaryBytes : 0;
+                        string pathMode = udp ? udpMedia!.LastVideoPathMode : "tcp";
+                        log(FormattableString.Invariant($"Video unit: {(udp ? "UDP" : "TCP")} id={id} key={unit.Keyframe} queueUs={queueUs:F0} writeUs={writeUs:F0} picture={picture} last={last} available={unit.AvailableAt} start={started} end={finished} bytes={frame.Length} dataShards={dataShards} parityShards={parityShards} path={pathMode} primaryBytes={primaryBytes} secondaryBytes={secondaryBytes}"));
                     }
                     Interlocked.Add(ref sentVideoBytes, frame.Length);
                     // A fragment adds bytes to throughput but only the last fragment completes a picture.

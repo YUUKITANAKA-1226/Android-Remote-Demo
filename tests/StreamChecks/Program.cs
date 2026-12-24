@@ -57,6 +57,7 @@ static string ReadyText(VideoCodec codec, params string[] features) =>
 const string readyBase = "1920\n1080\n48000\n2\n60\n2\n1";
 await NvencRateChecks.Run();
 await FramePacingChecks.Run();
+await UdpFecOrderChecks.Run();
 Check(ReadyText(VideoCodec.H264) == readyBase, "legacy H264 READY");
 Check(ReadyText(VideoCodec.Hevc) == readyBase + "\nhevc", "codec-only READY");
 Check(ReadyText(VideoCodec.Av1, "abr", "opus", "opus5") ==

@@ -74,6 +74,13 @@ internal sealed class UdpMediaSession : IDisposable
     private uint videoFrameId;
     // Read by the single video writer immediately after a successful send.
     internal uint LastVideoFrameId => videoFrameId;
+    internal int LastVideoDataShards { get; private set; }
+    internal int LastVideoParityShards { get; private set; }
+    internal int LastVideoPrimaryBytes { get; private set; }
+    internal int LastVideoSecondaryBytes { get; private set; }
+    internal string LastVideoPathMode { get; private set; } = "single";
+    private int lastSendFirstBytes;
+    private int lastSendSecondBytes;
     private uint audioSeq;
     private int disposed;
     private int fecGroupSize = DefaultFecGroupSize;
@@ -326,6 +333,9 @@ internal sealed class UdpMediaSession : IDisposable
         bool useBursts = totalShards > paceThresholdShards;
         int burstSize = useBursts ? (perPacketPacing ? 1 : burstPackets) : totalPackets;
         long gapTicks = perPacketPacing ? perPacketPaceTicks : paceTicks;
+        int primaryWireBytes = 0;
+        int secondaryWireBytes = 0;
+        string pathMode = split ? "split" : (primary != null && secondary != null ? "dual" : "single");
         try
         {
             for (int start = 0; start < totalPackets; start += burstSize)
@@ -350,16 +360,22 @@ internal sealed class UdpMediaSession : IDisposable
                             BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(5, 2), (ushort)packet);
                             slice.CopyTo(encryptPlain.AsSpan(15));
                             if (!SendEncryptedLocked(dataFirst, dataSecond, 15 + len, fallbackOnly: split)) return false;
+                            primaryWireBytes += split ? lastSendSecondBytes : lastSendFirstBytes;
+                            secondaryWireBytes += split ? lastSendFirstBytes : lastSendSecondBytes;
                             int groupOffset = (packet % numGroups) * ShardPayloadBytes;
                             for (int i = 0; i < len; i++) fec[groupOffset + i] ^= slice[i];
                         }
                         else
                         {
-                            int group = packet - totalShards;
+                            // Continue the interleaved group cycle past the last data shard so a burst
+                            // loss straddling data tail and parity head hits distinct groups.
+                            int group = packet % numGroups;
                             encryptPlain[0] = KindVideoFec;
                             BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(5, 2), (ushort)group);
                             fec.AsSpan(group * ShardPayloadBytes, ShardPayloadBytes).CopyTo(encryptPlain.AsSpan(15));
                             if (!SendEncryptedLocked(primary, secondary, 15 + ShardPayloadBytes, fallbackOnly: split)) return false;
+                            primaryWireBytes += lastSendFirstBytes;
+                            secondaryWireBytes += lastSendSecondBytes;
                         }
                     }
                 }
@@ -373,6 +389,11 @@ internal sealed class UdpMediaSession : IDisposable
                     while (gapTicks > 0 && Stopwatch.GetTimestamp() < resumeAt) Thread.SpinWait(16);
                 }
             }
+            LastVideoDataShards = totalShards;
+            LastVideoParityShards = numGroups;
+            LastVideoPrimaryBytes = primaryWireBytes;
+            LastVideoSecondaryBytes = secondaryWireBytes;
+            LastVideoPathMode = pathMode;
             return true;
         }
         finally
@@ -514,6 +535,8 @@ internal sealed class UdpMediaSession : IDisposable
 
     private bool SendEncryptedLocked(IPEndPoint? first, IPEndPoint? second, int plainLen, bool fallbackOnly = false, bool allowDrop = true, bool allowThrottle = true)
     {
+        lastSendFirstBytes = 0;
+        lastSendSecondBytes = 0;
         ulong counter = ++sendCounter & 0x7FFF_FFFF_FFFF_FFFFUL;
         // Loss simulator: pretend the packet was sent, but actually drop it so the
         // client sees a realistic sequence gap. Probe packets opt out (allowDrop:
@@ -541,13 +564,13 @@ internal sealed class UdpMediaSession : IDisposable
         if (first != null)
         {
             if (allowThrottle && (requestedLimitKbps != 0 || bandwidthLimitKbps != 0)) ThrottleLocked(packetLen);
-            try { udp.Send(encryptPacket, packetLen, first); anySent = true; }
+            try { udp.Send(encryptPacket, packetLen, first); anySent = true; lastSendFirstBytes = packetLen; }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         }
         if (second != null && (!fallbackOnly || !anySent))
         {
             if (allowThrottle && (requestedLimitKbps != 0 || bandwidthLimitKbps != 0)) ThrottleLocked(packetLen);
-            try { udp.Send(encryptPacket, packetLen, second); anySent = true; }
+            try { udp.Send(encryptPacket, packetLen, second); anySent = true; lastSendSecondBytes = packetLen; }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         }
         return anySent;
