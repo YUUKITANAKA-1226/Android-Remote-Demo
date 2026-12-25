@@ -29,10 +29,19 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
     bool PreferOpus = false, bool PreferUdp = false, bool SupportsRumble = false, bool PreferDualUdp = false,
     bool PreferSubframes = false, bool PreferUdpPcm = false, bool PreferOpus5 = false, bool PreferFecSplit = false,
     bool ProbeOnly = false, int MaxFps = 0, int MaxHeight = 0, bool PreferLargeVbv = false, bool SyncAuthentication = false,
-    bool UltraLowBitrate = false, bool NoAudio = false, string WakeTargetMac = "", bool LocalCursor = false)
+    bool UltraLowBitrate = false, bool NoAudio = false, string WakeTargetMac = "", bool LocalCursor = false,
+    int BitrateKbps = 0, string CenterFocusMode = "off",
+    int OpusBitrateKbps = 0, int KeyframeIntervalMs = 0, int GamepadHoldSec = 60,
+    bool PreferVbr = false, int EncodeQuality = 0)
 {
     internal static bool IsValidFps(int fps) => fps is 15 or 20 or 24 or 30 or 40 or 60 or 90 or 120;
     internal static bool IsValidHeight(int height) => height is 480 or 540 or 720 or 1080 or 1440;
+    internal static bool IsValidBitrateKbps(int kbps) => kbps is >= 500 and <= 50_000 && kbps % 500 == 0;
+    internal static bool IsValidOpusBitrateKbps(int kbps) => kbps is >= 24 and <= 256;
+    internal static bool IsValidKeyframeIntervalMs(int ms) => ms is >= 500 and <= 10_000;
+    internal static bool IsValidGamepadHoldSec(int sec) => sec == -1 || sec is >= 1 and <= 3600;
+
+    public int EffectiveBitrateKbps => IsValidBitrateKbps(BitrateKbps) ? BitrateKbps : Math.Clamp(Bitrate, 1, 50) * 1000;
 
     // Step-up ceiling for dynamic FPS: the user-specified FPS before any
     // pre-flight diagnosis override. Defaults to the session FPS when the
@@ -86,6 +95,13 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
         bool ultraLowBitrate = false;
         bool noAudio = false;
         bool localCursor = false;
+        int bitrateKbps = 0;
+        string centerFocusMode = "off";
+        int opusBitrateKbps = 0;
+        int keyframeIntervalMs = 0;
+        int gamepadHoldSec = 60;
+        bool preferVbr = false;
+        int encodeQuality = 0;
         bool hasFeatureField = false;
 
         if (fields is ["PFR2", _, _, _, _, _, _, _, _, _])
@@ -110,9 +126,14 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
                     case "rumble": supportsRumble = true; break;
                     case "probe": probeOnly = true; break;
                     case "vbvbig": preferLargeVbv = true; break;
+                    case "vbr": preferVbr = true; break;
+                    case "eqhigh": encodeQuality = 1; break;
+                    case "eqlook": encodeQuality = 2; break;
                     case "ultralow": ultraLowBitrate = true; break;
                     case "noaudio": noAudio = true; break;
                     case "localcursor": localCursor = true; break;
+                    case "cfstrong": centerFocusMode = "strong"; break;
+                    case "cfchroma": centerFocusMode = "chroma"; break;
                     default:
                         // maxfps<N>: step-up ceiling for dynamic FPS (the
                         // user-specified FPS before a diagnosis override).
@@ -131,6 +152,43 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
                             IsValidHeight(parsedMaxH))
                         {
                             maxHeight = parsedMaxH;
+                            break;
+                        }
+                        // kbps<N>: exact target bitrate in kbps (500..50000, step 500; Issue #59).
+                        if (token.StartsWith("kbps", StringComparison.Ordinal) &&
+                            int.TryParse(token.AsSpan(4), out int parsedKbps) &&
+                            IsValidBitrateKbps(parsedKbps))
+                        {
+                            bitrateKbps = parsedKbps;
+                            break;
+                        }
+                        // opuskb<N>: Opus audio bitrate in kbps (24..256; default 128).
+                        if (token.StartsWith("opuskb", StringComparison.Ordinal) &&
+                            int.TryParse(token.AsSpan(6), out int parsedOpusKbps) &&
+                            IsValidOpusBitrateKbps(parsedOpusKbps))
+                        {
+                            opusBitrateKbps = parsedOpusKbps;
+                            break;
+                        }
+                        // kfms<N>: keyframe interval in milliseconds (500..10000; default 1000).
+                        if (token.StartsWith("kfms", StringComparison.Ordinal) &&
+                            int.TryParse(token.AsSpan(4), out int parsedKfMs) &&
+                            IsValidKeyframeIntervalMs(parsedKfMs))
+                        {
+                            keyframeIntervalMs = parsedKfMs;
+                            break;
+                        }
+                        // padhold<N|inf>: virtual gamepad grace period after disconnect (seconds or infinite).
+                        if (token == "padholdinf")
+                        {
+                            gamepadHoldSec = -1;
+                            break;
+                        }
+                        if (token.StartsWith("padhold", StringComparison.Ordinal) &&
+                            int.TryParse(token.AsSpan(7), out int parsedHoldSec) &&
+                            IsValidGamepadHoldSec(parsedHoldSec))
+                        {
+                            gamepadHoldSec = parsedHoldSec;
                             break;
                         }
                         return null;
@@ -165,7 +223,10 @@ internal sealed record StreamHello(string Name, LoginMethod Method, string Pin, 
             method == LoginMethod.LegacyPin ? "" : fields[4], height, fps, bitrate, monitorIndex,
             codec, adaptiveBitrate, preferOpus, preferUdp, supportsRumble, preferDualUdp, preferSubframes,
             preferUdpPcm, preferOpus5, preferFecSplit, probeOnly, maxFps, maxHeight, preferLargeVbv,
-            UltraLowBitrate: ultraLowBitrate, NoAudio: noAudio, LocalCursor: localCursor);
+            UltraLowBitrate: ultraLowBitrate, NoAudio: noAudio, LocalCursor: localCursor,
+            BitrateKbps: bitrateKbps, CenterFocusMode: centerFocusMode,
+            OpusBitrateKbps: opusBitrateKbps, KeyframeIntervalMs: keyframeIntervalMs, GamepadHoldSec: gamepadHoldSec,
+            PreferVbr: preferVbr, EncodeQuality: encodeQuality);
     }
 
     public ECDsa? ReadKey(out string keyId)

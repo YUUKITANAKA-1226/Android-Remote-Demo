@@ -43,7 +43,7 @@ internal static class NetworkProbe
         }
     }
 
-    public static async Task RunAsync(UdpMediaSession udp, Stream control, Request request, Action<string> log, CancellationToken token)
+    public static async Task RunAsync(UdpMediaSession udp, Action<byte, byte[]> sendControl, Request request, Action<string> log, CancellationToken token)
     {
         // Wait for the client UDP path (Hello) before sending anything.
         long deadline = Environment.TickCount64 + 3000;
@@ -56,7 +56,7 @@ internal static class NetworkProbe
         if (!udp.IsClientReady)
         {
             log("回線診断：UDP 経路が確立しませんでした");
-            await Wire.Write(control, Wire.ProbeEnd, [StatusNoUdpPath], token);
+            sendControl(Wire.ProbeEnd, [StatusNoUdpPath]);
             return;
         }
 
@@ -64,10 +64,12 @@ internal static class NetworkProbe
         // can show a progress bar over the whole measurement.
         byte[] startPayload = [(byte)request.RatesKbps.Length,
             (byte)(request.StepDurationMs >> 8), (byte)request.StepDurationMs];
-        await Wire.Write(control, Wire.ProbeStart, startPayload, token);
+        sendControl(Wire.ProbeStart, startPayload);
         log($"回線診断を開始します（{request.RatesKbps.Length} 段階、{request.StepDurationMs}ms/段階）");
 
         long frequency = Stopwatch.Frequency;
+        uint[] sentCounts = new uint[request.RatesKbps.Length];
+        ushort abortedMask = 0;
         for (int step = 0; step < request.RatesKbps.Length; step++)
         {
             token.ThrowIfCancellationRequested();
@@ -78,18 +80,40 @@ internal static class NetworkProbe
             long stepEnd = Stopwatch.GetTimestamp() + frequency * request.StepDurationMs / 1000L;
             long nextAt = Stopwatch.GetTimestamp();
             uint seq = 0;
+            bool aborted = false;
             while (Stopwatch.GetTimestamp() < stepEnd)
             {
                 token.ThrowIfCancellationRequested();
-                if (!udp.TrySendProbePacket(step, seq++)) break;
+                if (!udp.TrySendProbePacket(step, seq))
+                {
+                    aborted = true;
+                    break;
+                }
+                seq++;
                 nextAt += intervalTicks;
                 long now;
                 while ((now = Stopwatch.GetTimestamp()) < nextAt) Thread.SpinWait(16);
             }
-            log($"回線診断：{rateKbps}kbps を {seq} パケット送信しました");
+            sentCounts[step] = seq;
+            if (aborted) abortedMask |= (ushort)(1 << step);
+            log($"回線診断：{rateKbps}kbps を {seq} パケット送信しました{(aborted ? "（途中中断）" : "")}");
         }
 
-        await Wire.Write(control, Wire.ProbeEnd, [StatusOk], token);
+        // PROBE_END payload (StatusOk):
+        // status(1B) + stepCount(1B) + abortedMask(2B BE) + sentCount(4B BE) * stepCount.
+        byte[] endPayload = EncodeEndOk(sentCounts, abortedMask);
+        sendControl(Wire.ProbeEnd, endPayload);
         log("回線診断が完了しました");
+    }
+
+    internal static byte[] EncodeEndOk(uint[] sentCounts, ushort abortedMask)
+    {
+        byte[] payload = new byte[4 + sentCounts.Length * 4];
+        payload[0] = StatusOk;
+        payload[1] = (byte)sentCounts.Length;
+        BinaryPrimitives.WriteUInt16BigEndian(payload.AsSpan(2, 2), abortedMask);
+        for (int i = 0; i < sentCounts.Length; i++)
+            BinaryPrimitives.WriteUInt32BigEndian(payload.AsSpan(4 + i * 4, 4), sentCounts[i]);
+        return payload;
     }
 }

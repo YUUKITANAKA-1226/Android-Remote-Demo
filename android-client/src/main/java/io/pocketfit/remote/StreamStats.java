@@ -242,8 +242,10 @@ final class StreamStats {
             String ratioLabel = fecSplit ? "2回線受信" : "2回線先着";
             dualRatio = String.format(Locale.US, " / %s 主%d%% 副%d%%", ratioLabel, pPct, 100 - pPct);
         }
+        String rateStr = RemotePrefs.formatBitrateMbps(
+                configuredBitrate <= 50 ? configuredBitrate * 1000 : configuredBitrate);
         String mode = StreamMedia.codecName(codec) + "/" + transport
-                + " " + configuredBitrate + "M" + (adaptive ? "(ABR)" : "(固定)");
+                + " " + rateStr + (adaptive ? "(ABR)" : "(固定)");
         long saved = decodeRetrySaved.get();
         long retries = decodeRetries.get();
         long timeouts = audio == null ? 0 : audio.audioGapTimeouts();

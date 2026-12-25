@@ -53,6 +53,15 @@ final class StreamClient implements AutoCloseable {
                    // 0 = same as height.
                    int maxHeight,
                    boolean internetMode, char[] remotePin) {
+        int bitrateKbps() {
+            return RemotePrefs.normalizeStoredBitrateKbps(bitrate, 20_000);
+        }
+        int legacyBitrateMbps() {
+            return Math.max(1, Math.min(50, (bitrateKbps() + 500) / 1000));
+        }
+        boolean requiresFractionalBitrate() {
+            return bitrateKbps() % 1000 != 0;
+        }
         boolean needsSecondaryWifi() {
             // インターネットモード（設計書 4.）：Tailscale 経由の単一路線。ホットスポット・2回線は使わない。
             if (internetMode) return false;
@@ -312,8 +321,17 @@ final class StreamClient implements AutoCloseable {
             boolean ultraLow = !isUsb() && sessionPrefs.ultraLow();
             boolean noAudio = sessionPrefs.noAudio();
             boolean localCursor = sessionPrefs.localCursor();
+            int centerFocus = sessionPrefs.centerFocus();
+            int opusBitrateKbps = sessionPrefs.opusBitrateKbps();
+            int keyframeIntervalMs = sessionPrefs.keyframeIntervalMs();
+            int gamepadHoldSec = sessionPrefs.gamepadHoldSec();
+            int rateControl = sessionPrefs.rateControl();
+            boolean useCqp = rateControl == RemotePrefs.RATE_CONTROL_CQP;
+            boolean useVbr = rateControl == RemotePrefs.RATE_CONTROL_VBR;
+            int encodeQuality = sessionPrefs.encodeQuality();
             var attempts = new MediaOffer.Attempts(options, av1Decoder != null, hevcDecoder != null,
-                    opus, udp, dualUdp, largeVbv, ultraLow, noAudio, localCursor);
+                    opus, udp, dualUdp, useCqp, ultraLow, noAudio, localCursor, centerFocus,
+                    opusBitrateKbps, keyframeIntervalMs, gamepadHoldSec, useVbr, encodeQuality);
             while (!closed) {
                 try {
                     var offer = attempts.offer(legacy);
@@ -332,7 +350,14 @@ final class StreamClient implements AutoCloseable {
                         case COMPATIBLE -> listener.status("互換モードで接続し直しています");
                         case FIXED_RATE -> listener.status("固定ビットレートで接続し直しています");
                         case H264 -> listener.status("H.264で接続し直しています");
-                        case EXHAUSTED -> throw retry;
+                        case EXHAUSTED -> {
+                            if (!ultraLow && options.requiresFractionalBitrate()) {
+                                throw new IOException("ホストが 0.5 Mbps 刻みのビットレート（"
+                                        + RemotePrefs.formatBitrateMbps(options.bitrateKbps())
+                                        + "）に対応していません。ホストを更新するか整数 Mbps を選んでください");
+                            }
+                            throw retry;
+                        }
                     }
                 }
             }
@@ -716,7 +741,7 @@ final class StreamClient implements AutoCloseable {
         long totalReceivedFrames = 0;
         long sessionTotalBytes = 0;
         boolean everUdpActive = false;
-        int receivedFrames = 0, targetRate = options.bitrate();
+        int receivedFrames = 0, targetRateKbps = options.bitrateKbps();
         byte[] packetBuffer = new byte[128 * 1024];
         boolean traceReads = Log.isLoggable(StreamStats.WIFI_DIAGNOSTICS, Log.DEBUG);
         try {
@@ -754,28 +779,31 @@ final class StreamClient implements AutoCloseable {
                     }
                     case VIDEO_RATE -> {
                         if (!adaptive || size != 4) throw new IOException("自動ビットレートの通知が無効です");
-                        targetRate = ByteBuffer.wrap(packetBuffer, 0, 4).getInt();
-                        // A low-resolution tier can run at 1 Mbps even when the
+                        int rawRate = ByteBuffer.wrap(packetBuffer, 0, 4).getInt();
+                        int nextKbps = rawRate <= 50 ? rawRate * 1000 : rawRate;
+                        // A low-resolution tier can run at 0.5-1 Mbps even when the
                         // session starts with the default 6 Mbps ABR floor.
-                        if (targetRate < 1 || targetRate > options.bitrate())
+                        if (nextKbps < RemotePrefs.MIN_BITRATE_KBPS || nextKbps > options.bitrateKbps())
                             throw new IOException("自動ビットレートの値が範囲外です");
+                        targetRateKbps = nextKbps;
                         media.noteAbrRateChange();
-                        Log.i("PocketFitStream", "Adaptive video target " + targetRate + " Mbps");
+                        Log.i("PocketFitStream", "Adaptive video target " + RemotePrefs.formatBitrateMbps(targetRateKbps));
                     }
                     case VIDEO_FORMAT -> {
                         // Dynamic FPS (and later dynamic resolution): width(2)
-                        // + height(2) + fps(1) + bitrateMbps(2). Only valid
-                        // when adaptive quality was requested.
+                        // + height(2) + fps(1) + bitrate(2: Mbps 1..50 or kbps 500..50000).
+                        // Only valid when adaptive quality was requested.
                         if (!adaptive || size != 7) throw new IOException("映像フォーマットの通知が無効です");
                         int newWidth = ((packetBuffer[0] & 0xFF) << 8) | (packetBuffer[1] & 0xFF);
                         int newHeight = ((packetBuffer[2] & 0xFF) << 8) | (packetBuffer[3] & 0xFF);
                         int newFps = packetBuffer[4] & 0xFF;
-                        int newBitrate = ((packetBuffer[5] & 0xFF) << 8) | (packetBuffer[6] & 0xFF);
+                        int rawBitrate = ((packetBuffer[5] & 0xFF) << 8) | (packetBuffer[6] & 0xFF);
+                        int nextKbps = rawBitrate <= 50 ? rawBitrate * 1000 : rawBitrate;
                         if (newWidth < 320 || newHeight < 240 || newFps < 1 || newFps > 240
-                                || newBitrate < 1 || newBitrate > options.bitrate())
+                                || nextKbps < RemotePrefs.MIN_BITRATE_KBPS || nextKbps > options.bitrateKbps())
                             throw new IOException("映像フォーマットの値が範囲外です");
-                        targetRate = newBitrate;
-                        media.noteFormatChange(newWidth, newHeight, newFps, newBitrate);
+                        targetRateKbps = nextKbps;
+                        media.noteFormatChange(newWidth, newHeight, newFps, nextKbps);
                     }
                     case RUMBLE -> {
                         if (size != 2) throw new IOException("振動データの形式が無効です");
@@ -792,15 +820,32 @@ final class StreamClient implements AutoCloseable {
                         if (size != 3) throw new IOException("回線診断の開始通知が無効です");
                         int stepCount = packetBuffer[0] & 0xFF;
                         int stepDurationMs = ((packetBuffer[1] & 0xFF) << 8) | (packetBuffer[2] & 0xFF);
+                        NetworkProbe measurer = probe;
+                        if (measurer != null) measurer.setStepDurationMs(stepDurationMs);
                         listener.status("回線診断：測定中です");
                         listener.probeStarted(stepCount, stepDurationMs);
                     }
                     case PROBE_END -> {
-                        if (size != 1) throw new IOException("回線診断の終了通知が無効です");
+                        if (size < 1) throw new IOException("回線診断の終了通知が無効です");
                         NetworkProbe measurer = probe;
                         if (measurer == null) throw new IOException("不明な配信データです");
                         long avgRtt = rttSamples > 0 ? rttSum / rttSamples : -1;
-                        NetworkProbe.Result result = measurer.finish(avgRtt, packetBuffer[0] == 0);
+                        boolean udpOk = packetBuffer[0] == 0;
+                        int[] sentCounts = null;
+                        int abortedMask = 0;
+                        if (size == 1) {
+                            // Legacy host without per-step sent counts.
+                        } else if (udpOk && size >= 4) {
+                            int stepCount = packetBuffer[1] & 0xFF;
+                            abortedMask = ((packetBuffer[2] & 0xFF) << 8) | (packetBuffer[3] & 0xFF);
+                            if (size != 4 + stepCount * 4) throw new IOException("回線診断の終了通知が無効です");
+                            sentCounts = new int[stepCount];
+                            var buf = ByteBuffer.wrap(packetBuffer, 4, stepCount * 4);
+                            for (int i = 0; i < stepCount; i++) sentCounts[i] = buf.getInt();
+                        } else {
+                            throw new IOException("回線診断の終了通知が無効です");
+                        }
+                        NetworkProbe.Result result = measurer.finish(avgRtt, udpOk, sentCounts, abortedMask);
                         listener.probeResult(result, options.probeMode());
                         close();
                     }
@@ -822,7 +867,7 @@ final class StreamClient implements AutoCloseable {
                     String[] lines = media.stats(elapsed, totalBytes, rtt, udpActive, dualUdpActive, fecSplit, fecCount);
                     String target = ultraLow
                             ? " · 極限 0.5 Mbps"
-                            : (adaptive ? " · 自動 " + targetRate + " Mbps" : "");
+                            : (adaptive ? " · 自動 " + RemotePrefs.formatBitrateMbps(targetRateKbps) : "");
                     String usage = " · " + formatSessionBytes(sessionTotalBytes);
                     listener.stats(lines[0] + target + usage, lines[1] + target + usage);
                     if ((adaptive || adaptiveFec) && rtt >= 0 && rtt <= 5_000 && now - lastPong <= 2_000) {
@@ -862,7 +907,7 @@ final class StreamClient implements AutoCloseable {
             long secondaryWins = udpReceiver != null ? udpReceiver.secondaryWinCount() : 0;
             String summary = media.buildSessionSummary(rttSum, rttSamples, rttMax, everUdpActive,
                     primaryWins, secondaryWins, fecTotal, fecSplit,
-                    options.bitrate(), adaptive, totalReceivedFrames);
+                    options.bitrateKbps(), adaptive, totalReceivedFrames);
             if (summary != null) {
                 Log.i("PocketFitStream", "Session summary:\n" + summary);
                 listener.sessionSummary(summary);

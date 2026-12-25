@@ -112,33 +112,66 @@ final class QualitySettingsDialog {
                 "AV1は最少データで高画質（負荷やや高）、HEVCは高効率、H.264は最も低負荷で互換性が高い方式です。",
                 showHelp, v -> refreshImpactRef[0].run());
 
-        boolean cqpOn = prefs.streamTuning().largeVbvBuffer();
-        var rateRow = addSliderRow(panel, cqpOn ? "最大ビットレート" : "ビットレート", "Mbps",
-                1, 50, Math.max(1, Math.min(50, initial.bitrate())),
-                "高いほどブロックノイズが減り画質が上がりますが、通信量が増えます。CQPオン時は上限値になります。",
+        int initialRateControl = prefs.rateControl();
+        int initialSteps = Math.max(1, Math.min(100, initial.bitrateKbps() / RemotePrefs.BITRATE_STEP_KBPS));
+        var rateRow = addSliderRow(panel, "ビットレート",
+                1, 100, initialSteps,
+                step -> RemotePrefs.formatBitrateMbps(step * RemotePrefs.BITRATE_STEP_KBPS),
+                "0.5 Mbps 刻みで 0.5〜50.0 Mbps を指定できます。高いほど画質が上がりますが通信量が増えます。VBR 時は平均目標、ABR 時は上限値になります。",
                 showHelp, () -> refreshImpactRef[0].run());
         SeekBar rate = rateRow.seekBar;
 
-        var cqpToggle = addSwitchRow(panel, "CQP 固定品質", cqpOn,
-                "静止画や動きの少ない画面で通信量を自動で抑え、キーフレーム時のちらつきを防ぎます。",
-                showHelp, checked -> {
-                    rateRow.titleView.setText(checked ? "最大ビットレート" : "ビットレート");
-                    refreshImpactRef[0].run();
-                });
+        var rateNote = ui.label("", 11, UiKit.MUTED);
+        rateNote.setPadding(ui.dp(6), 0, ui.dp(6), ui.dp(4));
+        rateNote.setVisibility(View.GONE);
+        panel.addView(rateNote, new LinearLayout.LayoutParams(-1, -2));
+
+        var rateControlSelect = addSelectRow(panel, "レート制御",
+                new int[] {RemotePrefs.RATE_CONTROL_CBR, RemotePrefs.RATE_CONTROL_VBR, RemotePrefs.RATE_CONTROL_CQP},
+                new String[] {"CBR（低遅延・標準）", "VBR（激しい場面は増量）", "CQP（固定品質）"},
+                initialRateControl,
+                "CBRは常に一定レートで最低遅延。VBRは普段を抑えつつ必殺技など激しい場面だけ最大3倍まで増やして崩壊を防ぎます。CQPは一定画質(QP28)を保ちます。",
+                showHelp, v -> refreshImpactRef[0].run());
+
+        var encodeQualitySelect = addSelectRow(panel, "圧縮品質",
+                new int[] {RemotePrefs.ENCODE_QUALITY_FAST, RemotePrefs.ENCODE_QUALITY_HIGH, RemotePrefs.ENCODE_QUALITY_LOOKAHEAD},
+                new String[] {"標準（最低遅延）", "高画質（低遅延・AQ）", "最高画質（先読みあり）"},
+                prefs.encodeQuality(),
+                "高画質は遅延をほぼ増やさず(p5+AQ)ブロックノイズを軽減します。最高画質は8コマ先読みでVBRと相性抜群ですが遅延が約200〜300ms増えます。",
+                showHelp, v -> { });
 
         var adaptive = addSwitchRow(panel, "自動ビットレート (ABR)", initial.adaptiveBitrate(),
-                "回線が混雑したときにビットレートや解像度・FPSを自動で下げ、途切れにくくします。",
+                "回線が混雑したときにビットレートや解像度・FPSを自動で下げ、途切れにくくします。設定したビットレートが上限値になります。",
                 showHelp, checked -> refreshImpactRef[0].run());
 
-        var ultraLowToggle = addSwitchRow(panel, "極限省データ", prefs.ultraLow(),
-                "映像を 0.5 Mbps・音声を Opus 48 kbps に固定し、モバイル回線での通信量を最小限に抑えます。",
-                showHelp, checked -> refreshImpactRef[0].run());
+        int initialKfMs = prefs.ultraLow() ? 3000 : prefs.keyframeIntervalMs();
+        var keyframeSelect = addSelectRow(panel, "キーフレーム間隔",
+                new int[] {1000, 2000, 3000, 5000},
+                new String[] {"1秒（標準）", "2秒", "3秒", "5秒"},
+                initialKfMs,
+                "丸ごとの絵（キーフレーム）を送る間隔です。長いほど低ビットレートで画質に余裕が出ますが、通信乱れ時の復帰が少し遅くなります。",
+                showHelp, v -> { });
+
+        var centerFocusSelect = addSelectRow(panel, "中央優先ぼかし",
+                new int[] {RemotePrefs.CENTER_FOCUS_OFF, RemotePrefs.CENTER_FOCUS_STRONG, RemotePrefs.CENTER_FOCUS_CHROMA},
+                new String[] {"オフ", "強（周辺ぼかし）", "強＋色保持"},
+                prefs.centerFocus(),
+                "画面中央(45%)を無加工に保ち、周辺だけをぼかして低ビットレート時の見やすさを上げます。「強＋色保持」は周辺の色だけ残して敵の接近に気づきやすくします。",
+                showHelp, v -> { });
 
         // ---- Audio & Transport ----
         addGroupHeader(panel, "音声・転送");
         var opus = addSwitchRow(panel, "Opus 5ms 音声圧縮", initial.preferOpus(),
                 "ONで音声を低遅延圧縮して通信量を削減。OFFにすると非圧縮PCM（最低遅延・通信量増）になります。",
                 showHelp, checked -> refreshImpactRef[0].run());
+
+        int initialOpusKbps = prefs.ultraLow() ? 48 : prefs.opusBitrateKbps();
+        var opusBitrateSelect = addSelectRow(panel, "Opus 音声ビットレート",
+                new int[] {128, 64, 48},
+                new String[] {"128 kbps（標準）", "64 kbps", "48 kbps（省データ）"},
+                initialOpusKbps,
+                "Opus 圧縮時の音声レートです。下げるほど通信量を節約できます（Opus 圧縮 ON 時のみ有効）。",
+                showHelp, v -> refreshImpactRef[0].run());
 
         var noAudioToggle = addSwitchRow(panel, "音声をオフ", prefs.noAudio(),
                 "音声の送受信を完全に止め、通信量とバッテリー消費をさらに節約します。",
@@ -164,6 +197,13 @@ final class QualitySettingsDialog {
                 "端末側でカーソルを直接描画します。15〜30 FPSの低FPS時に操作感を大幅改善（高FPS時はOFF推奨）。",
                 showHelp, checked -> refreshImpactRef[0].run());
 
+        var gamepadHoldSelect = addSelectRow(panel, "切断後のコントローラー保持",
+                new int[] {2, 30, 60, 300, -1},
+                new String[] {"2秒", "30秒", "60秒（標準）", "5分", "維持（終了まで）"},
+                prefs.gamepadHoldSec(),
+                "配信を切って再接続する間に、PC側の仮想コントローラーを抜かずに保持する時間です。設定を変えて繋ぎ直すときにコントローラーが効かなくなるのを防ぎます。",
+                showHelp, v -> { });
+
         int initialGlMode = prefs.streamTuning().glUpscaleMode();
         final boolean[] initialFsr = { initialGlMode == GlVideoRenderer.MODE_FSR1 };
         var fsr = addSwitchRow(panel, "FSR 1 アップスケール", initialFsr[0],
@@ -188,10 +228,11 @@ final class QualitySettingsDialog {
         Supplier<RemotePrefs.QualityProfile> buildCurrentProfile = () -> {
             int idx = activeTab[0];
             boolean isDual = idx == 1;
+            int kbps = RemotePrefs.clampBitrateKbps(Math.max(1, rate.getProgress()) * RemotePrefs.BITRATE_STEP_KBPS);
             return new RemotePrefs.QualityProfile(
                     resSelect.selectedValue(),
                     fpsSelect.selectedValue(),
-                    Math.max(1, rate.getProgress()),
+                    kbps,
                     codecSelect.selectedValue(),
                     opus.isChecked(),
                     isDual || (idx == 0 && udp.isChecked()),
@@ -206,8 +247,28 @@ final class QualitySettingsDialog {
             boolean isDual = idx == 1;
             boolean isUsb = idx == 2;
             boolean fecSplit = isDual && prefs.wifiMode() == RemotePrefs.WIFI_MODE_FEC_SPLIT;
+            int rcMode = rateControlSelect.selectedValue();
+            boolean cqp = rcMode == RemotePrefs.RATE_CONTROL_CQP;
+            boolean vbr = rcMode == RemotePrefs.RATE_CONTROL_VBR;
+            boolean abr = adaptive.isChecked();
+            rateRow.titleView.setText(abr ? "最大ビットレート (ABR上限)"
+                    : vbr ? "目標ビットレート (VBR平均)"
+                    : cqp ? "ビットレート（CQP 優先）"
+                    : "ビットレート");
+            if (cqp) {
+                rateNote.setText("CQP 固定品質のため、ビットレート指定より固定品質(QP28)が優先されます。");
+                rateNote.setVisibility(View.VISIBLE);
+            } else if (vbr) {
+                int avgKbps = RemotePrefs.clampBitrateKbps(Math.max(1, rate.getProgress()) * RemotePrefs.BITRATE_STEP_KBPS);
+                int maxKbps = RemotePrefs.vbrMaxBitrateKbps(avgKbps);
+                rateNote.setText("VBR: 普段は " + RemotePrefs.formatBitrateMbps(avgKbps) + " 前後、激しい場面は最大 "
+                        + RemotePrefs.formatBitrateMbps(maxKbps) + " まで許容します。");
+                rateNote.setVisibility(View.VISIBLE);
+            } else {
+                rateNote.setVisibility(View.GONE);
+            }
             impactPanel.update(buildCurrentProfile.get(), isUsb, isDual, fecSplit,
-                    cqpToggle.isChecked(), ultraLowToggle.isChecked(), noAudioToggle.isChecked(),
+                    cqp || vbr, false, noAudioToggle.isChecked(), opusBitrateSelect.selectedValue(),
                     subframes.isChecked(), localCursorToggle.isChecked(), fsr.isChecked(), interp.isChecked());
         };
         refreshImpactRef[0] = refreshImpact;
@@ -220,7 +281,9 @@ final class QualitySettingsDialog {
             audioBuf.setProgress(p.audioBufferMs());
             resSelect.selectValue(p.height());
             fpsSelect.selectValue(p.fps());
-            rate.setProgress(p.bitrate());
+            int step = Math.max(1, Math.min(100, p.bitrateKbps() / RemotePrefs.BITRATE_STEP_KBPS));
+            rate.setProgress(step);
+            rateRow.valueView.setText(RemotePrefs.formatBitrateMbps(step * RemotePrefs.BITRATE_STEP_KBPS));
             codecSelect.selectValue(p.videoCodec());
             opus.setChecked(p.preferOpus());
             udp.setChecked(isDual || (idx == 0 && p.preferUdp()));
@@ -240,16 +303,18 @@ final class QualitySettingsDialog {
         interface PresetApplier {
             void apply(RemotePrefs.QualityProfile profile, boolean explicitLowLatency,
                        boolean useSubframes, boolean useFsr, boolean useInterp,
-                       boolean useCqp, boolean useUltraLow, String toastText);
+                       int rateControlMode, int encodeQualityMode, int opusKbps, int kfMs, String toastText);
         }
-        PresetApplier applyPreset = (profile, explicitLowLatency, useSubframes, useFsr, useInterp, useCqp, useUltraLow, toastText) -> {
+        PresetApplier applyPreset = (profile, explicitLowLatency, useSubframes, useFsr, useInterp, rateControlMode, encodeQualityMode, opusKbps, kfMs, toastText) -> {
             edits[activeTab[0]] = profile;
             presetApplied[0] = explicitLowLatency;
             subframes.setChecked(useSubframes);
             fsr.setChecked(useFsr);
             interp.setChecked(useInterp);
-            cqpToggle.setChecked(useCqp);
-            ultraLowToggle.setChecked(useUltraLow);
+            rateControlSelect.selectValue(rateControlMode);
+            encodeQualitySelect.selectValue(encodeQualityMode);
+            opusBitrateSelect.selectValue(opusKbps);
+            keyframeSelect.selectValue(kfMs);
             loadActive.run();
             Toast.makeText(ui.context(), toastText, Toast.LENGTH_SHORT).show();
         };
@@ -257,14 +322,18 @@ final class QualitySettingsDialog {
         presetSelect.setOnValueSelected(value -> {
             if (loading[0] || value == 0) return;
             switch (value) {
-                case 1 -> applyPreset.apply(RemotePrefs.lowLatencyProfile(), true, true, false, false, false, false,
+                case 1 -> applyPreset.apply(RemotePrefs.lowLatencyProfile(), true, true, false, false,
+                        RemotePrefs.RATE_CONTROL_CBR, RemotePrefs.ENCODE_QUALITY_FAST, 128, 1000,
                         "低遅延を適用しました（「保存」で確定）");
-                case 2 -> applyPreset.apply(RemotePrefs.mobileDataSaverProfile(), false, false, true, true, true, false,
-                        "省データ（720p30 / 2 Mbps）を適用しました（「保存」で確定）");
-                case 3 -> applyPreset.apply(RemotePrefs.ultraDataSaverProfile(), false, false, true, true, true, false,
-                        "超節約（540p30 / 1 Mbps）を適用しました（「保存」で確定）");
-                case 4 -> applyPreset.apply(RemotePrefs.extremeDataSaverProfile(), false, false, true, true, true, true,
-                        "極限（480p30 / 0.5 Mbps）を適用しました（「保存」で確定）");
+                case 2 -> applyPreset.apply(RemotePrefs.mobileDataSaverProfile(), false, false, true, true,
+                        RemotePrefs.RATE_CONTROL_VBR, RemotePrefs.ENCODE_QUALITY_HIGH, 128, 1000,
+                        "省データ（720p30 / 2 Mbps VBR）を適用しました（「保存」で確定）");
+                case 3 -> applyPreset.apply(RemotePrefs.ultraDataSaverProfile(), false, false, true, true,
+                        RemotePrefs.RATE_CONTROL_VBR, RemotePrefs.ENCODE_QUALITY_HIGH, 64, 2000,
+                        "超節約（540p30 / 1 Mbps VBR）を適用しました（「保存」で確定）");
+                case 4 -> applyPreset.apply(RemotePrefs.extremeDataSaverProfile(), false, false, true, true,
+                        RemotePrefs.RATE_CONTROL_VBR, RemotePrefs.ENCODE_QUALITY_HIGH, 48, 3000,
+                        "極限（480p30 / 0.5 Mbps VBR）を適用しました（「保存」で確定）");
             }
             presetSelect.selectValue(0);
         });
@@ -284,8 +353,12 @@ final class QualitySettingsDialog {
                 localCursorToggle.setChecked(false);
                 fsr.setChecked(false);
                 interp.setChecked(false);
-                cqpToggle.setChecked(false);
-                ultraLowToggle.setChecked(false);
+                rateControlSelect.selectValue(RemotePrefs.RATE_CONTROL_CBR);
+                encodeQualitySelect.selectValue(RemotePrefs.ENCODE_QUALITY_FAST);
+                keyframeSelect.selectValue(RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS);
+                opusBitrateSelect.selectValue(RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS);
+                gamepadHoldSelect.selectValue(RemotePrefs.DEFAULT_GAMEPAD_HOLD_SEC);
+                centerFocusSelect.selectValue(RemotePrefs.CENTER_FOCUS_OFF);
                 noAudioToggle.setChecked(false);
                 loadActive.run();
                 Toast.makeText(ui.context(), "このPCの設定を既定に戻しました", Toast.LENGTH_SHORT).show();
@@ -313,8 +386,10 @@ final class QualitySettingsDialog {
                     EnumMap<TuningSetting, String> tuning = null;
                     boolean fsrChanged = presetApplied[0] || fsr.isChecked() != initialFsr[0];
                     boolean interpChanged = interp.isChecked() != initialInterp[0];
-                    boolean cqpChecked = cqpToggle.isChecked();
-                    if (fsrChanged || interpChanged || cqpChecked != cqpOn) {
+                    int selectedRc = rateControlSelect.selectedValue();
+                    boolean cqpSelected = selectedRc == RemotePrefs.RATE_CONTROL_CQP;
+                    boolean initialCqp = initialRateControl == RemotePrefs.RATE_CONTROL_CQP;
+                    if (fsrChanged || interpChanged || cqpSelected != initialCqp) {
                         tuning = new EnumMap<>(TuningSetting.class);
                         if (presetApplied[0]) {
                             tuning.put(TuningSetting.MAX_REFRESH_RATE, "0");
@@ -322,9 +397,15 @@ final class QualitySettingsDialog {
                         }
                         if (fsrChanged) tuning.put(TuningSetting.USE_GL_RENDER, fsr.isChecked() ? "2" : "0");
                         if (interpChanged) tuning.put(TuningSetting.USE_INTERPOLATION, interp.isChecked() ? "1" : "0");
-                        if (cqpChecked != cqpOn) tuning.put(TuningSetting.LARGE_VBV_BUFFER, cqpChecked ? "1" : "0");
+                        if (cqpSelected != initialCqp) tuning.put(TuningSetting.LARGE_VBV_BUFFER, cqpSelected ? "1" : "0");
                     }
-                    prefs.setUltraLow(ultraLowToggle.isChecked());
+                    prefs.setUltraLow(false);
+                    prefs.setRateControl(selectedRc);
+                    prefs.setEncodeQuality(encodeQualitySelect.selectedValue());
+                    prefs.setKeyframeIntervalMs(keyframeSelect.selectedValue());
+                    prefs.setOpusBitrateKbps(opusBitrateSelect.selectedValue());
+                    prefs.setGamepadHoldSec(gamepadHoldSelect.selectedValue());
+                    prefs.setCenterFocus(centerFocusSelect.selectedValue());
                     prefs.setNoAudio(noAudioToggle.isChecked());
                     prefs.setLocalCursor(localCursorToggle.isChecked());
                     prefs.saveQualitySettings(edits[0], edits[1], edits[2], vol, miniEnabled, subframes.isChecked(), tuning);
@@ -517,10 +598,19 @@ final class QualitySettingsDialog {
         return control;
     }
 
-    private record SliderRow(TextView titleView, SeekBar seekBar) { }
+    private record SliderRow(TextView titleView, TextView valueView, SeekBar seekBar) { }
 
     private SliderRow addSliderRow(LinearLayout panel, String title, String unit,
                                    int min, int max, int initialValue,
+                                   String helpText, BiConsumer<String, String> showHelp,
+                                   Runnable onChanged) {
+        return addSliderRow(panel, title, min, max, initialValue,
+                v -> v + " " + unit, helpText, showHelp, onChanged);
+    }
+
+    private SliderRow addSliderRow(LinearLayout panel, String title,
+                                   int min, int max, int initialValue,
+                                   java.util.function.IntFunction<String> formatter,
                                    String helpText, BiConsumer<String, String> showHelp,
                                    Runnable onChanged) {
         var container = new LinearLayout(ui.context());
@@ -531,18 +621,19 @@ final class QualitySettingsDialog {
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         var titleView = ui.label(title, 13, UiKit.TEXT);
-        var valueView = ui.label(initialValue + " " + unit, 12, UiKit.ACCENT);
+        var valueView = ui.label(formatter.apply(initialValue), 12, UiKit.ACCENT);
         header.addView(titleView, new LinearLayout.LayoutParams(0, -2, 1f));
         header.addView(valueView, new LinearLayout.LayoutParams(-2, -2));
 
         var bar = new SeekBar(ui.context());
         bar.setMin(min);
         bar.setMax(max);
+        bar.setKeyProgressIncrement(1);
         bar.setProgress(initialValue);
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {
             @Override
             public void onProgressChanged(SeekBar seekBar, int progress, boolean fromUser) {
-                valueView.setText(progress + " " + unit);
+                valueView.setText(formatter.apply(progress));
                 if (fromUser) showHelp.accept(titleView.getText().toString(), helpText);
                 onChanged.run();
             }
@@ -560,6 +651,6 @@ final class QualitySettingsDialog {
         container.addView(bar, new LinearLayout.LayoutParams(-1, -2));
         panel.addView(container, new LinearLayout.LayoutParams(-1, -2));
         addRowDivider(panel);
-        return new SliderRow(titleView, bar);
+        return new SliderRow(titleView, valueView, bar);
     }
 }

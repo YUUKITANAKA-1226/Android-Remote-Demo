@@ -57,7 +57,7 @@ internal sealed class AdaptiveTier
     public readonly record struct Tier(int Height, int Fps);
 
     private readonly Tier[] tiers;
-    private readonly int ceilingBitrate;
+    private readonly int ceilingBitrateKbps;
     private int index;
     private int baselineRtt = int.MaxValue;
     private int congestedSamples, healthySamples;
@@ -105,7 +105,7 @@ internal sealed class AdaptiveTier
         {
             if (tiers[i].Height <= sessionHeight && tiers[i].Fps <= sessionFps) { index = i; break; }
         }
-        ceilingBitrate = sessionBitrate;
+        ceilingBitrateKbps = sessionBitrate <= 50 ? sessionBitrate * 1000 : sessionBitrate;
     }
 
     public Tier Current => tiers[index];
@@ -140,7 +140,10 @@ internal sealed class AdaptiveTier
     // The ABR bitrate ceiling for the current tier, never above the session
     // bitrate (the user asked for at most that much).
     public int CurrentBitrateCeiling() =>
-        Math.Min(ceilingBitrate, TierBitrateCeiling(tiers[index].Height, tiers[index].Fps));
+        Math.Max(1, CurrentBitrateCeilingKbps() / 1000);
+
+    public int CurrentBitrateCeilingKbps() =>
+        Math.Min(ceilingBitrateKbps, TierBitrateCeiling(tiers[index].Height, tiers[index].Fps) * 1000);
 
     // Move the tier index directly (used by the failure-recovery revert).
     // Returns false when the index is out of range.

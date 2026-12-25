@@ -40,7 +40,7 @@ internal sealed class SharedVirtualGamepad(Action<string> log) : IAsyncDisposabl
 
     private void ForwardRumble(byte left, byte right) => RumbleChanged?.Invoke(left, right);
 
-    public VirtualGamepadLease? Acquire()
+    public VirtualGamepadLease? Acquire(int holdSeconds = 60)
     {
         IVirtualGamepad? stale = null;
         IVirtualGamepad? current;
@@ -66,7 +66,7 @@ internal sealed class SharedVirtualGamepad(Action<string> log) : IAsyncDisposabl
             refCount++;
         }
         if (stale != null) _ = DisposeQuietlyAsync(stale);
-        return new VirtualGamepadLease(this, current);
+        return new VirtualGamepadLease(this, current, holdSeconds);
     }
 
     internal IVirtualGamepad GetOrRestart(IVirtualGamepad fallback)
@@ -94,7 +94,7 @@ internal sealed class SharedVirtualGamepad(Action<string> log) : IAsyncDisposabl
         return current ?? fallback;
     }
 
-    internal void Release(IVirtualGamepad released)
+    internal void Release(IVirtualGamepad released, int holdSeconds = 60)
     {
         CancellationTokenSource? delayCts = null;
         lock (gate)
@@ -112,17 +112,21 @@ internal sealed class SharedVirtualGamepad(Action<string> log) : IAsyncDisposabl
             }
             graceCancel?.Cancel();
             graceCancel?.Dispose();
+            graceCancel = null;
+            // holdSeconds < 0 means keep the virtual gamepad attached until the host exits.
+            if (holdSeconds < 0) return;
+            int clampedSec = Math.Clamp(holdSeconds, 1, 3600);
             delayCts = new CancellationTokenSource();
             graceCancel = delayCts;
-            _ = DisposeAfterGraceAsync(current, delayCts);
+            _ = DisposeAfterGraceAsync(current, delayCts, TimeSpan.FromSeconds(clampedSec));
         }
     }
 
-    private async Task DisposeAfterGraceAsync(IVirtualGamepad target, CancellationTokenSource delayCts)
+    private async Task DisposeAfterGraceAsync(IVirtualGamepad target, CancellationTokenSource delayCts, TimeSpan grace)
     {
         try
         {
-            await Task.Delay(TimeSpan.FromMilliseconds(1500), delayCts.Token);
+            await Task.Delay(grace, delayCts.Token);
         }
         catch (OperationCanceledException) { return; }
 
@@ -187,14 +191,14 @@ internal sealed class RumbleThrottle
     }
 }
 
-internal sealed class VirtualGamepadLease(SharedVirtualGamepad owner, IVirtualGamepad gamepad) : IDisposable
+internal sealed class VirtualGamepadLease(SharedVirtualGamepad owner, IVirtualGamepad gamepad, int holdSeconds = 60) : IDisposable
 {
     private int released;
     public IVirtualGamepad Gamepad => Volatile.Read(ref released) == 0 ? owner.GetOrRestart(gamepad) : gamepad;
 
     public void Dispose()
     {
-        if (Interlocked.Exchange(ref released, 1) == 0) owner.Release(gamepad);
+        if (Interlocked.Exchange(ref released, 1) == 0) owner.Release(gamepad, holdSeconds);
     }
 }
 

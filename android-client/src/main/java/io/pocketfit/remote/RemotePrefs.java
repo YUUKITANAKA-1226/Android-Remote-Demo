@@ -440,41 +440,84 @@ final class RemotePrefs {
         return base.length() > 14 ? base.substring(0, 14) + "…" : base;
     }
 
-    record QualityProfile(int height, int fps, int bitrate, int videoCodec,
+    static final int MIN_BITRATE_KBPS = 500;
+    static final int MAX_BITRATE_KBPS = 50_000;
+    static final int BITRATE_STEP_KBPS = 500;
+
+    static int clampBitrateKbps(int kbps) {
+        int clamped = Math.max(MIN_BITRATE_KBPS, Math.min(MAX_BITRATE_KBPS, kbps));
+        int stepped = ((clamped + BITRATE_STEP_KBPS / 2) / BITRATE_STEP_KBPS) * BITRATE_STEP_KBPS;
+        return Math.max(MIN_BITRATE_KBPS, Math.min(MAX_BITRATE_KBPS, stepped));
+    }
+
+    // Stored values 1..50 are legacy integer Mbps; 500..50000 are integer kbps (Issue #59).
+    static int normalizeStoredBitrateKbps(int stored, int defaultKbps) {
+        if (stored >= 1 && stored <= 50) return stored * 1000;
+        if (stored >= MIN_BITRATE_KBPS && stored <= MAX_BITRATE_KBPS) return clampBitrateKbps(stored);
+        return clampBitrateKbps(defaultKbps);
+    }
+
+    static String formatBitrateMbps(int kbps) {
+        int norm = clampBitrateKbps(kbps);
+        if (norm % 1000 == 0) return (norm / 1000) + " Mbps";
+        return String.format(java.util.Locale.US, "%.1f Mbps", norm / 1000.0);
+    }
+
+    static int vbrMaxBitrateKbps(int avgKbps) {
+        return Math.min(MAX_BITRATE_KBPS, Math.max(avgKbps * 3, avgKbps + 1000));
+    }
+
+    record QualityProfile(int height, int fps, int bitrateKbps, int videoCodec,
                           boolean preferOpus, boolean preferUdp, boolean adaptiveBitrate, int audioBufferMs) {
-        QualityProfile withQuality(int height, int fps, int bitrate) {
-            return new QualityProfile(height, fps, bitrate, videoCodec, preferOpus, preferUdp, adaptiveBitrate, audioBufferMs);
+        QualityProfile {
+            bitrateKbps = normalizeStoredBitrateKbps(bitrateKbps, 20_000);
+        }
+
+        int bitrate() {
+            return Math.max(1, Math.min(50, (bitrateKbps + 500) / 1000));
+        }
+
+        QualityProfile withQuality(int height, int fps, int bitrateMbps) {
+            int kbps = bitrateMbps <= 50 ? bitrateMbps * 1000 : bitrateMbps;
+            return new QualityProfile(height, fps, kbps, videoCodec, preferOpus, preferUdp, adaptiveBitrate, audioBufferMs);
         }
     }
 
     static QualityProfile lowLatencyProfile() {
         return new QualityProfile(
-                1080, 60, 25, defaultVideoCodec(),
+                1080, 60, 25_000, defaultVideoCodec(),
                 true, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
     }
 
     static QualityProfile mobileDataSaverProfile() {
         return new QualityProfile(
-                720, 30, 2, defaultVideoCodec(),
+                720, 30, 2_000, defaultVideoCodec(),
                 true, true, true, StreamAudio.DEFAULT_BALANCED_MS);
     }
 
     static QualityProfile ultraDataSaverProfile() {
         return new QualityProfile(
-                540, 30, 1, defaultVideoCodec(),
+                540, 30, 1_000, defaultVideoCodec(),
                 true, true, true, StreamAudio.DEFAULT_BALANCED_MS);
     }
 
     static QualityProfile extremeDataSaverProfile() {
         return new QualityProfile(
-                480, 30, 1, defaultVideoCodec(),
+                480, 30, 500, defaultVideoCodec(),
                 true, true, true, StreamAudio.DEFAULT_BALANCED_MS);
     }
 
     static double estimateTotalMbps(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
                                     boolean ultraLow, boolean noAudio) {
-        double videoMbps = (!isUsb && ultraLow) ? 0.5 : p.bitrate();
-        double audioMbps = noAudio ? 0.0 : (p.preferOpus() ? ((!isUsb && ultraLow) ? 0.048 : 0.128) : 1.536);
+        return estimateTotalMbps(p, isUsb, isDual, fecSplit, ultraLow, noAudio,
+                ultraLow ? 48 : DEFAULT_OPUS_BITRATE_KBPS);
+    }
+
+    static double estimateTotalMbps(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
+                                    boolean ultraLow, boolean noAudio, int opusBitrateKbps) {
+        double videoMbps = (!isUsb && ultraLow) ? 0.5 : (p.bitrateKbps() / 1000.0);
+        double opusMbps = Math.max(24, Math.min(256, opusBitrateKbps)) / 1000.0;
+        double audioMbps = noAudio ? 0.0 : (p.preferOpus() ? ((!isUsb && ultraLow) ? 0.048 : opusMbps) : 1.536);
         double overhead = (isUsb || !p.preferUdp()) ? 1.04
                 : (isDual && !fecSplit) ? 2.25
                 : 1.15;
@@ -483,7 +526,13 @@ final class RemotePrefs {
 
     static String formatDataUsageCompact(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
                                          boolean ultraLow, boolean noAudio) {
-        double gbPerHour = estimateTotalMbps(p, isUsb, isDual, fecSplit, ultraLow, noAudio) * 0.45;
+        return formatDataUsageCompact(p, isUsb, isDual, fecSplit, ultraLow, noAudio,
+                ultraLow ? 48 : DEFAULT_OPUS_BITRATE_KBPS);
+    }
+
+    static String formatDataUsageCompact(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
+                                         boolean ultraLow, boolean noAudio, int opusBitrateKbps) {
+        double gbPerHour = estimateTotalMbps(p, isUsb, isDual, fecSplit, ultraLow, noAudio, opusBitrateKbps) * 0.45;
         if (gbPerHour < 1.0) {
             return String.format(java.util.Locale.US, "約 %d MB/h", Math.round(gbPerHour * 1000.0));
         }
@@ -507,7 +556,7 @@ final class RemotePrefs {
 
     static QualityProfile recommendedDualProfile() {
         return new QualityProfile(
-                1080, 90, 30, defaultVideoCodec(),
+                1080, 90, 30_000, defaultVideoCodec(),
                 true, true, false, StreamAudio.DEFAULT_VIDEO_PRIORITY_MS);
     }
 
@@ -529,7 +578,8 @@ final class RemotePrefs {
 
     int height() { return getIntPc(KEY_HEIGHT, 1080); }
     int fps() { return getIntPc(KEY_FPS, 60); }
-    int bitrate() { return getIntPc(KEY_BITRATE, 20); }
+    int bitrateKbps() { return normalizeStoredBitrateKbps(getIntPc(KEY_BITRATE, 20_000), 20_000); }
+    int bitrate() { return Math.max(1, Math.min(50, (bitrateKbps() + 500) / 1000)); }
     int volume() { return prefs.getInt(KEY_VOLUME, 70); }
     boolean adaptiveBitrate() { return getBoolPc(KEY_ADAPTIVE_BITRATE, false); }
     boolean preferOpus() { return getBoolPc(KEY_PREFER_OPUS, true); }
@@ -539,7 +589,7 @@ final class RemotePrefs {
     void setLocalCursor(boolean enabled) { prefs.edit().putBoolean(KEY_LOCAL_CURSOR, enabled).apply(); }
 
     QualityProfile singleProfile() {
-        return new QualityProfile(height(), fps(), bitrate(), videoCodec(),
+        return new QualityProfile(height(), fps(), bitrateKbps(), videoCodec(),
                 preferOpus(), preferUdp(), adaptiveBitrate(), audioBufferMs());
     }
 
@@ -554,7 +604,7 @@ final class RemotePrefs {
         return new QualityProfile(
                 getIntPc(KEY_DUAL_HEIGHT, rec.height()),
                 getIntPc(KEY_DUAL_FPS, rec.fps()),
-                getIntPc(KEY_DUAL_BITRATE, rec.bitrate()),
+                normalizeStoredBitrateKbps(getIntPc(KEY_DUAL_BITRATE, rec.bitrateKbps()), rec.bitrateKbps()),
                 codec,
                 getBoolPc(KEY_DUAL_PREFER_OPUS, rec.preferOpus()),
                 true,
@@ -570,7 +620,8 @@ final class RemotePrefs {
     QualityProfile usbProfile() {
         var old = new RemotePrefs(prefs).singleProfile();
         return new QualityProfile(prefs.getInt("usb_height", old.height()),
-                prefs.getInt("usb_fps", old.fps()), prefs.getInt("usb_bitrate", old.bitrate()),
+                prefs.getInt("usb_fps", old.fps()),
+                normalizeStoredBitrateKbps(prefs.getInt("usb_bitrate", old.bitrateKbps()), old.bitrateKbps()),
                 validCodecOr(prefs.getInt("usb_video_codec", old.videoCodec()), old.videoCodec()),
                 prefs.getBoolean("usb_opus", old.preferOpus()), false,
                 prefs.getBoolean("usb_abr", old.adaptiveBitrate()),
@@ -585,7 +636,7 @@ final class RemotePrefs {
         var editor = prefs.edit();
         putIntPc(editor, KEY_HEIGHT, single.height());
         putIntPc(editor, KEY_FPS, single.fps());
-        putIntPc(editor, KEY_BITRATE, single.bitrate());
+        putIntPc(editor, KEY_BITRATE, single.bitrateKbps());
         putIntPc(editor, KEY_VIDEO_CODEC, single.videoCodec());
         putBoolPc(editor, KEY_PREFER_HEVC_LEGACY, single.videoCodec() == StreamMedia.CODEC_HEVC);
         putBoolPc(editor, KEY_PREFER_OPUS, single.preferOpus());
@@ -595,13 +646,13 @@ final class RemotePrefs {
         putBoolPc(editor, KEY_PREFER_AUDIO_LEGACY, sAudio >= 75);
         putIntPc(editor, KEY_DUAL_HEIGHT, dual.height());
         putIntPc(editor, KEY_DUAL_FPS, dual.fps());
-        putIntPc(editor, KEY_DUAL_BITRATE, dual.bitrate());
+        putIntPc(editor, KEY_DUAL_BITRATE, dual.bitrateKbps());
         putIntPc(editor, KEY_DUAL_VIDEO_CODEC, dual.videoCodec());
         putBoolPc(editor, KEY_DUAL_PREFER_OPUS, dual.preferOpus());
         putBoolPc(editor, KEY_DUAL_ADAPTIVE_BITRATE, dual.adaptiveBitrate());
         putIntPc(editor, KEY_DUAL_AUDIO_BUFFER_MS, dAudio);
         editor.putInt("usb_height", usb.height()).putInt("usb_fps", usb.fps())
-                .putInt("usb_bitrate", usb.bitrate()).putInt("usb_video_codec", usb.videoCodec())
+                .putInt("usb_bitrate", usb.bitrateKbps()).putInt("usb_video_codec", usb.videoCodec())
                 .putBoolean("usb_opus", usb.preferOpus()).putBoolean("usb_abr", usb.adaptiveBitrate())
                 .putInt("usb_audio_buffer_ms", StreamAudio.clampBufferMs(usb.audioBufferMs()));
         editor.putInt(KEY_VOLUME, volume)
@@ -700,10 +751,92 @@ final class RemotePrefs {
         editor.apply();
     }
 
+    static final int CENTER_FOCUS_OFF = 0;
+    static final int CENTER_FOCUS_STRONG = 1;
+    static final int CENTER_FOCUS_CHROMA = 2;
+    static final int DEFAULT_OPUS_BITRATE_KBPS = 128;
+    static final int DEFAULT_KEYFRAME_INTERVAL_MS = 1000;
+    static final int DEFAULT_GAMEPAD_HOLD_SEC = 60;
+    static final int RATE_CONTROL_CBR = 0;
+    static final int RATE_CONTROL_CQP = 1;
+    static final int RATE_CONTROL_VBR = 2;
+    static final int ENCODE_QUALITY_FAST = 0;
+    static final int ENCODE_QUALITY_HIGH = 1;
+    static final int ENCODE_QUALITY_LOOKAHEAD = 2;
+    private static final String KEY_CENTER_FOCUS = "center_focus_mode";
+    private static final String KEY_OPUS_BITRATE_KBPS = "opus_bitrate_kbps";
+    private static final String KEY_KEYFRAME_INTERVAL_MS = "keyframe_interval_ms";
+    private static final String KEY_GAMEPAD_HOLD_SEC = "gamepad_hold_sec";
+    private static final String KEY_RATE_CONTROL = "rate_control_mode";
+    private static final String KEY_ENCODE_QUALITY = "encode_quality_mode";
+
     boolean ultraLow() { return getBoolPc(KEY_ULTRA_LOW, false); }
     void setUltraLow(boolean enabled) {
         var editor = prefs.edit();
         putBoolPc(editor, KEY_ULTRA_LOW, enabled);
+        editor.apply();
+    }
+    int centerFocus() {
+        int saved = getIntPc(KEY_CENTER_FOCUS, CENTER_FOCUS_OFF);
+        return (saved == CENTER_FOCUS_STRONG || saved == CENTER_FOCUS_CHROMA) ? saved : CENTER_FOCUS_OFF;
+    }
+    void setCenterFocus(int mode) {
+        int norm = (mode == CENTER_FOCUS_STRONG || mode == CENTER_FOCUS_CHROMA) ? mode : CENTER_FOCUS_OFF;
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_CENTER_FOCUS, norm);
+        editor.apply();
+    }
+    int opusBitrateKbps() {
+        int saved = getIntPc(KEY_OPUS_BITRATE_KBPS, DEFAULT_OPUS_BITRATE_KBPS);
+        return (saved >= 24 && saved <= 256) ? saved : DEFAULT_OPUS_BITRATE_KBPS;
+    }
+    void setOpusBitrateKbps(int kbps) {
+        int norm = (kbps >= 24 && kbps <= 256) ? kbps : DEFAULT_OPUS_BITRATE_KBPS;
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_OPUS_BITRATE_KBPS, norm);
+        editor.apply();
+    }
+    int keyframeIntervalMs() {
+        int saved = getIntPc(KEY_KEYFRAME_INTERVAL_MS, DEFAULT_KEYFRAME_INTERVAL_MS);
+        return (saved >= 500 && saved <= 10_000) ? saved : DEFAULT_KEYFRAME_INTERVAL_MS;
+    }
+    void setKeyframeIntervalMs(int ms) {
+        int norm = (ms >= 500 && ms <= 10_000) ? ms : DEFAULT_KEYFRAME_INTERVAL_MS;
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_KEYFRAME_INTERVAL_MS, norm);
+        editor.apply();
+    }
+    int gamepadHoldSec() {
+        int saved = getIntPc(KEY_GAMEPAD_HOLD_SEC, DEFAULT_GAMEPAD_HOLD_SEC);
+        return (saved == -1 || (saved >= 1 && saved <= 3600)) ? saved : DEFAULT_GAMEPAD_HOLD_SEC;
+    }
+    void setGamepadHoldSec(int sec) {
+        int norm = (sec == -1 || (sec >= 1 && sec <= 3600)) ? sec : DEFAULT_GAMEPAD_HOLD_SEC;
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_GAMEPAD_HOLD_SEC, norm);
+        editor.apply();
+    }
+    int rateControl() {
+        if (containsPc(KEY_RATE_CONTROL)) {
+            int saved = getIntPc(KEY_RATE_CONTROL, RATE_CONTROL_CBR);
+            if (saved == RATE_CONTROL_CBR || saved == RATE_CONTROL_CQP || saved == RATE_CONTROL_VBR) return saved;
+        }
+        return streamTuning().largeVbvBuffer() ? RATE_CONTROL_CQP : RATE_CONTROL_CBR;
+    }
+    void setRateControl(int mode) {
+        int norm = (mode == RATE_CONTROL_CQP || mode == RATE_CONTROL_VBR) ? mode : RATE_CONTROL_CBR;
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_RATE_CONTROL, norm);
+        editor.apply();
+    }
+    int encodeQuality() {
+        int saved = getIntPc(KEY_ENCODE_QUALITY, ENCODE_QUALITY_FAST);
+        return (saved == ENCODE_QUALITY_HIGH || saved == ENCODE_QUALITY_LOOKAHEAD) ? saved : ENCODE_QUALITY_FAST;
+    }
+    void setEncodeQuality(int mode) {
+        int norm = (mode == ENCODE_QUALITY_HIGH || mode == ENCODE_QUALITY_LOOKAHEAD) ? mode : ENCODE_QUALITY_FAST;
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_ENCODE_QUALITY, norm);
         editor.apply();
     }
     boolean noAudio() { return getBoolPc(KEY_NO_AUDIO, false); }
@@ -743,10 +876,11 @@ final class RemotePrefs {
         return Wire.USB_LOOPBACK_HOST.equals(address) ? usbProfile() : profileForMode(wifiMode);
     }
 
-    private static String formatProfileLine(String label, QualityProfile p, boolean dual, boolean ultraLow, boolean noAudio) {
+    private static String formatProfileLine(String label, QualityProfile p, boolean dual, boolean ultraLow, boolean noAudio, int opusKbps) {
         String codec = StreamMedia.codecName(p.videoCodec()) + (p.videoCodec() == StreamMedia.CODEC_H264 ? "" : "優先");
-        String rateTag = ultraLow ? "0.5 Mbps" : (p.bitrate() + " Mbps");
-        String audioTag = noAudio ? "無音" : (p.preferOpus() ? (ultraLow ? "Opus 48k" : "Opus") : "PCM");
+        String rateTag = ultraLow ? "0.5 Mbps（極限）" : formatBitrateMbps(p.bitrateKbps());
+        int effOpus = ultraLow ? 48 : opusKbps;
+        String audioTag = noAudio ? "無音" : (p.preferOpus() ? (effOpus != DEFAULT_OPUS_BITRATE_KBPS ? "Opus " + effOpus + "k" : "Opus") : "PCM");
         String udpTag = dual ? "/UDP×2・FEC分離" : (p.preferUdp() ? "/UDP" : "");
         String abrTag = p.adaptiveBitrate() ? " ABR" : "";
         String bufTag = noAudio ? "" : (" " + p.audioBufferMs() + "ms");
@@ -758,10 +892,11 @@ final class RemotePrefs {
         var single = singleProfile();
         boolean ultra = ultraLow();
         boolean mute = noAudio();
-        return formatProfileLine("USB", usbProfile(), false, false, mute) + "\n"
-                + formatProfileLine("1回線", single, false, ultra, mute)
-                + " · " + formatDataUsageCompact(single, false, false, false, ultra, mute) + "\n"
-                + formatProfileLine("2回線", dualProfile(), true, ultra, mute);
+        int opusKbps = opusBitrateKbps();
+        return formatProfileLine("USB", usbProfile(), false, false, mute, opusKbps) + "\n"
+                + formatProfileLine("1回線", single, false, ultra, mute, opusKbps)
+                + " · " + formatDataUsageCompact(single, false, false, false, ultra, mute, opusKbps) + "\n"
+                + formatProfileLine("2回線", dualProfile(), true, ultra, mute, opusKbps);
     }
 
     StreamClient.Options buildStreamOptions(String ip, String sha, String code,
@@ -790,7 +925,7 @@ final class RemotePrefs {
         int maxHeight = configured.height();
         return new StreamClient.Options(
                 ip, sha, hash, code, registered,
-                profile.height(), profile.fps(), profile.bitrate(), monitor(), profile.videoCodec(),
+                profile.height(), profile.fps(), profile.bitrateKbps(), monitor(), profile.videoCodec(),
                 profile.adaptiveBitrate(), profile.preferOpus(), profile.preferUdp(), rumble(), preferSubframes(),
                 wifiMode, onHotspotSelf, hotspotIp == null ? "" : hotspotIp.trim(),
                 ssid, hotspotPass(), hotspotWpa3(), probeMode, maxFps, maxHeight,

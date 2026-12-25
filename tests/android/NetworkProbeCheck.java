@@ -45,6 +45,60 @@ public final class NetworkProbeCheck {
             throw new AssertionError("15 Mbps probe result: " + step6Res);
         }
 
+        // Issue #51: single packet at 30 Mbps without sent counts must not be rated stable.
+        var singleOnly = NetworkProbe.withDefaults();
+        singleOnly.onProbePacket(8, 0, 16000L);
+        var singleRes = singleOnly.finish(-1, true);
+        if (singleRes.stableBandwidthKbps() != 0 || "良好".equals(singleRes.quality())) {
+            throw new AssertionError("Single-packet probe must not be stable: " + singleRes);
+        }
+
+        // Issue #51: tail cutoff with host-reported sent counts must count tail loss.
+        var tailCut = NetworkProbe.withDefaults();
+        int[] expectedCounts = new int[NetworkProbe.DEFAULT_RATES_KBPS.length];
+        for (int step = 0; step < 9; step++) {
+            expectedCounts[step] = tailCut.expectedPackets(NetworkProbe.DEFAULT_RATES_KBPS[step]);
+        }
+        // Steps 0..7 received completely; step 8 drops the second half (tail cutoff).
+        for (int step = 0; step < 8; step++) {
+            feedCleanStep(tailCut, step, expectedCounts[step], step * 2000L);
+        }
+        feedCleanStep(tailCut, 8, expectedCounts[8] / 2, 16000L);
+        var tailCutRes = tailCut.finish(14, true, expectedCounts, 0);
+        if (tailCutRes.stableBandwidthKbps() != 20000 || tailCutRes.bitrateMbps() != 13) {
+            throw new AssertionError("Tail-cutoff step must not be rated stable: " + tailCutRes);
+        }
+
+        // Issue #51: step where host sending aborted mid-step must not be rated stable.
+        var abortedStep = NetworkProbe.withDefaults();
+        int[] abortedCounts = expectedCounts.clone();
+        abortedCounts[8] = 10;
+        for (int step = 0; step < 8; step++) {
+            feedCleanStep(abortedStep, step, abortedCounts[step], step * 2000L);
+        }
+        feedCleanStep(abortedStep, 8, 10, 16000L);
+        var abortedRes = abortedStep.finish(14, true, abortedCounts, 1 << 8);
+        if (abortedRes.stableBandwidthKbps() != 20000) {
+            throw new AssertionError("Aborted host step must not be rated stable: " + abortedRes);
+        }
+        // Even without abortedMask, far fewer sent packets than expected must not be stable.
+        var shortSentRes = abortedStep.finish(14, true, abortedCounts, 0);
+        if (shortSentRes.stableBandwidthKbps() != 20000) {
+            throw new AssertionError("Under-sent host step must not be rated stable: " + shortSentRes);
+        }
+
+        // Issue #51: full clean reception with host-reported sent counts -> 30 Mbps stable.
+        var reportedFull = NetworkProbe.withDefaults();
+        for (int step = 0; step < 9; step++) {
+            feedCleanStep(reportedFull, step, expectedCounts[step], step * 2000L);
+        }
+        var reportedFullRes = reportedFull.finish(11, true, expectedCounts, 0);
+        if (!reportedFullRes.udpOk() || reportedFullRes.stableBandwidthKbps() != 30000
+                || reportedFullRes.bitrateMbps() != 20 || !"良好".equals(reportedFullRes.quality())
+                || reportedFullRes.lossPct() > 0.01) {
+            throw new AssertionError("Full reported probe result: " + reportedFullRes);
+        }
+
         System.out.println("NetworkProbeCheck passed");
     }
 }

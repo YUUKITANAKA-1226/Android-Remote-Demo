@@ -61,7 +61,14 @@ final class QualityImpactPanel {
     void update(RemotePrefs.QualityProfile profile, boolean isUsb, boolean isDual, boolean fecSplit,
                 boolean cqp, boolean ultraLow, boolean noAudio,
                 boolean subframes, boolean localCursor, boolean fsr, boolean interp) {
-        Metrics m = evaluate(profile, isUsb, isDual, fecSplit, cqp, ultraLow, noAudio,
+        update(profile, isUsb, isDual, fecSplit, cqp, ultraLow, noAudio,
+                RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS, subframes, localCursor, fsr, interp);
+    }
+
+    void update(RemotePrefs.QualityProfile profile, boolean isUsb, boolean isDual, boolean fecSplit,
+                boolean cqp, boolean ultraLow, boolean noAudio, int opusBitrateKbps,
+                boolean subframes, boolean localCursor, boolean fsr, boolean interp) {
+        Metrics m = evaluate(profile, isUsb, isDual, fecSplit, cqp, ultraLow, noAudio, opusBitrateKbps,
                 subframes, localCursor, fsr, interp);
         qualityRow.set(m.qualityScore(), m.qualityText());
         latencyRow.set(m.latencyScore(), m.latencyText());
@@ -72,9 +79,16 @@ final class QualityImpactPanel {
     static Metrics evaluate(RemotePrefs.QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
                             boolean cqp, boolean ultraLow, boolean noAudio,
                             boolean subframes, boolean localCursor, boolean fsr, boolean interp) {
+        return evaluate(p, isUsb, isDual, fecSplit, cqp, ultraLow, noAudio,
+                RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS, subframes, localCursor, fsr, interp);
+    }
+
+    static Metrics evaluate(RemotePrefs.QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
+                            boolean cqp, boolean ultraLow, boolean noAudio, int opusBitrateKbps,
+                            boolean subframes, boolean localCursor, boolean fsr, boolean interp) {
         boolean effectiveUltraLow = !isUsb && ultraLow;
         boolean effectiveInterp = interp && p.fps() >= 30;
-        double effectiveMbps = effectiveUltraLow ? 0.5 : p.bitrate();
+        double effectiveMbps = effectiveUltraLow ? 0.5 : (p.bitrateKbps() / 1000.0);
 
         // 1. Visual quality & smoothness (0..100, higher is better)
         int resPts = switch (p.height()) {
@@ -125,13 +139,13 @@ final class QualityImpactPanel {
                 : latencyScore >= 28 ? "やや遅め" : "遅延大";
 
         // 3. Data usage (0..100, higher is heavier)
-        double totalMbps = RemotePrefs.estimateTotalMbps(p, isUsb, isDual, fecSplit, effectiveUltraLow, noAudio);
+        double totalMbps = RemotePrefs.estimateTotalMbps(p, isUsb, isDual, fecSplit, effectiveUltraLow, noAudio, opusBitrateKbps);
         // CQP / ABR reduce actual average usage compared to the configured ceiling.
         double expectedFactor = (cqp ? 0.65 : 1.0) * (p.adaptiveBitrate() ? 0.90 : 1.0);
         double shownMbps = totalMbps * expectedFactor;
         double dataNorm = Math.log(shownMbps / 0.4 + 1.0) / Math.log(55.0 / 0.4 + 1.0);
         int dataScore = clamp100((int) Math.round(100.0 * clamp01(dataNorm)));
-        String compactUsage = RemotePrefs.formatDataUsageCompact(p, isUsb, isDual, fecSplit, effectiveUltraLow, noAudio);
+        String compactUsage = RemotePrefs.formatDataUsageCompact(p, isUsb, isDual, fecSplit, effectiveUltraLow, noAudio, opusBitrateKbps);
         String dataText = (cqp || p.adaptiveBitrate()) ? "最大 " + compactUsage : compactUsage;
 
         // 4. Device / PC load & battery drain (0..100, higher is heavier)

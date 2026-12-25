@@ -864,6 +864,10 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void connectWithMode(int mode) {
+        launchWithMode(mode, StreamClient.PROBE_MODE_OFF, null, true);
+    }
+
+    private void launchWithMode(int mode, int probeMode, RemotePrefs.QualityProfile overrideProfile, boolean saveWifiMode) {
         String ip = selectedIp.trim();
         if (!Wire.validIp(ip)) {
             homeUi.setNetworkState("接続先PCが未選択です（「PCを探す」または「接続詳細」から設定）");
@@ -887,15 +891,18 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             // セッショントークンが有効なら PIN 入力を省略する（設計書 3.3）。
             // インターネットモードでは LAN ペアリング用の manualPin を伝播させない。
             if (RemoteSessionTokenStore.get(selectedFingerprint) != null) {
-                startPlayback(tailscaleIp, selectedFingerprint, "", RemotePrefs.WIFI_MODE_NORMAL, true, null);
+                startPlayback(tailscaleIp, selectedFingerprint, "", RemotePrefs.WIFI_MODE_NORMAL,
+                        probeMode, overrideProfile, true, null);
                 return;
             }
             dialogs.showRemotePin(pin -> startPlayback(tailscaleIp, selectedFingerprint, "",
-                    RemotePrefs.WIFI_MODE_NORMAL, true, pin));
+                    RemotePrefs.WIFI_MODE_NORMAL, probeMode, overrideProfile, true, pin));
             return;
         }
-        prefs.setWifiMode(mode);
-        refreshWifiModeUi();
+        if (saveWifiMode) {
+            prefs.setWifiMode(mode);
+            refreshWifiModeUi();
+        }
         var host = currentDiscoveredHost();
         boolean needsHotspotCreds = (mode == RemotePrefs.WIFI_MODE_HOTSPOT_ONLY
                 || RemotePrefs.isDualWifiMode(mode))
@@ -905,7 +912,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             dialogs.showHotspotConfig(host == null ? "" : host.hotspotSsid(), () -> {
                 refreshWifiModeUi();
                 if (!effectiveHotspotSsid(currentDiscoveredHost()).isEmpty() && !prefs.hotspotPass().isEmpty()) {
-                    startPlayback(ip, selectedFingerprint, manualPin, mode, false, null);
+                    startPlayback(ip, selectedFingerprint, manualPin, mode, probeMode, overrideProfile, false, null);
                 }
             });
             return;
@@ -915,7 +922,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             homeUi.setNetworkState("付近のWi-Fiデバイス権限を許可してから再度接続してください");
             return;
         }
-        startPlayback(ip, selectedFingerprint, manualPin, mode, false, null);
+        startPlayback(ip, selectedFingerprint, manualPin, mode, probeMode, overrideProfile, false, null);
     }
 
     private void startPlayback(String ip, String sha, String code, int requestedMode) {
@@ -978,25 +985,23 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void startProbe(int probeMode) {
-        String ip = selectedIp.trim();
-        if (!Wire.validIp(ip)) return;
-        if (!validManualCredentials()) return;
-        startPlayback(ip, selectedFingerprint, manualPin, prefs.wifiMode(), probeMode, null);
+        launchWithMode(prefs.wifiMode(), probeMode, null, false);
     }
 
     private static String formatProbeSummary(String saved) {
         String[] parts = saved.split(",");
         if (parts.length < 9) return saved;
-        return parts[4] + " · " + parts[0] + "kbps · RTT " + parts[1] + "ms · 推奨 "
+        String rtt = "-1".equals(parts[1]) ? "-" : parts[1] + "ms";
+        return parts[4] + " · " + parts[0] + "kbps · RTT " + rtt + " · 推奨 "
                 + parts[5] + "p" + parts[6] + "fps " + parts[7] + "Mbps";
     }
 
-    private void connectAfterProbe(String ip, NetworkProbe.Result result) {
-        var profile = prefs.profileForMode(prefs.wifiMode())
+    private void connectAfterProbe(NetworkProbe.Result result) {
+        int mode = prefs.internetMode() ? RemotePrefs.WIFI_MODE_NORMAL : prefs.wifiMode();
+        var profile = prefs.profileForMode(mode)
                 .withQuality(result.height(), result.fps(), result.bitrateMbps());
         stream = null; // Old probe client already closed; allow the new connection to start.
-        startPlayback(ip, selectedFingerprint, manualPin, prefs.wifiMode(),
-                StreamClient.PROBE_MODE_OFF, profile);
+        launchWithMode(mode, StreamClient.PROBE_MODE_OFF, profile, false);
     }
 
     private void showProbeResult(NetworkProbe.Result result, int probeMode) {
@@ -1010,28 +1015,31 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     .setMessage("UDP 経路が使えませんでした。TCP フォールバックのみで接続します。")
                     .setPositiveButton("接続する", (d, w) -> {
                         stream = null; // Old probe client already closed; allow the new connection to start.
-                        startPlayback(ip, selectedFingerprint, manualPin, prefs.wifiMode());
+                        int mode = prefs.internetMode() ? RemotePrefs.WIFI_MODE_NORMAL : prefs.wifiMode();
+                        launchWithMode(mode, StreamClient.PROBE_MODE_OFF, null, false);
                     })
                     .setNegativeButton("閉じる", (d, w) -> showControls(""))
                     .setOnDismissListener(d -> probeResultShown = false)
                     .show();
             return;
         }
+        int effectiveMode = prefs.internetMode() ? RemotePrefs.WIFI_MODE_NORMAL : prefs.wifiMode();
+        String codecLabel = StreamMedia.codecName(prefs.profileForMode(effectiveMode).videoCodec());
         String text = "回線状態：" + result.quality() + "\n"
                 + "安定通信帯域：" + (result.stableBandwidthKbps() / 1000.0) + " Mbps\n"
                 + "平均RTT：" + (result.avgRttMs() < 0 ? "-" : result.avgRttMs() + " ms") + "\n"
                 + "パケットロス：" + String.format(java.util.Locale.ROOT, "%.1f", result.lossPct()) + "%\n"
                 + "ジッター：" + String.format(java.util.Locale.ROOT, "%.1f", result.jitterMs()) + " ms\n\n"
-                + "推奨設定：" + result.height() + "p" + result.fps() + "fps " + result.bitrateMbps() + "Mbps（HEVC）";
+                + "推奨設定：" + result.height() + "p" + result.fps() + "fps " + result.bitrateMbps() + "Mbps（" + codecLabel + "）";
         if (probeMode == StreamClient.PROBE_MODE_DIAGNOSE_AND_CONNECT) {
             Toast.makeText(this, text, Toast.LENGTH_LONG).show();
-            connectAfterProbe(ip, result);
+            connectAfterProbe(result);
             return;
         }
         new AlertDialog.Builder(this)
                 .setTitle("回線診断結果")
                 .setMessage(text)
-                .setPositiveButton("この設定で接続", (d, w) -> connectAfterProbe(ip, result))
+                .setPositiveButton("この設定で接続", (d, w) -> connectAfterProbe(result))
                 .setNegativeButton("閉じる", (d, w) -> showControls(""))
                 .setOnDismissListener(d -> probeResultShown = false)
                 .show();

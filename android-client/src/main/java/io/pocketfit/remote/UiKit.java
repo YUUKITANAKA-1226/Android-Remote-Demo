@@ -237,6 +237,7 @@ final class UiKit {
         var bar = new SeekBar(context);
         bar.setMin(min);
         bar.setMax(max);
+        bar.setKeyProgressIncrement(1);
         bar.setProgress(value);
         bar.setContentDescription(title);
         bar.setOnSeekBarChangeListener(new SeekBar.OnSeekBarChangeListener() {

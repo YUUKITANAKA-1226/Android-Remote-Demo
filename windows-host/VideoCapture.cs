@@ -2,6 +2,8 @@ using System.Collections.Concurrent;
 using System.Diagnostics;
 using PocketFit.Hosting;
 
+internal enum CenterFocusMode { Off, Strong, ChromaKeep }
+
 internal static class VideoCapture
 {
     private static readonly ConcurrentDictionary<string, bool> FilterSupportCache = new(StringComparer.OrdinalIgnoreCase);
@@ -120,13 +122,51 @@ internal static class VideoCapture
     internal static int GopFrames(int fps, int keyframeIntervalMs) =>
         Math.Clamp((int)Math.Round(fps * Math.Clamp(keyframeIntervalMs, 1, 60_000) / 1000.0), 1, 10_000);
 
+    internal static CenterFocusMode ResolveCenterFocusMode(string? clientRequested, string? configured)
+    {
+        string? raw = Environment.GetEnvironmentVariable("POCKETFIT_CENTER_FOCUS");
+        if (string.IsNullOrWhiteSpace(raw) && !string.IsNullOrWhiteSpace(clientRequested)
+            && !string.Equals(clientRequested, "off", StringComparison.OrdinalIgnoreCase))
+            raw = clientRequested;
+        if (string.IsNullOrWhiteSpace(raw)) raw = configured;
+        return ServiceSettings.NormalizeCenterFocusMode(raw) switch
+        {
+            "strong" => CenterFocusMode.Strong,
+            "chroma" => CenterFocusMode.ChromaKeep,
+            _ => CenterFocusMode.Off
+        };
+    }
+
+    // Issue #58: pre-encode peripheral blur that keeps the center 45%x45% untouched,
+    // ramps smoothly to 75%x75%, and blurs outside (sigma 3.2 px at 540p, scaled by height).
+    // ChromaKeep blurs only Y (planes=1) and preserves Cb/Cr so peripheral enemy colors remain visible.
+    // The static mask is generated once via geq and looped so per-frame cost stays minimal.
+    internal static string BuildCenterFocusGraph(string inputChain, (int Width, int Height) size, int fps,
+        CenterFocusMode mode, string outputFormat)
+    {
+        double sigma = Math.Max(0.8, Math.Round(3.2 * size.Height / 540.0, 2));
+        string sigmaStr = sigma.ToString("0.00", System.Globalization.CultureInfo.InvariantCulture);
+        int planes = mode == CenterFocusMode.ChromaKeep ? 1 : 7;
+        const string ramp = "clip((max(abs(X-W/2)/(W/2),abs(Y-H/2)/(H/2))-0.45)/0.30,0,1)*255";
+        string geq = mode == CenterFocusMode.ChromaKeep
+            ? $"geq=lum='{ramp}':cb=128:cr=128"
+            : $"geq=lum='{ramp}':cb='{ramp}':cr='{ramp}'";
+        string tail = string.IsNullOrEmpty(outputFormat) ? "" : $",format={outputFormat}";
+        return $"{inputChain},format=yuv420p,split[cf_orig][cf_blur];"
+            + $"[cf_blur]gblur=sigma={sigmaStr}:planes={planes}[cf_b];"
+            + $"color=c=black:s={size.Width}x{size.Height}:r={Math.Max(1, fps)},trim=end_frame=1,format=yuv420p,{geq},loop=-1:size=1:start=0[cf_mask];"
+            + $"[cf_orig][cf_b][cf_mask]maskedmerge=planes={planes},setsar=1{tail}";
+    }
+
     public static DesktopProcess CaptureDda(string ffmpeg, string encoder, DxgiMonitor target, bool allowZeroCopy,
         (int Width, int Height) desktop, (int Width, int Height) size, int fps, int bitrate, Action<string> log,
         string? desktopName = null, VideoCodec codec = VideoCodec.H264, int keyframeIntervalMs = 1000,
-        bool largeVbv = false, bool ultraLowBitrate = false, bool drawMouse = true)
+        bool largeVbv = false, bool ultraLowBitrate = false, bool drawMouse = true,
+        CenterFocusMode centerFocus = CenterFocusMode.Off, bool preferVbr = false, int encodeQuality = 0)
     {
-        bool nativeZeroCopy = allowZeroCopy && size == desktop && encoder == "nvenc" && target.IsNvidia;
-        string? gpuScaleStep = allowZeroCopy && size != desktop
+        bool allowHwShortcut = allowZeroCopy && centerFocus == CenterFocusMode.Off;
+        bool nativeZeroCopy = allowHwShortcut && size == desktop && encoder == "nvenc" && target.IsNvidia;
+        string? gpuScaleStep = allowHwShortcut && size != desktop
             ? encoder switch
             {
                 "nvenc" when target.IsNvidia => $",scale_d3d11=width={size.Width}:height={size.Height}:format=nv12",
@@ -147,11 +187,19 @@ internal static class VideoCapture
         else if (!nativeZeroCopy)
         {
             string scaleStep = size == desktop ? "" : $"scale={size.Width}:{size.Height}:flags=fast_bilinear,";
-            string pixelTail = encoder == "nvenc" ? "format=nv12,setsar=1" : "setsar=1,format=yuv420p";
             // Observe frames after fps selection and download, before scaling or encoding.
             string trace = traceDownload ? (Environment.GetEnvironmentVariable("POCKETFIT_PAD_FLASH") == "1"
                 ? "showinfo=checksum=1," : "showinfo=checksum=0,") : "";
-            filterGraph += $",hwdownload,format=bgra,{trace}{scaleStep}{pixelTail}";
+            if (centerFocus != CenterFocusMode.Off)
+            {
+                string pre = $"{filterGraph},hwdownload,format=bgra,{trace}{scaleStep}".TrimEnd(',');
+                filterGraph = BuildCenterFocusGraph(pre, size, fps, centerFocus, encoder == "nvenc" ? "nv12" : "yuv420p");
+            }
+            else
+            {
+                string pixelTail = encoder == "nvenc" ? "format=nv12,setsar=1" : "setsar=1,format=yuv420p";
+                filterGraph += $",hwdownload,format=bgra,{trace}{scaleStep}{pixelTail}";
+            }
         }
 
         var source = new List<string>
@@ -171,7 +219,7 @@ internal static class VideoCapture
             source.AddRange(["-filter_complex_threads", "2"]);
         if (traceDownload) source.AddRange(["-loglevel", "info", "-nostats"]);
         source.AddRange(["-filter_complex", filterGraph, "-an"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv, ultraLowBitrate);
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv, ultraLowBitrate, preferVbr, encodeQuality);
         void TraceLine(string line)
         {
             if (!line.Contains("Parsed_showinfo_", StringComparison.Ordinal)) log(line);
@@ -186,7 +234,8 @@ internal static class VideoCapture
 
     public static DesktopProcess CaptureGdi(string ffmpeg, string encoder, (int Left, int Top, int Width, int Height) monitor,
         (int Width, int Height) size, int fps, int bitrate, Action<string> log, string? desktopName = null, VideoCodec codec = VideoCodec.H264,
-        int keyframeIntervalMs = 1000, bool largeVbv = false, bool ultraLowBitrate = false, bool drawMouse = true)
+        int keyframeIntervalMs = 1000, bool largeVbv = false, bool ultraLowBitrate = false, bool drawMouse = true,
+        CenterFocusMode centerFocus = CenterFocusMode.Off, bool preferVbr = false, int encodeQuality = 0)
     {
         string scaleStep = (size.Width == monitor.Width && size.Height == monitor.Height)
             ? ""
@@ -197,13 +246,22 @@ internal static class VideoCapture
             "-fflags", "nobuffer", "-flags", "low_delay",
             "-f", "gdigrab", "-draw_mouse", drawMouse ? "1" : "0", "-framerate", $"{fps}",
             "-offset_x", $"{monitor.Left}", "-offset_y", $"{monitor.Top}",
-            "-video_size", $"{monitor.Width}x{monitor.Height}", "-i", "desktop", "-an",
+            "-video_size", $"{monitor.Width}x{monitor.Height}", "-i", "desktop", "-an"
+        };
+        if (centerFocus != CenterFocusMode.Off)
+        {
+            string pre = $"[0:v]fps={fps},{scaleStep}".TrimEnd(',');
+            string graph = BuildCenterFocusGraph(pre, size, fps, centerFocus, encoder == "nvenc" ? "nv12" : "yuv420p") + "[cf_out]";
+            source.AddRange(["-filter_complex", graph, "-map", "[cf_out]"]);
+        }
+        else
+        {
             // gdigrab does not cap its output rate (it produced ~380 fps at -framerate 90), so
             // always pin the output to the requested frame rate.
-            "-vf", $"fps={fps},{scaleStep}setsar=1"
-        };
-        if (encoder != "nvenc") source.AddRange(["-pix_fmt", "yuv420p"]);
-        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv, ultraLowBitrate);
+            source.AddRange(["-vf", $"fps={fps},{scaleStep}setsar=1"]);
+            if (encoder != "nvenc") source.AddRange(["-pix_fmt", "yuv420p"]);
+        }
+        AppendEncodingArguments(source, encoder, fps, bitrate, codec, keyframeIntervalMs, largeVbv, ultraLowBitrate, preferVbr, encodeQuality);
         return DesktopProcess.Start(ffmpeg, source, FormatDesktopName(desktopName), aboveNormalPriority: true, log);
     }
 
@@ -214,31 +272,31 @@ internal static class VideoCapture
     private const int UltraLowBitrateKbps = 500;
     private const int UltraLowKeyframeIntervalMs = 3000;
 
+    internal static int NormalizeBitrateKbps(int bitrate) =>
+        bitrate <= 50 ? Math.Clamp(bitrate, 1, 50) * 1000 : Math.Clamp(bitrate, 500, 50_000);
+
+    internal static int VbrMaxBitrateKbps(int avgKbps) =>
+        Math.Min(50_000, Math.Max(avgKbps * 3, avgKbps + 1000));
+
     private static void AppendEncodingArguments(List<string> source, string encoder, int fps, int bitrate, VideoCodec codec,
-        int keyframeIntervalMs, bool largeVbv = false, bool ultraLowBitrate = false)
+        int keyframeIntervalMs, bool largeVbv = false, bool ultraLowBitrate = false, bool preferVbr = false, int encodeQuality = 0)
     {
-        // VBV buffer. The default (~2 frames) starves P-frames to save bits for
-        // the next I-frame, so every keyframe looks sharper than the P-frames
-        // around it and the picture pulses once per GOP (the A5 ~1/sec flicker,
-        // Issue #26; confirmed by video analysis 2026-12-10: the flicker follows
-        // the keyframe interval). A larger buffer (~0.5s of bits) lets the rate
-        // controller smooth quality across the GOP. It is opt-in per PC via the
-        // client's advanced tuning ("vbvbig" hello token) because the default
-        // buffer works well on other PCs; cost is possibly a bit more encoder
-        // latency, acceptable for the A5's static-content use.
-        // NOTE 2026-12-10: VBV enlargement, VBAQ and VBR all failed to shrink
-        // the pulse (video analysis: diff ~3.0, ~2.7-3.0, unchanged; user also
-        // reports the flicker remains at 30fps, so it is not an fps problem).
-        // So the toggle now switches AMF to CQP (constant QP): every frame is
-        // encoded at the same quality level (QP 28 for I and P), so there is no
-        // I/P quality gap by design. Bitrate is uncontrolled in CQP, but for
-        // the A5's static content it stays low. -b:v/-maxrate/-bufsize are
-        // ignored in CQP mode.
+        // VBV buffer / rate control:
+        // - CBR (default): strict low-latency constant bitrate.
+        // - VBR (preferVbr): keeps average near target bitrate while allowing bursts up to 3x
+        //   during heavy scene changes / ultimate animations.
+        // - CQP (largeVbv && !preferVbr): constant quality (QP 28) on AMF and NVENC.
+        // encodeQuality: 0 = fast/lowest latency (p1), 1 = high quality low latency (p5 + AQ),
+        // 2 = max quality with lookahead (p5 + AQ + rc-lookahead 8).
         int effectiveKeyframeMs = ultraLowBitrate ? Math.Max(keyframeIntervalMs, UltraLowKeyframeIntervalMs) : keyframeIntervalMs;
-        string rateArg = ultraLowBitrate ? $"{UltraLowBitrateKbps}k" : $"{bitrate}M";
+        int effectiveKbps = ultraLowBitrate ? UltraLowBitrateKbps : NormalizeBitrateKbps(bitrate);
+        bool useVbr = preferVbr && !ultraLowBitrate;
+        bool useCqp = largeVbv && !useVbr && !ultraLowBitrate;
+        int maxKbps = useVbr ? VbrMaxBitrateKbps(effectiveKbps) : effectiveKbps;
         int vbvKbps = ultraLowBitrate ? UltraLowBitrateKbps
-            : largeVbv ? Math.Max(bitrate * 500, 500)
-            : Math.Max(bitrate * 2000 / Math.Max(1, fps), 500);
+            : useVbr ? maxKbps
+            : largeVbv ? Math.Max(effectiveKbps / 2, 500)
+            : Math.Max(effectiveKbps * 2 / Math.Max(1, fps), 500);
         string videoEncoder = codec switch
         {
             VideoCodec.Av1 => "av1_nvenc",
@@ -246,21 +304,35 @@ internal static class VideoCapture
             _ => Codec(encoder)
         };
         source.AddRange([
-            "-c:v", videoEncoder, "-g", $"{GopFrames(fps, effectiveKeyframeMs)}", "-bf", "0", "-b:v", rateArg, "-maxrate",
-            rateArg, "-bufsize", $"{vbvKbps}k"
+            "-c:v", videoEncoder, "-g", $"{GopFrames(fps, effectiveKeyframeMs)}", "-bf", "0",
+            "-b:v", $"{effectiveKbps}k", "-maxrate", $"{maxKbps}k", "-bufsize", $"{vbvKbps}k"
         ]);
+        string[] nvencArgs = encodeQuality switch
+        {
+            2 => useCqp
+                ? ["-rc", "constqp", "-qp", "28", "-preset", "p5", "-tune", "hq", "-rc-lookahead", "8", "-spatial-aq", "1", "-temporal-aq", "1", "-forced-idr", "1"]
+                : ["-rc", useVbr ? "vbr" : "cbr", "-preset", "p5", "-tune", "hq", "-rc-lookahead", "8", "-spatial-aq", "1", "-temporal-aq", "1", "-forced-idr", "1"],
+            1 => useCqp
+                ? ["-rc", "constqp", "-qp", "28", "-rc-lookahead", "0", "-preset", "p5", "-tune", "ull", "-zerolatency", "1", "-spatial-aq", "1", "-temporal-aq", "1", "-delay", "0", "-forced-idr", "1"]
+                : ["-rc", useVbr ? "vbr" : "cbr", "-rc-lookahead", "0", "-preset", "p5", "-tune", "ull", "-zerolatency", "1", "-spatial-aq", "1", "-temporal-aq", "1", "-delay", "0", "-forced-idr", "1"],
+            _ => useCqp
+                ? ["-rc", "constqp", "-qp", "28", "-rc-lookahead", "0", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-forced-idr", "1"]
+                : ["-rc", useVbr ? "vbr" : "cbr", "-rc-lookahead", "0", "-preset", "p1", "-tune", "ull", "-zerolatency", "1", "-delay", "0", "-forced-idr", "1"]
+        };
         source.AddRange(encoder switch
         {
-            "nvenc" => [
-                "-rc", "cbr", "-rc-lookahead", "0", "-preset", "p1", "-tune", "ull", "-zerolatency", "1",
-                // The FFmpeg output queue has its own delay setting.
-                "-delay", "0", "-forced-idr", "1"
-            ],
-            "amf" => largeVbv
+            "nvenc" => nvencArgs,
+            "amf" => useCqp
                 ? ["-usage", "ultralowlatency", "-rc", "cqp", "-qp_i", "28", "-qp_p", "28"]
-                : ["-usage", "ultralowlatency", "-rc", "cbr"],
-            "qsv" => ["-preset", "veryfast", "-async_depth", "1", "-look_ahead", "0"],
-            _ => ["-preset", "ultrafast", "-tune", "zerolatency"]
+                : useVbr
+                    ? ["-usage", encodeQuality >= 2 ? "transcoding" : "ultralowlatency", "-rc", "vbr_latency"]
+                    : ["-usage", "ultralowlatency", "-rc", "cbr"],
+            "qsv" => encodeQuality >= 2
+                ? ["-preset", "medium", "-look_ahead", "1", "-look_ahead_depth", "8"]
+                : ["-preset", encodeQuality == 1 ? "fast" : "veryfast", "-async_depth", "1", "-look_ahead", "0"],
+            _ => encodeQuality >= 2
+                ? ["-preset", "faster"]
+                : ["-preset", encodeQuality == 1 ? "veryfast" : "ultrafast", "-tune", "zerolatency"]
         });
         if (codec == VideoCodec.Av1)
         {

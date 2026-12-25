@@ -220,7 +220,7 @@ final class StreamMedia implements AutoCloseable {
     // the new format's first keyframe is decoded. Queued old-format frames
     // are dropped; the display keeps showing the last frame until the new
     // keyframe arrives, so the screen never goes black.
-    void noteFormatChange(int width, int height, int fps, int bitrateMbps) {
+    void noteFormatChange(int width, int height, int fps, int bitrateKbps) {
         if (width < 320 || height < 240 || fps < 1 || fps > 240) return;
         restartWindowEndNs = SystemClock.elapsedRealtimeNanos() + 1_000_000_000L;
         this.fps = fps;
@@ -231,7 +231,7 @@ final class StreamMedia implements AutoCloseable {
             catch (RuntimeException ignored) { }
         }
         Log.i("PocketFitStream", "Video format changed: " + width + "x" + height + " @" + fps
-                + " fps, " + bitrateMbps + " Mbps");
+                + " fps, " + RemotePrefs.formatBitrateMbps(bitrateKbps <= 50 ? bitrateKbps * 1000 : bitrateKbps));
         if (width == this.width && height == this.height) return;
         synchronized (decoderLock) {
             pendingWidth = width;

@@ -13,7 +13,20 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
                   boolean requestOpus5, boolean requestUdp, boolean requestUdpPcm,
                   boolean requestDualUdp, boolean requestFecSplit, boolean requestRumble,
                   boolean requestSubframes, boolean requestLargeVbv, boolean requestUltraLow,
-                  boolean requestNoAudio, boolean requestLocalCursor) {
+                  boolean requestNoAudio, boolean requestLocalCursor, int requestCenterFocus,
+                  int requestOpusBitrateKbps, int requestKeyframeIntervalMs, int requestGamepadHoldSec,
+                  boolean requestVbr, int requestEncodeQuality) {
+    MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOpus,
+               boolean requestOpus5, boolean requestUdp, boolean requestUdpPcm,
+               boolean requestDualUdp, boolean requestFecSplit, boolean requestRumble,
+               boolean requestSubframes, boolean requestLargeVbv, boolean requestUltraLow,
+               boolean requestNoAudio, boolean requestLocalCursor) {
+        this(requestedCodec, requestAdaptive, requestOpus, requestOpus5, requestUdp, requestUdpPcm,
+                requestDualUdp, requestFecSplit, requestRumble, requestSubframes, requestLargeVbv,
+                requestUltraLow, requestNoAudio, requestLocalCursor, RemotePrefs.CENTER_FOCUS_OFF,
+                RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS, RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS, 0, false,
+                RemotePrefs.ENCODE_QUALITY_FAST);
+    }
     enum Fallback { OPTIONAL, COMPATIBLE, FIXED_RATE, H264, EXHAUSTED }
 
     // State is local to one connection. Authentication retries reuse it;
@@ -21,12 +34,28 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
     static final class Attempts {
         private final boolean hasHevc;
         private int codec;
-        private boolean adaptive, opus, udp, dualUdp, fecSplit, rumble, subframes, largeVbv, ultraLow, noAudio, localCursor;
+        private boolean adaptive, opus, udp, dualUdp, fecSplit, rumble, subframes, largeVbv, ultraLow, noAudio, localCursor, vbr;
+        private int centerFocus;
+        private int opusBitrateKbps;
+        private int keyframeIntervalMs;
+        private int gamepadHoldSec;
+        private int encodeQuality;
+        private boolean sendGamepadHold;
         private boolean lowLatencyAudio = true;
 
         Attempts(StreamClient.Options options, boolean hasAv1, boolean hasHevc,
                  boolean opus, boolean udp, boolean dualUdp, boolean largeVbv, boolean ultraLow, boolean noAudio,
                  boolean localCursor) {
+            this(options, hasAv1, hasHevc, opus, udp, dualUdp, largeVbv, ultraLow, noAudio, localCursor,
+                    RemotePrefs.CENTER_FOCUS_OFF, RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS,
+                    RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS, RemotePrefs.DEFAULT_GAMEPAD_HOLD_SEC, false,
+                    RemotePrefs.ENCODE_QUALITY_FAST);
+        }
+
+        Attempts(StreamClient.Options options, boolean hasAv1, boolean hasHevc,
+                 boolean opus, boolean udp, boolean dualUdp, boolean largeVbv, boolean ultraLow, boolean noAudio,
+                 boolean localCursor, int centerFocus, int opusBitrateKbps, int keyframeIntervalMs, int gamepadHoldSec,
+                 boolean vbr, int encodeQuality) {
             this.hasHevc = hasHevc;
             codec = options.videoCodec() == StreamMedia.CODEC_AV1 && hasAv1 ? StreamMedia.CODEC_AV1
                     : options.videoCodec() >= StreamMedia.CODEC_HEVC && hasHevc ? StreamMedia.CODEC_HEVC
@@ -42,6 +71,13 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
             this.ultraLow = ultraLow;
             this.noAudio = noAudio;
             this.localCursor = localCursor;
+            this.centerFocus = centerFocus;
+            this.opusBitrateKbps = opusBitrateKbps;
+            this.keyframeIntervalMs = keyframeIntervalMs;
+            this.gamepadHoldSec = gamepadHoldSec;
+            this.sendGamepadHold = true;
+            this.vbr = vbr;
+            this.encodeQuality = encodeQuality;
         }
 
         MediaOffer offer(boolean legacy) {
@@ -51,11 +87,23 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
             return new MediaOffer(legacy ? StreamMedia.CODEC_H264 : codec, adaptive && !legacy,
                     sendOpus, sendOpus && lowLatencyAudio, sendUdp, !sendOpus && !noAudio && sendUdp && lowLatencyAudio,
                     dual, dual && fecSplit, rumble && !legacy, subframes && !legacy, largeVbv && !legacy,
-                    ultraLow && !legacy, noAudio && !legacy, localCursor && !legacy);
+                    ultraLow && !legacy, noAudio && !legacy, localCursor && !legacy,
+                    legacy ? RemotePrefs.CENTER_FOCUS_OFF : centerFocus,
+                    legacy ? RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS : opusBitrateKbps,
+                    legacy ? RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS : keyframeIntervalMs,
+                    (!legacy && sendGamepadHold) ? gamepadHoldSec : 0,
+                    vbr && !legacy,
+                    legacy ? RemotePrefs.ENCODE_QUALITY_FAST : encodeQuality);
         }
 
         Fallback fallback() {
-            if (fecSplit) fecSplit = false;
+            if (encodeQuality != RemotePrefs.ENCODE_QUALITY_FAST) encodeQuality = RemotePrefs.ENCODE_QUALITY_FAST;
+            else if (vbr) vbr = false;
+            else if (sendGamepadHold) sendGamepadHold = false;
+            else if (opusBitrateKbps != RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS) opusBitrateKbps = RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS;
+            else if (keyframeIntervalMs != RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS) keyframeIntervalMs = RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS;
+            else if (centerFocus != RemotePrefs.CENTER_FOCUS_OFF) centerFocus = RemotePrefs.CENTER_FOCUS_OFF;
+            else if (fecSplit) fecSplit = false;
             else if (localCursor) localCursor = false;
             else if (noAudio) noAudio = false;
             else if (ultraLow) ultraLow = false;
@@ -101,11 +149,23 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
         if (options.maxFps() != 0 && options.maxFps() != options.fps()) features.add("maxfps" + options.maxFps());
         if (options.maxHeight() != 0 && options.maxHeight() != options.height()) features.add("maxh" + options.maxHeight());
         if (requestLargeVbv) features.add("vbvbig");
+        if (requestVbr) features.add("vbr");
+        if (requestEncodeQuality == RemotePrefs.ENCODE_QUALITY_HIGH) features.add("eqhigh");
+        else if (requestEncodeQuality == RemotePrefs.ENCODE_QUALITY_LOOKAHEAD) features.add("eqlook");
         if (requestUltraLow) features.add("ultralow");
         if (requestNoAudio) features.add("noaudio");
         if (requestLocalCursor) features.add("localcursor");
+        if (requestCenterFocus == RemotePrefs.CENTER_FOCUS_STRONG) features.add("cfstrong");
+        else if (requestCenterFocus == RemotePrefs.CENTER_FOCUS_CHROMA) features.add("cfchroma");
+        if (requestOpus && requestOpusBitrateKbps != RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS)
+            features.add("opuskb" + requestOpusBitrateKbps);
+        if (requestKeyframeIntervalMs != RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS)
+            features.add("kfms" + requestKeyframeIntervalMs);
+        if (requestGamepadHoldSec == -1) features.add("padholdinf");
+        else if (requestGamepadHoldSec > 0) features.add("padhold" + requestGamepadHoldSec);
+        if (!requestUltraLow && options.requiresFractionalBitrate()) features.add("kbps" + options.bitrateKbps());
 
-        String quality = options.height() + "\n" + options.fps() + "\n" + options.bitrate();
+        String quality = options.height() + "\n" + options.fps() + "\n" + options.legacyBitrateMbps();
         if (!features.isEmpty() || options.monitor() >= 0) quality += "\n" + options.monitor();
         if (!features.isEmpty()) quality += "\n" + String.join("+", features);
         return new Hello(quality, !features.isEmpty());

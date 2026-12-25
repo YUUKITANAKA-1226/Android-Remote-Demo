@@ -52,6 +52,16 @@ final class NetworkProbe {
             return sent <= 0 ? 100.0 : Math.max(0.0, 100.0 * (sent - received) / sent);
         }
 
+        synchronized double lossPct(int reportedSent) {
+            if (reportedSent <= 0) return 100.0;
+            int sent = Math.max(reportedSent, maxSeq + 1);
+            return Math.max(0.0, 100.0 * (sent - received) / sent);
+        }
+
+        synchronized int receivedCount() {
+            return received;
+        }
+
         synchronized double jitterMs() {
             return jitterSamples == 0 ? 0.0 : jitterSum / jitterSamples;
         }
@@ -59,6 +69,7 @@ final class NetworkProbe {
 
     private final List<StepStat> steps = new ArrayList<>();
     private final int[] ratesKbps;
+    private volatile int stepDurationMs = DEFAULT_STEP_DURATION_MS;
 
     NetworkProbe(int[] ratesKbps) {
         this.ratesKbps = ratesKbps.clone();
@@ -69,12 +80,24 @@ final class NetworkProbe {
         return new NetworkProbe(DEFAULT_RATES_KBPS);
     }
 
+    void setStepDurationMs(int ms) {
+        if (ms >= 500) stepDurationMs = ms;
+    }
+
+    int expectedPackets(int rateKbps) {
+        return (int) Math.max(1L, (long) rateKbps * stepDurationMs / (PACKET_BYTES * 8L));
+    }
+
     void onProbePacket(int step, int seq, long arrivedAtMs) {
         if (step < 0 || step >= steps.size()) return;
         steps.get(step).note(seq, arrivedAtMs);
     }
 
     Result finish(long avgRttMs, boolean udpOk) {
+        return finish(avgRttMs, udpOk, null, 0);
+    }
+
+    Result finish(long avgRttMs, boolean udpOk, int[] sentCounts, int abortedMask) {
         if (!udpOk) {
             return new Result(false, 0, avgRttMs, 100.0, 0.0, "測定不可", 480, 30, 1);
         }
@@ -82,14 +105,25 @@ final class NetworkProbe {
         double totalLoss = 0.0;
         double totalJitter = 0.0;
         int counted = 0;
-        for (StepStat step : steps) {
-            double loss = step.lossPct();
+        for (int i = 0; i < steps.size(); i++) {
+            StepStat step = steps.get(i);
+            boolean hasReported = sentCounts != null && i < sentCounts.length && sentCounts[i] >= 0;
+            boolean aborted = (abortedMask & (1 << i)) != 0;
+            double loss = hasReported ? step.lossPct(sentCounts[i]) : step.lossPct();
             double jitter = step.jitterMs();
             totalLoss += loss;
             totalJitter += jitter;
             counted++;
-            // Stable = highest step whose loss stays under 1%.
-            if (loss < 1.0) stableKbps = step.rateKbps;
+            boolean completeEnough;
+            if (hasReported) {
+                int minExpected = Math.max(2, expectedPackets(step.rateKbps) / 2);
+                completeEnough = !aborted && sentCounts[i] >= minExpected;
+            } else {
+                // Legacy host without per-step sent counts: reject single-packet fragments.
+                completeEnough = !aborted && step.receivedCount() >= 2;
+            }
+            // Stable = highest completed step whose loss stays under 1%.
+            if (completeEnough && loss < 1.0) stableKbps = step.rateKbps;
         }
         double lossPct = counted == 0 ? 100.0 : totalLoss / counted;
         double jitterMs = counted == 0 ? 0.0 : totalJitter / counted;
@@ -99,13 +133,13 @@ final class NetworkProbe {
         int height;
         int fps;
         String quality;
-        if (bitrateMbps >= 15) { height = 1080; fps = 60; quality = "良好"; }
+        if (stableKbps == 0) { height = 480; fps = 30; quality = "極めて悪い"; }
+        else if (bitrateMbps >= 15) { height = 1080; fps = 60; quality = "良好"; }
         else if (bitrateMbps >= 10) { height = 1080; fps = 40; quality = "やや良好"; }
         else if (bitrateMbps >= 6) { height = 1080; fps = 30; quality = "普通"; }
         else if (bitrateMbps >= 4) { height = 900; fps = 30; quality = "やや不安定"; }
         else if (bitrateMbps >= 2) { height = 720; fps = 30; quality = "不安定"; }
-        else if (bitrateMbps >= 1) { height = 540; fps = 30; quality = "かなり悪い"; }
-        else { height = 480; fps = 30; quality = "極めて悪い"; }
+        else { height = 540; fps = 30; quality = "かなり悪い"; }
         return new Result(true, stableKbps, avgRttMs, lossPct, jitterMs, quality, height, fps, bitrateMbps);
     }
 }

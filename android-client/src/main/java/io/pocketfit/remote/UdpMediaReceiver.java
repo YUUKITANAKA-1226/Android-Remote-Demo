@@ -568,8 +568,8 @@ final class UdpMediaReceiver implements AutoCloseable {
             // ask the host to resend the missing shards and hold it for one more grace
             // period. Only once per frame, and never when the queue is overfull.
             if (!pastBudget && activeFrames.size() <= 3 * unitsPerPicture && first.retransmitUntilMs == 0
-                    && onRetransmitRequest != null && first.receivedShards > 0) {
-                int[] missing = first.missingShards(8);
+                    && onRetransmitRequest != null) {
+                int[] missing = first.repairRequest();
                 if (missing.length > 0) {
                     first.retransmitUntilMs = FrameTiming.repairDeadline(first.createdAtMs, now, reorderGraceMs);
                     if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
@@ -706,6 +706,13 @@ final class UdpMediaReceiver implements AutoCloseable {
 
         boolean isComplete() {
             return receivedShards == totalShards;
+        }
+
+        int[] repairRequest() {
+            if (receivedShards > 0) return missingShards(8);
+            // With one XOR parity and two missing data shards, the short tail suffices.
+            if (totalShards == 2 && parity.length == 1 && parity[0] != null) return new int[]{1};
+            return new int[0];
         }
 
         // Missing data shard indices, up to maxCount. Used for selective retransmission.

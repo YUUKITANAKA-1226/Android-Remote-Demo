@@ -97,6 +97,18 @@ public sealed record ServiceSettings
     [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
     public bool? ViiperDeferRelease { get; init; }
 
+    [JsonPropertyName("center_focus_mode")]
+    [JsonIgnore(Condition = JsonIgnoreCondition.WhenWritingNull)]
+    public string? CenterFocusMode { get; init; }
+
+    public static string NormalizeCenterFocusMode(string? value) =>
+        value?.Trim().ToLowerInvariant() switch
+        {
+            "strong" => "strong",
+            "chroma" or "chroma_keep" or "chromakeep" => "chroma",
+            _ => "off"
+        };
+
     public ServiceSettings ClampTuning() => this with
     {
         KeyframeThrottleMs = KeyframeThrottleMsRange.Clamp(KeyframeThrottleMs),
@@ -108,7 +120,8 @@ public sealed record ServiceSettings
         AbrMinMbps = AbrMinMbpsRange.Clamp(AbrMinMbps),
         AbrRecoveryDelayMs = AbrRecoveryDelayMsRange.Clamp(AbrRecoveryDelayMs),
         UdpDropPercent = UdpDropPercentRange.Clamp(UdpDropPercent),
-        UdpBandwidthLimitKbps = UdpBandwidthLimitKbpsRange.Clamp(UdpBandwidthLimitKbps)
+        UdpBandwidthLimitKbps = UdpBandwidthLimitKbpsRange.Clamp(UdpBandwidthLimitKbps),
+        CenterFocusMode = CenterFocusMode is null ? null : NormalizeCenterFocusMode(CenterFocusMode)
     };
 
     internal GamepadTiming ResolveGamepadTiming() => new(

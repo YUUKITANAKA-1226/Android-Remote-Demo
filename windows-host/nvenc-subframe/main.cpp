@@ -622,7 +622,7 @@ public:
         if (library) FreeLibrary(library);
     }
 
-    void open(auto& input, int width, int height, int fps, int bitrate, Codec selectedCodec, int gopFrames = -1) {
+    void open(auto& input, int width, int height, int fps, int bitrateKbps, Codec selectedCodec, int gopFrames = -1, bool vbr = false) {
         codec = selectedCodec;
         const GUID guid = codecGuid(codec);
         if (!library) throw std::runtime_error("NVIDIA encoder driver unavailable");
@@ -675,9 +675,18 @@ public:
             av1.numTileRows = SliceCount;
         }
         auto& rc = config.rcParams;
-        rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
-        rc.averageBitRate = rc.maxBitRate = bitrate * 1'000'000;
-        rc.vbvBufferSize = rc.vbvInitialDelay = std::max(500'000u, rc.averageBitRate * 2 / fps);
+        const uint32_t avgBps = static_cast<uint32_t>(bitrateKbps) * 1'000u;
+        if (vbr) {
+            const uint32_t maxKbps = std::min(50'000u, std::max(static_cast<uint32_t>(bitrateKbps) * 3u, static_cast<uint32_t>(bitrateKbps) + 1000u));
+            rc.rateControlMode = NV_ENC_PARAMS_RC_VBR;
+            rc.averageBitRate = avgBps;
+            rc.maxBitRate = maxKbps * 1'000u;
+            rc.vbvBufferSize = rc.vbvInitialDelay = rc.maxBitRate;
+        } else {
+            rc.rateControlMode = NV_ENC_PARAMS_RC_CBR;
+            rc.averageBitRate = rc.maxBitRate = avgBps;
+            rc.vbvBufferSize = rc.vbvInitialDelay = std::max(500'000u, rc.averageBitRate * 2 / fps);
+        }
         rc.enableLookahead = 0;
         rc.zeroReorderDelay = 1;
         NV_ENC_INITIALIZE_PARAMS init{};
@@ -752,7 +761,7 @@ private:
     NV_ENC_CONFIG active{};
 
 public:
-    void changeRate(int mbps) {
+    void changeRate(int bitrateKbps) {
         NV_ENC_CAPS_PARAM caps{};
         caps.version = NV_ENC_CAPS_PARAM_VER;
         caps.capsToQuery = NV_ENC_CAPS_SUPPORT_DYN_BITRATE_CHANGE;
@@ -760,7 +769,14 @@ public:
         checkNvenc(api.nvEncGetEncodeCaps(session, initial.encodeGUID, &caps, &supported), "Dynamic bitrate caps");
         if (!supported || !api.nvEncReconfigureEncoder) throw std::runtime_error("Dynamic bitrate unavailable");
         auto candidate = active;
-        candidate.rcParams.averageBitRate = candidate.rcParams.maxBitRate = mbps * 1'000'000;
+        const uint32_t avgBps = static_cast<uint32_t>(bitrateKbps) * 1'000u;
+        if (candidate.rcParams.rateControlMode == NV_ENC_PARAMS_RC_VBR) {
+            const uint32_t maxKbps = std::min(50'000u, std::max(static_cast<uint32_t>(bitrateKbps) * 3u, static_cast<uint32_t>(bitrateKbps) + 1000u));
+            candidate.rcParams.averageBitRate = avgBps;
+            candidate.rcParams.maxBitRate = maxKbps * 1'000u;
+        } else {
+            candidate.rcParams.averageBitRate = candidate.rcParams.maxBitRate = avgBps;
+        }
         NV_ENC_RECONFIGURE_PARAMS request{};
         request.version = NV_ENC_RECONFIGURE_PARAMS_VER;
         request.reInitEncodeParams = initial;
@@ -876,8 +892,8 @@ private:
     }
 };
 
-// One outstanding request. Positive values are Mbps, zero acknowledges
-// success, and -1 tells the host to restart at the requested rate.
+// One outstanding request. Positive values are Mbps (1..50) or kbps (500..50000),
+// zero acknowledges success, and -1 tells the host to restart at the requested rate.
 class RateSignal {
     HANDLE mapping = nullptr;
     LONG* slot = nullptr;
@@ -898,8 +914,11 @@ public:
         const LONG rate = InterlockedCompareExchange(slot, 0, 0);
         if (rate <= 0) return;
         try {
-            if (rate > 50) throw std::runtime_error("Invalid rate");
-            encoder.changeRate(rate);
+            int kbps;
+            if (rate >= 1 && rate <= 50) kbps = static_cast<int>(rate) * 1000;
+            else if (rate >= 500 && rate <= 50000) kbps = static_cast<int>(rate);
+            else throw std::runtime_error("Invalid rate");
+            encoder.changeRate(kbps);
             InterlockedExchange(slot, 0);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "NVENC bitrate change: %s\n", e.what());
@@ -915,6 +934,7 @@ int main(int argc, char** argv) {
         bool rateTest = false;
         bool eventCapture = false;
         bool hideCursor = false;
+        bool vbrMode = false;
         int gopFrames = -1;
         while (argc > 7) {
             if (std::strcmp(argv[argc - 1], "--rate-test") == 0) {
@@ -926,6 +946,9 @@ int main(int argc, char** argv) {
             } else if (std::strcmp(argv[argc - 1], "--hide-cursor") == 0) {
                 hideCursor = true;
                 --argc;
+            } else if (std::strcmp(argv[argc - 1], "--vbr") == 0) {
+                vbrMode = true;
+                --argc;
             } else if (argc > 8 && std::strcmp(argv[argc - 2], "--gop-frames") == 0) {
                 gopFrames = argument(argv[argc - 1], 1, 10000);
                 argc -= 2;
@@ -934,13 +957,16 @@ int main(int argc, char** argv) {
             }
         }
         if (argc < 7 || argc > 9)
-            throw std::runtime_error("Expected: adapter output width height fps Mbps [h264|hevc|av1] [frame-limit] [--gop-frames N] [--event-capture] [--hide-cursor]");
+            throw std::runtime_error("Expected: adapter output width height fps bitrate(Mbps|kbps) [h264|hevc|av1] [frame-limit] [--gop-frames N] [--event-capture] [--hide-cursor]");
         const int adapter = argument(argv[1], 0, 63);
         const int output = argument(argv[2], 0, 63);
         const int width = argument(argv[3], 2, 4096);
         const int height = argument(argv[4], 2, 2160);
         const int fps = argument(argv[5], 1, 120);
-        const int bitrate = argument(argv[6], 1, 50);
+        const int rawBitrate = argument(argv[6], 1, 50000);
+        const int bitrateKbps = rawBitrate <= 50 ? rawBitrate * 1000 : rawBitrate;
+        if (bitrateKbps < 500 || bitrateKbps > 50000)
+            throw std::runtime_error("Bitrate must be 1..50 Mbps or 500..50000 kbps");
         Codec codec = Codec::H264;
         uint64_t limit = UINT64_MAX;
         if (argc == 8) {
@@ -955,7 +981,7 @@ int main(int argc, char** argv) {
         if (_setmode(_fileno(stdout), _O_BINARY) < 0) throw std::runtime_error("Cannot configure video output");
         DesktopCapture capture(adapter, output, width, height, fps, !hideCursor);
         Encoder encoder;
-        encoder.open(capture, width, height, fps, bitrate, codec, gopFrames);
+        encoder.open(capture, width, height, fps, bitrateKbps, codec, gopFrames, vbrMode);
         std::fprintf(stderr, "NVENC %s subframe encoder ready (%dx%d, %d FPS)\n", codecLabel(codec), width, height, fps);
         const auto period = std::chrono::duration_cast<Clock::duration>(1s / static_cast<double>(fps));
         // In event-capture mode, arm AcquireNextFrame slightly before the full period elapses so

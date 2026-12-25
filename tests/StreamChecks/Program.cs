@@ -57,6 +57,7 @@ static string ReadyText(VideoCodec codec, params string[] features) =>
 const string readyBase = "1920\n1080\n48000\n2\n60\n2\n1";
 await NvencRateChecks.Run();
 await FramePacingChecks.Run();
+await UdpFecOrderChecks.Run();
 Check(ReadyText(VideoCodec.H264) == readyBase, "legacy H264 READY");
 Check(ReadyText(VideoCodec.Hevc) == readyBase + "\nhevc", "codec-only READY");
 Check(ReadyText(VideoCodec.Av1, "abr", "opus", "opus5") ==
@@ -235,6 +236,73 @@ var defaultCursorHello = StreamHello.Parse(Wire.Hello,
     System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n720\n60\n20\n0\nh264+abr"));
 Check(defaultCursorHello is { LocalCursor: false, Fps: 60 }, "default localcursor is false");
 Console.WriteLine("Local cursor checks passed");
+
+// Issue #59: 0.5 Mbps (500 kbps) step bitrate parsing, normalization, and ABR.
+foreach (int kbps in new[] { 500, 1000, 1500, 2500, 49500, 50000 })
+{
+    int legacyMbps = Math.Clamp((kbps + 500) / 1000, 1, 50);
+    var h = StreamHello.Parse(Wire.Hello,
+        System.Text.Encoding.UTF8.GetBytes($"PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n540\n30\n{legacyMbps}\n0\nh264+abr+kbps{kbps}"));
+    Check(h is { UltraLowBitrate: false } && h.EffectiveBitrateKbps == kbps,
+        $"parse kbps{kbps} hello (got {h?.EffectiveBitrateKbps})");
+}
+foreach (string bad in new[] { "kbps250", "kbps750", "kbps50500", "kbps0" })
+{
+    var h = StreamHello.Parse(Wire.Hello,
+        System.Text.Encoding.UTF8.GetBytes($"PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n540\n30\n1\n0\nh264+{bad}"));
+    Check(h == null, $"invalid {bad} must be rejected");
+}
+Check(defaultCursorHello!.EffectiveBitrateKbps == 20_000, "legacy hello uses Bitrate * 1000");
+Check(VideoCapture.NormalizeBitrateKbps(1) == 1000
+    && VideoCapture.NormalizeBitrateKbps(50) == 50_000
+    && VideoCapture.NormalizeBitrateKbps(500) == 500
+    && VideoCapture.NormalizeBitrateKbps(1500) == 1500
+    && VideoCapture.NormalizeBitrateKbps(49500) == 49500, "NormalizeBitrateKbps");
+var fracAbr = new AdaptiveVideoRate(1500, 500, 10_000);
+long fracNow = 0;
+Check(fracAbr.TargetKbps == 1500 && fracAbr.MaximumKbps == 1500, "fractional ABR initial");
+fracNow += 2000; Check(fracAbr.UpdateKbps(fracNow, 30, 30, 10, 30, true, 0.8) == 0, "1st congested sample");
+fracNow += 2000; Check(fracAbr.UpdateKbps(fracNow, 30, 30, 10, 30, true, 0.8) == 500, "steps down to 500 kbps");
+for (int i = 0; i < 6; i++) { fracNow += 2000; fracAbr.UpdateKbps(fracNow, 30, 30, 10, 30, false, 0.5, 0); }
+fracNow += 2000;
+int recovered = fracAbr.UpdateKbps(fracNow, 30, 30, 10, 30, false, 0.5, 0);
+Check(recovered == 1000 || fracAbr.TargetKbps == 1000, $"steps up to 1000 kbps (got {fracAbr.TargetKbps})");
+Console.WriteLine("0.5 Mbps step bitrate (#59) checks passed");
+
+// Issue #58: center-focus peripheral blur mode normalization and FFmpeg filter graph.
+Check(ServiceSettings.NormalizeCenterFocusMode(null) == "off", "null center focus is off");
+Check(ServiceSettings.NormalizeCenterFocusMode("strong") == "strong", "strong mode");
+Check(ServiceSettings.NormalizeCenterFocusMode("chroma") == "chroma", "chroma mode");
+Check(ServiceSettings.NormalizeCenterFocusMode("chroma_keep") == "chroma", "chroma_keep alias");
+Check(ServiceSettings.NormalizeCenterFocusMode("unknown") == "off", "unknown falls back to off");
+string chromaGraph = VideoCapture.BuildCenterFocusGraph("[0:v]fps=30", (960, 540), 30, CenterFocusMode.ChromaKeep, "nv12");
+Check(chromaGraph.Contains("gblur=sigma=3.20:planes=1", StringComparison.Ordinal)
+    && chromaGraph.Contains("maskedmerge=planes=1", StringComparison.Ordinal)
+    && chromaGraph.Contains("cb=128:cr=128", StringComparison.Ordinal)
+    && chromaGraph.Contains("format=nv12", StringComparison.Ordinal),
+    "chroma-keep graph preserves Cb/Cr and blurs only Y");
+string strongGraph480 = VideoCapture.BuildCenterFocusGraph("[0:v]fps=30", (854, 480), 30, CenterFocusMode.Strong, "yuv420p");
+Check(strongGraph480.Contains("gblur=sigma=2.84:planes=7", StringComparison.Ordinal)
+    && strongGraph480.Contains("maskedmerge=planes=7", StringComparison.Ordinal),
+    "strong graph blurs all planes and scales sigma for 480p");
+var cfStrongHello = StreamHello.Parse(Wire.Hello,
+    System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n480\n30\n1\n0\nh264+ultralow+cfstrong"));
+Check(cfStrongHello is { CenterFocusMode: "strong" }, "parse cfstrong hello");
+var cfChromaHello = StreamHello.Parse(Wire.Hello,
+    System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n540\n30\n1\n0\nav1+kbps500+cfchroma"));
+Check(cfChromaHello is { CenterFocusMode: "chroma", EffectiveBitrateKbps: 500 }, "parse cfchroma hello");
+var customTuningHello = StreamHello.Parse(Wire.Hello,
+    System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n480\n30\n1\n0\nav1+opus+opus5+kbps500+opuskb48+kfms3000+padhold30"));
+Check(customTuningHello is { OpusBitrateKbps: 48, KeyframeIntervalMs: 3000, GamepadHoldSec: 30 }, "parse opuskb/kfms/padhold");
+var holdInfHello = StreamHello.Parse(Wire.Hello,
+    System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n1080\n60\n20\n0\nav1+padholdinf+vbr+eqhigh"));
+Check(holdInfHello is { GamepadHoldSec: -1, PreferVbr: true, EncodeQuality: 1 }, "parse padholdinf, vbr, eqhigh");
+var eqLookHello = StreamHello.Parse(Wire.Hello,
+    System.Text.Encoding.UTF8.GetBytes("PFR2\nPocketFit\nDEVICE\n-\nPUBKEY\n540\n30\n1\n0\nav1+vbr+eqlook"));
+Check(eqLookHello is { PreferVbr: true, EncodeQuality: 2 }, "parse eqlook");
+Check(VideoCapture.VbrMaxBitrateKbps(500) == 1500 && VideoCapture.VbrMaxBitrateKbps(1000) == 3000
+    && VideoCapture.VbrMaxBitrateKbps(25000) == 50000, "VbrMaxBitrateKbps");
+Console.WriteLine("Center-focus preprocessing (#58) checks passed");
 
 sealed class StalledStream : MemoryStream
 {

@@ -74,6 +74,13 @@ internal sealed class UdpMediaSession : IDisposable
     private uint videoFrameId;
     // Read by the single video writer immediately after a successful send.
     internal uint LastVideoFrameId => videoFrameId;
+    internal int LastVideoDataShards { get; private set; }
+    internal int LastVideoParityShards { get; private set; }
+    internal int LastVideoPrimaryBytes { get; private set; }
+    internal int LastVideoSecondaryBytes { get; private set; }
+    internal string LastVideoPathMode { get; private set; } = "single";
+    private int lastSendFirstBytes;
+    private int lastSendSecondBytes;
     private uint audioSeq;
     private int disposed;
     private int fecGroupSize = DefaultFecGroupSize;
@@ -88,7 +95,7 @@ internal sealed class UdpMediaSession : IDisposable
     // Ring buffer of recently sent frames for selective retransmission.
     // Each entry holds a copy of the frame so a single shard can be resent.
     private const int RecentFrameCount = 16;
-    private readonly (uint FrameId, byte[] Data, int TotalShards)[] recentFrames = new (uint, byte[], int)[RecentFrameCount];
+    private readonly (uint FrameId, byte[] Data, int TotalShards, int GroupSize)[] recentFrames = new (uint, byte[], int, int)[RecentFrameCount];
     private int recentFrameIndex;
 
     // Called on the UDP receive thread for decrypted input packets (kind, payload).
@@ -277,11 +284,17 @@ internal sealed class UdpMediaSession : IDisposable
     }
 
     // Pre-flight probe packet: kind(1) + step(1) + seq(4), padded to video-like size.
+    // In FEC split mode, distribute packets across secondary (data) and primary (parity)
+    // in the same ratio as live video so probe load matches real streaming instead of UDPx2.
     public bool TrySendProbePacket(int step, uint seq)
     {
         var (primary, secondary) = GetEndpoints();
         if ((primary == null && secondary == null) || Volatile.Read(ref disposed) != 0)
             return false;
+        bool split = FecSplit && primary != null && secondary != null;
+        int cycle = FecGroupSize + 1;
+        bool paritySlot = split && cycle > 1 && (seq % (uint)cycle == (uint)FecGroupSize);
+        var (first, second) = split && !paritySlot ? (secondary, primary) : (primary, secondary);
 
         lock (sendGate)
         {
@@ -290,7 +303,7 @@ internal sealed class UdpMediaSession : IDisposable
             encryptPlain[1] = (byte)step;
             BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(2, 4), seq);
             Array.Clear(encryptPlain, 6, ProbePacketBytes - 6);
-            return SendEncryptedLocked(primary, secondary, ProbePacketBytes, allowDrop: false, allowThrottle: false);
+            return SendEncryptedLocked(first, second, ProbePacketBytes, fallbackOnly: split, allowDrop: false, allowThrottle: false);
         }
     }
 
@@ -306,18 +319,18 @@ internal sealed class UdpMediaSession : IDisposable
         int totalShards = (frame.Length + ShardPayloadBytes - 1) / ShardPayloadBytes;
         if (totalShards > ushort.MaxValue) return false;
 
+        // Shard s belongs to group (s % numGroups) so a burst loss can leave only one missing shard per group.
+        // Capture the group size once per frame so the header, grouping, and any later resend cannot disagree.
+        int fecGroupSize = FecGroupSize;
         uint frameId;
         lock (sendGate)
         {
             if (Volatile.Read(ref disposed) != 0) return false;
             frameId = ++videoFrameId;
             // Keep a copy for selective retransmission (the caller's buffer may be reused).
-            recentFrames[recentFrameIndex] = (frameId, frame.ToArray(), totalShards);
+            recentFrames[recentFrameIndex] = (frameId, frame.ToArray(), totalShards, fecGroupSize);
             recentFrameIndex = (recentFrameIndex + 1) % RecentFrameCount;
         }
-        // Shard s belongs to group (s % numGroups) so a burst loss can leave only one missing shard per group.
-        // Capture the group size once per frame so the header and the grouping cannot disagree mid-frame.
-        int fecGroupSize = FecGroupSize;
         int numGroups = (totalShards + fecGroupSize - 1) / fecGroupSize;
         int totalPackets = totalShards + numGroups;
         int fecTotalBytes = numGroups * ShardPayloadBytes;
@@ -326,6 +339,9 @@ internal sealed class UdpMediaSession : IDisposable
         bool useBursts = totalShards > paceThresholdShards;
         int burstSize = useBursts ? (perPacketPacing ? 1 : burstPackets) : totalPackets;
         long gapTicks = perPacketPacing ? perPacketPaceTicks : paceTicks;
+        int primaryWireBytes = 0;
+        int secondaryWireBytes = 0;
+        string pathMode = split ? "split" : (primary != null && secondary != null ? "dual" : "single");
         try
         {
             for (int start = 0; start < totalPackets; start += burstSize)
@@ -350,16 +366,22 @@ internal sealed class UdpMediaSession : IDisposable
                             BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(5, 2), (ushort)packet);
                             slice.CopyTo(encryptPlain.AsSpan(15));
                             if (!SendEncryptedLocked(dataFirst, dataSecond, 15 + len, fallbackOnly: split)) return false;
+                            primaryWireBytes += split ? lastSendSecondBytes : lastSendFirstBytes;
+                            secondaryWireBytes += split ? lastSendFirstBytes : lastSendSecondBytes;
                             int groupOffset = (packet % numGroups) * ShardPayloadBytes;
                             for (int i = 0; i < len; i++) fec[groupOffset + i] ^= slice[i];
                         }
                         else
                         {
-                            int group = packet - totalShards;
+                            // Continue the interleaved group cycle past the last data shard so a burst
+                            // loss straddling data tail and parity head hits distinct groups.
+                            int group = packet % numGroups;
                             encryptPlain[0] = KindVideoFec;
                             BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(5, 2), (ushort)group);
                             fec.AsSpan(group * ShardPayloadBytes, ShardPayloadBytes).CopyTo(encryptPlain.AsSpan(15));
                             if (!SendEncryptedLocked(primary, secondary, 15 + ShardPayloadBytes, fallbackOnly: split)) return false;
+                            primaryWireBytes += lastSendFirstBytes;
+                            secondaryWireBytes += lastSendSecondBytes;
                         }
                     }
                 }
@@ -373,6 +395,11 @@ internal sealed class UdpMediaSession : IDisposable
                     while (gapTicks > 0 && Stopwatch.GetTimestamp() < resumeAt) Thread.SpinWait(16);
                 }
             }
+            LastVideoDataShards = totalShards;
+            LastVideoParityShards = numGroups;
+            LastVideoPrimaryBytes = primaryWireBytes;
+            LastVideoSecondaryBytes = secondaryWireBytes;
+            LastVideoPathMode = pathMode;
             return true;
         }
         finally
@@ -389,6 +416,7 @@ internal sealed class UdpMediaSession : IDisposable
         if ((primary == null && secondary == null) || Volatile.Read(ref disposed) != 0) return false;
         byte[]? data = null;
         int totalShards = 0;
+        int originalGroupSize = 0;
         lock (sendGate)
         {
             foreach (var entry in recentFrames)
@@ -397,6 +425,7 @@ internal sealed class UdpMediaSession : IDisposable
                 {
                     data = entry.Data;
                     totalShards = entry.TotalShards;
+                    originalGroupSize = entry.GroupSize;
                     break;
                 }
             }
@@ -411,7 +440,7 @@ internal sealed class UdpMediaSession : IDisposable
             if (Volatile.Read(ref disposed) != 0) return false;
             BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(1, 4), frameId);
             BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(7, 2), (ushort)totalShards);
-            BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(9, 2), (ushort)FecGroupSize);
+            BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(9, 2), (ushort)originalGroupSize);
             BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(11, 4), (uint)data.Length);
             encryptPlain[0] = KindVideoData;
             BinaryPrimitives.WriteUInt16BigEndian(encryptPlain.AsSpan(5, 2), (ushort)shardIndex);
@@ -514,6 +543,8 @@ internal sealed class UdpMediaSession : IDisposable
 
     private bool SendEncryptedLocked(IPEndPoint? first, IPEndPoint? second, int plainLen, bool fallbackOnly = false, bool allowDrop = true, bool allowThrottle = true)
     {
+        lastSendFirstBytes = 0;
+        lastSendSecondBytes = 0;
         ulong counter = ++sendCounter & 0x7FFF_FFFF_FFFF_FFFFUL;
         // Loss simulator: pretend the packet was sent, but actually drop it so the
         // client sees a realistic sequence gap. Probe packets opt out (allowDrop:
@@ -541,13 +572,13 @@ internal sealed class UdpMediaSession : IDisposable
         if (first != null)
         {
             if (allowThrottle && (requestedLimitKbps != 0 || bandwidthLimitKbps != 0)) ThrottleLocked(packetLen);
-            try { udp.Send(encryptPacket, packetLen, first); anySent = true; }
+            try { udp.Send(encryptPacket, packetLen, first); anySent = true; lastSendFirstBytes = packetLen; }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         }
         if (second != null && (!fallbackOnly || !anySent))
         {
             if (allowThrottle && (requestedLimitKbps != 0 || bandwidthLimitKbps != 0)) ThrottleLocked(packetLen);
-            try { udp.Send(encryptPacket, packetLen, second); anySent = true; }
+            try { udp.Send(encryptPacket, packetLen, second); anySent = true; lastSendSecondBytes = packetLen; }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         }
         return anySent;

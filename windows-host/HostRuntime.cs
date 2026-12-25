@@ -434,22 +434,27 @@ public sealed class HostRuntime(HostOptions options, Action<string> log, Action<
                     var localIp = (socket.Client.LocalEndPoint as IPEndPoint)?.Address;
                     var sessionConfig = new RemoteSessionConfig(
                         options.Ffmpeg, options.Encoder, selectedMonitor, monitorBounds, size,
-                        hello.Fps, hello.Bitrate, options.MutePcSpeaker, isUsb,
+                        hello.Fps, hello.EffectiveBitrateKbps, options.MutePcSpeaker, isUsb,
                         tuning, monitorCount, activeMonitorIndex, options.AllowSecureDesktop, codec,
                         hello.AdaptiveBitrate, hello.PreferOpus, hello.SupportsRumble, hello.PreferSubframes,
                         hello.PreferUdpPcm, hello.PreferOpus5, hello.ProbeOnly, hello.MaxFpsOrDefault,
                         hello.MaxHeightOrDefault, hello.PreferLargeVbv, rfcomm?.LocalAddress,
-                        HostNetwork.GetWiredMacAddress(localIp), hello.UltraLowBitrate, hello.NoAudio, monitorList, hello.LocalCursor);
+                        HostNetwork.GetWiredMacAddress(localIp), hello.UltraLowBitrate, hello.NoAudio, monitorList, hello.LocalCursor,
+                        hello.CenterFocusMode, hello.OpusBitrateKbps, hello.KeyframeIntervalMs, hello.GamepadHoldSec,
+                        hello.PreferVbr, hello.EncodeQuality);
                     await using var stream = new RemoteSession(ssl, sessionConfig, sharedGamepad, log, udpMedia);
                     streaming.SetStreamingClient(isUsb ? $"{hello.Name} (USB-C)" : device);
                     string codecName = codec.ToDisplayName();
+                    int effectiveOpusKbps = hello.OpusBitrateKbps > 0 ? hello.OpusBitrateKbps : (hello.UltraLowBitrate ? 48 : 128);
                     string audioName = hello.NoAudio
                         ? "NoAudio"
                         : hello.PreferOpus
-                            ? (hello.PreferOpus5 ? "Opus5" : "Opus") + (hello.UltraLowBitrate ? "(48k)" : "")
+                            ? (hello.PreferOpus5 ? "Opus5" : "Opus") + (effectiveOpusKbps != 128 ? $"({effectiveOpusKbps}k)" : "")
                             : (hello.PreferUdpPcm && udpMedia != null ? "PCM5" : "PCM");
                     string transportName = udpMedia != null ? "UDP+TLS" : "TLS/TCP";
-                    log($"Streaming to {(isUsb ? "USB-C" : peer.Address.ToString())}: {size.Width}x{size.Height} at {hello.Fps} fps, {codecName}/{audioName}/{transportName} ({selectedMonitor?.Label ?? "Primary"})");
+                    int effectiveKbps = hello.UltraLowBitrate ? 500 : hello.EffectiveBitrateKbps;
+                    string rateLabel = effectiveKbps % 1000 == 0 ? $"{effectiveKbps / 1000} Mbps" : $"{effectiveKbps / 1000.0:0.0} Mbps";
+                    log($"Streaming to {(isUsb ? "USB-C" : peer.Address.ToString())}: {size.Width}x{size.Height} at {hello.Fps} fps ({rateLabel}), {codecName}/{audioName}/{transportName} ({selectedMonitor?.Label ?? "Primary"})");
                     await stream.Run(stop);
                 }
             }
