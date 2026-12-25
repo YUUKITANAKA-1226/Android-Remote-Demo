@@ -111,7 +111,14 @@ final class SettingsDialogs {
 
     void showConnectionTools(String currentIp, String currentWolMac, String relaySummary, boolean showRegisterRfcomm, ConnectionToolsCallbacks cb) {
         var panel = ui.dialogPanel();
-        ui.sectionHeading(panel, "接続先 PC（手動設定）", 0);
+        String pcLabel = prefs.activePcLabel();
+        var pcHeader = ui.label(pcLabel.isEmpty()
+                ? (currentIp == null || currentIp.isEmpty() ? "対象PC: 未選択" : "対象PC: " + currentIp + "（未登録）")
+                : "対象PC: " + pcLabel, 13, UiKit.ACCENT);
+        pcHeader.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        panel.addView(pcHeader);
+
+        ui.sectionHeading(panel, "接続先 PC（手動設定）", 6);
         panel.addView(ui.label("通常はホーム画面の自動検出だけで接続できます。自動検出できない場合や手動設定したい場合に使います。", 12, UiKit.MUTED));
         var ipField = ui.field(panel, "PCのIPv4アドレス", currentIp == null ? "" : currentIp,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_VARIATION_URI);
@@ -119,9 +126,16 @@ final class SettingsDialogs {
                 currentWolMac == null ? "" : currentWolMac,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
 
+        final android.app.AlertDialog[] dialogRef = { null };
         var row1 = ui.actions(panel);
-        ui.action(row1, "保存済みPC", cb::onOpenSavedHosts, false);
-        ui.action(row1, "手動設定（指紋・PIN）", cb::onOpenManualPair, false);
+        ui.action(row1, "保存済みPC", () -> {
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+            cb.onOpenSavedHosts();
+        }, false);
+        ui.action(row1, "手動設定（指紋・PIN）", () -> {
+            if (dialogRef[0] != null) dialogRef[0].dismiss();
+            cb.onOpenManualPair();
+        }, false);
 
         var row2 = ui.actions(panel);
         ui.action(row2, "HS設定（ホットスポット）", cb::onOpenHotspotConfig, false);
@@ -150,13 +164,15 @@ final class SettingsDialogs {
         }
         ui.action(btRow2, "Bluetooth切断", cb::onBluetoothDisconnect, false);
 
-        ui.menuDialog().setTitle("接続詳細・Bluetooth管理").setView(ui.scroll(panel))
+        var dialog = ui.menuDialog().setTitle("接続詳細・Bluetooth管理").setView(ui.scroll(panel))
                 .setNegativeButton("閉じる", null)
                 .setPositiveButton("適用", (d, w) -> {
                     cb.onApplyHostConfig(UiKit.normalized(ipField).trim(), UiKit.normalized(macField).trim());
                     cb.onApplyInternetMode(internetToggle.isChecked(), UiKit.normalized(tailscaleField).trim());
                 })
-                .show();
+                .create();
+        dialogRef[0] = dialog;
+        dialog.show();
     }
 
     void showWolRelayPicker(String currentRelayFp, List<RemotePrefs.RelayCandidate> candidates, Consumer<String> onSelected) {
@@ -312,9 +328,10 @@ final class SettingsDialogs {
         String initialSsid = (discoveredSsid != null && !discoveredSsid.isEmpty())
                 ? discoveredSsid : prefs.hotspotSsid();
         String pcLabel = prefs.activePcLabel();
-        panel.addView(ui.label(pcLabel.isEmpty()
-                ? "登録済みPCなら SSID・パスワードは自動同期されます。手動で設定・上書きしたい場合のみ入力してください。"
-                : "登録済みPCなら SSID・パスワードは自動同期されます（「" + pcLabel + "」用に保存します）。手動で設定・上書きしたい場合のみ入力してください。", 12, UiKit.MUTED));
+        var pcHeader = ui.label(pcLabel.isEmpty() ? "対象PC: 未選択（既定）" : "対象PC: " + pcLabel, 13, UiKit.ACCENT);
+        pcHeader.setTypeface(android.graphics.Typeface.DEFAULT_BOLD);
+        panel.addView(pcHeader);
+        panel.addView(ui.label("登録済みPCなら SSID・パスワードは自動同期されます。手動で設定・上書きしたい場合のみ入力してください。", 12, UiKit.MUTED));
         var ssidField = ui.field(panel, "PC ホットスポットの SSID", initialSsid,
                 InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         var passField = ui.field(panel, "PC ホットスポットのパスワード", prefs.hotspotPass(),

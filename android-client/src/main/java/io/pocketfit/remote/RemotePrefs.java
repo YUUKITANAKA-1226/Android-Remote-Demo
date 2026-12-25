@@ -264,11 +264,23 @@ final class RemotePrefs {
         return values;
     }
 
+    static boolean isSharedHotspotIp(String ip) {
+        return "192.168.137.1".equals(ip == null ? "" : ip.trim());
+    }
+
     String activePcLabel() {
         if (pcSuffix() == null) return "";
+        String matchedIp = "";
         for (String ip : savedHosts()) {
-            if (activeFingerprint.equals(fingerprintForHost(ip))) return ip;
+            if (!activeFingerprint.equals(fingerprintForHost(ip))) continue;
+            if (matchedIp.isEmpty() || (isSharedHotspotIp(matchedIp) && !isSharedHotspotIp(ip))) {
+                matchedIp = ip;
+            }
         }
+        String name = hostNameForHost(matchedIp, activeFingerprint);
+        if (!name.isEmpty() && !matchedIp.isEmpty()) return name + " (" + matchedIp + ")";
+        if (!name.isEmpty()) return name;
+        if (!matchedIp.isEmpty()) return matchedIp;
         return "指紋 " + activeFingerprint.substring(0, Math.min(8, activeFingerprint.length())) + "…";
     }
 
@@ -359,7 +371,10 @@ final class RemotePrefs {
     }
 
     void rememberHost(String ip, String fingerprintId) {
-        if (Wire.USB_LOOPBACK_HOST.equals(ip)) return;
+        if (ip == null || ip.isEmpty() || Wire.USB_LOOPBACK_HOST.equals(ip)) return;
+        // 192.168.137.1 is shared across every Windows Mobile Hotspot PC, so never let it
+        // overwrite another PC's saved host entry or LAST_PC when a LAN IP already exists.
+        if (isSharedHotspotIp(ip)) return;
         var hosts = savedHosts();
         hosts.add(ip);
         prefs.edit()
@@ -659,6 +674,16 @@ final class RemotePrefs {
         putStringPc(editor, KEY_HOTSPOT_SSID, ssid == null ? "" : ssid.trim());
         editor.apply();
     }
+    void saveHotspotSsidForHost(String fingerprintId, String ssid) {
+        String cleanSsid = ssid == null ? "" : ssid.trim();
+        if (cleanSsid.isEmpty()) return;
+        String fp = Wire.normalizeFingerprint(fingerprintId);
+        if (fp.isEmpty() || !isRegistered(fp)) return;
+        String key = KEY_HOTSPOT_SSID + "_" + fp.substring(0, Math.min(16, fp.length()));
+        if (prefs.getString(key, "").trim().isEmpty()) {
+            prefs.edit().putString(key, cleanSsid).apply();
+        }
+    }
 
     // インターネットモード（設計書 4.）：PC ごとの設定。ON の場合、制御はホストの
     // Tailscale IP に接続し、LAN 探索・ホットスポット・2回線は使わない。
@@ -723,6 +748,19 @@ final class RemotePrefs {
         putStringPc(editor, KEY_HOTSPOT_PASS, pass == null ? "" : pass);
         putBoolPc(editor, KEY_HOTSPOT_WPA3, wpa3);
         editor.apply();
+    }
+    void saveHotspotConfigForHost(String fingerprintId, String ssid, String pass, boolean wpa3) {
+        String fp = Wire.normalizeFingerprint(fingerprintId);
+        if (fp.isEmpty() || !isRegistered(fp)) {
+            saveHotspotConfig(ssid, pass, wpa3);
+            return;
+        }
+        String suffix = "_" + fp.substring(0, Math.min(16, fp.length()));
+        prefs.edit()
+                .putString(KEY_HOTSPOT_SSID + suffix, ssid == null ? "" : ssid.trim())
+                .putString(KEY_HOTSPOT_PASS + suffix, pass == null ? "" : pass)
+                .putBoolean(KEY_HOTSPOT_WPA3 + suffix, wpa3)
+                .apply();
     }
 
     static final int CENTER_FOCUS_OFF = 0;

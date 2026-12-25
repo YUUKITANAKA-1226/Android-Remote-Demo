@@ -241,7 +241,9 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void selectDiscoveredHost(HostDiscovery.FoundHost host) {
         // A manually selected Bluetooth PC need not match the highlighted LAN PC.
         bluetooth.clearRfcommSelection();
-        prefs.raw().edit().putString("pin_for_" + host.address(), host.fingerprintId()).apply();
+        if (!RemotePrefs.isSharedHotspotIp(host.address())) {
+            prefs.raw().edit().putString("pin_for_" + host.address(), host.fingerprintId()).apply();
+        }
         prefs.saveHostName(host.address(), host.fingerprintId(), host.name());
         if (!host.monitorNames().isEmpty()) {
             prefs.saveMonitorNames(host.address(), host.fingerprintId(), host.monitorNames());
@@ -278,11 +280,20 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         String currentMac = prefs.wolMacForHost(selectedIp, selectedFingerprint);
         var resolvedRelay = prefs.resolveWolRelay(selectedFingerprint);
         String relaySummary = resolvedRelay != null ? resolvedRelay.label() : "";
+        final String openedIp = selectedIp;
+        final String openedFp = selectedFingerprint;
         dialogs.showConnectionTools(selectedIp, currentMac, relaySummary, showRegister, new SettingsDialogs.ConnectionToolsCallbacks() {
+            private boolean targetChanged;
             @Override public void onApplyHostConfig(String ip, String wolMac) {
+                targetChanged = !ip.equals(openedIp);
                 applySelectedIp(ip);
                 if (!selectedIp.isEmpty() && !Wire.validIp(selectedIp)) {
                     homeUi.setNetworkState("IPv4アドレスの形式が正しくありません");
+                    return;
+                }
+                if (targetChanged && !selectedFingerprint.equals(openedFp)) {
+                    // Switched to a different PC by IP: keep its existing WoL MAC instead of overwriting.
+                    refreshSelectionAndWifiUi();
                     return;
                 }
                 if (wolMac.isEmpty()) {
@@ -300,6 +311,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 refreshSelectionAndWifiUi();
             }
             @Override public void onApplyInternetMode(boolean enabled, String tailscaleIp) {
+                if (targetChanged && !selectedFingerprint.equals(openedFp)) return;
                 prefs.setInternetMode(enabled);
                 prefs.setTailscaleIp(tailscaleIp);
                 refreshSelectionAndWifiUi();
@@ -311,7 +323,10 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 });
             }
             @Override public void onOpenSavedHosts() {
-                dialogs.showSavedHosts(MainActivity.this::applySelectedIp);
+                dialogs.showSavedHosts(ip -> {
+                    applySelectedIp(ip);
+                    openConnectionToolsDialog();
+                });
             }
             @Override public void onOpenManualPair() {
                 dialogs.showManualPair(selectedFingerprint, manualPin, (fp, pin) -> {
@@ -378,8 +393,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             for (HostDiscovery.FoundHost host : hosts) {
                 discoveredByIp.put(host.address(), host);
                 prefs.saveHostName(host.address(), host.fingerprintId(), host.name());
-                if (!host.hotspotSsid().isEmpty() && prefs.hotspotSsid().isEmpty()) {
-                    prefs.setHotspotSsid(host.hotspotSsid());
+                if (!host.hotspotSsid().isEmpty()) {
+                    prefs.saveHotspotSsidForHost(host.fingerprintId(), host.hotspotSsid());
                 }
                 if (!host.monitorNames().isEmpty()) {
                     prefs.saveMonitorNames(host.address(), host.fingerprintId(), host.monitorNames());
@@ -462,8 +477,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         for (HostDiscovery.FoundHost host : hosts) {
             discoveredByIp.put(host.address(), host);
             prefs.saveHostName(host.address(), host.fingerprintId(), host.name());
-            if (!host.hotspotSsid().isEmpty() && prefs.hotspotSsid().isEmpty()) {
-                prefs.setHotspotSsid(host.hotspotSsid());
+            if (!host.hotspotSsid().isEmpty()) {
+                prefs.saveHotspotSsidForHost(host.fingerprintId(), host.hotspotSsid());
             }
         }
         selectedIp = matched.address();
@@ -835,7 +850,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             @Override public void hotspotCredentialsSynced(String ssid, String passphrase, boolean wpa3) {
                 handler.post(() -> {
                     if (pending != options) return;
-                    prefs.saveHotspotConfig(ssid, passphrase, wpa3);
+                    prefs.saveHotspotConfigForHost(options.fingerprintId(), ssid, passphrase, wpa3);
                     refreshWifiModeUi();
                 });
             }
