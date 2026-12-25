@@ -318,20 +318,8 @@ final class StreamClient implements AutoCloseable {
                     ? StreamMedia.findHevcDecoder(widthGuess, options.height(), options.fps()) : null;
             var sessionPrefs = new RemotePrefs(appContext);
             sessionPrefs.setActiveHostFingerprint(options.fingerprintId());
-            boolean ultraLow = !isUsb() && sessionPrefs.ultraLow();
-            boolean noAudio = sessionPrefs.noAudio();
-            boolean localCursor = sessionPrefs.localCursor();
-            int centerFocus = sessionPrefs.centerFocus();
-            int opusBitrateKbps = sessionPrefs.opusBitrateKbps();
-            int keyframeIntervalMs = sessionPrefs.keyframeIntervalMs();
-            int gamepadHoldSec = sessionPrefs.gamepadHoldSec();
-            int rateControl = sessionPrefs.rateControl();
-            boolean useCqp = rateControl == RemotePrefs.RATE_CONTROL_CQP;
-            boolean useVbr = rateControl == RemotePrefs.RATE_CONTROL_VBR;
-            int encodeQuality = sessionPrefs.encodeQuality();
             var attempts = new MediaOffer.Attempts(options, av1Decoder != null, hevcDecoder != null,
-                    opus, udp, dualUdp, useCqp, ultraLow, noAudio, localCursor, centerFocus,
-                    opusBitrateKbps, keyframeIntervalMs, gamepadHoldSec, useVbr, encodeQuality);
+                    opus, udp, dualUdp, sessionPrefs.sessionTuning());
             while (!closed) {
                 try {
                     var offer = attempts.offer(legacy);
@@ -351,7 +339,7 @@ final class StreamClient implements AutoCloseable {
                         case FIXED_RATE -> listener.status("固定ビットレートで接続し直しています");
                         case H264 -> listener.status("H.264で接続し直しています");
                         case EXHAUSTED -> {
-                            if (!ultraLow && options.requiresFractionalBitrate()) {
+                            if (options.requiresFractionalBitrate()) {
                                 throw new IOException("ホストが 0.5 Mbps 刻みのビットレート（"
                                         + RemotePrefs.formatBitrateMbps(options.bitrateKbps())
                                         + "）に対応していません。ホストを更新するか整数 Mbps を選んでください");
@@ -549,7 +537,7 @@ final class StreamClient implements AutoCloseable {
                     }
                     try (UsbQuickAck quickAck = isUsb() ? UsbQuickAck.open(raw) : null) {
                         receive(in, media, udpReceiver, settings.adaptive(), settings.fecSplit(),
-                                settings.adaptiveFec(), quickAck, offer.requestUltraLow());
+                                settings.adaptiveFec(), quickAck);
                     }
                 } finally {
                     activeMedia.set(null);
@@ -732,7 +720,7 @@ final class StreamClient implements AutoCloseable {
     private static final class OptionalHelloRejected extends IOException { }
 
     private void receive(DataInputStream in, StreamMedia media, UdpMediaReceiver udpReceiver, boolean adaptive,
-                         boolean fecSplit, boolean adaptiveFec, UsbQuickAck quickAck, boolean ultraLow) throws IOException {
+                         boolean fecSplit, boolean adaptiveFec, UsbQuickAck quickAck) throws IOException {
         long updated = SystemClock.elapsedRealtime();
         long rtt = -1, bytes = 0;
         long lastPong = 0;
@@ -865,9 +853,7 @@ final class StreamClient implements AutoCloseable {
                     if (udpActive) everUdpActive = true;
                     long fecCount = udpReceiver != null ? udpReceiver.fecRecoveredCount() : 0;
                     String[] lines = media.stats(elapsed, totalBytes, rtt, udpActive, dualUdpActive, fecSplit, fecCount);
-                    String target = ultraLow
-                            ? " · 極限 0.5 Mbps"
-                            : (adaptive ? " · 自動 " + RemotePrefs.formatBitrateMbps(targetRateKbps) : "");
+                    String target = adaptive ? " · 自動 " + RemotePrefs.formatBitrateMbps(targetRateKbps) : "";
                     String usage = " · " + formatSessionBytes(sessionTotalBytes);
                     listener.stats(lines[0] + target + usage, lines[1] + target + usage);
                     if ((adaptive || adaptiveFec) && rtt >= 0 && rtt <= 5_000 && now - lastPong <= 2_000) {

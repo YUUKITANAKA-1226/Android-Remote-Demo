@@ -144,11 +144,10 @@ final class QualitySettingsDialog {
                 "回線が混雑したときにビットレートや解像度・FPSを自動で下げ、途切れにくくします。設定したビットレートが上限値になります。",
                 showHelp, checked -> refreshImpactRef[0].run());
 
-        int initialKfMs = prefs.ultraLow() ? 3000 : prefs.keyframeIntervalMs();
         var keyframeSelect = addSelectRow(panel, "キーフレーム間隔",
                 new int[] {1000, 2000, 3000, 5000},
                 new String[] {"1秒（標準）", "2秒", "3秒", "5秒"},
-                initialKfMs,
+                prefs.keyframeIntervalMs(),
                 "丸ごとの絵（キーフレーム）を送る間隔です。長いほど低ビットレートで画質に余裕が出ますが、通信乱れ時の復帰が少し遅くなります。",
                 showHelp, v -> { });
 
@@ -165,11 +164,10 @@ final class QualitySettingsDialog {
                 "ONで音声を低遅延圧縮して通信量を削減。OFFにすると非圧縮PCM（最低遅延・通信量増）になります。",
                 showHelp, checked -> refreshImpactRef[0].run());
 
-        int initialOpusKbps = prefs.ultraLow() ? 48 : prefs.opusBitrateKbps();
         var opusBitrateSelect = addSelectRow(panel, "Opus 音声ビットレート",
                 new int[] {128, 64, 48},
                 new String[] {"128 kbps（標準）", "64 kbps", "48 kbps（省データ）"},
-                initialOpusKbps,
+                prefs.opusBitrateKbps(),
                 "Opus 圧縮時の音声レートです。下げるほど通信量を節約できます（Opus 圧縮 ON 時のみ有効）。",
                 showHelp, v -> refreshImpactRef[0].run());
 
@@ -268,7 +266,7 @@ final class QualitySettingsDialog {
                 rateNote.setVisibility(View.GONE);
             }
             impactPanel.update(buildCurrentProfile.get(), isUsb, isDual, fecSplit,
-                    cqp || vbr, false, noAudioToggle.isChecked(), opusBitrateSelect.selectedValue(),
+                    cqp || vbr, noAudioToggle.isChecked(), opusBitrateSelect.selectedValue(),
                     subframes.isChecked(), localCursorToggle.isChecked(), fsr.isChecked(), interp.isChecked());
         };
         refreshImpactRef[0] = refreshImpact;
@@ -399,7 +397,6 @@ final class QualitySettingsDialog {
                         if (interpChanged) tuning.put(TuningSetting.USE_INTERPOLATION, interp.isChecked() ? "1" : "0");
                         if (cqpSelected != initialCqp) tuning.put(TuningSetting.LARGE_VBV_BUFFER, cqpSelected ? "1" : "0");
                     }
-                    prefs.setUltraLow(false);
                     prefs.setRateControl(selectedRc);
                     prefs.setEncodeQuality(encodeQualitySelect.selectedValue());
                     prefs.setKeyframeIntervalMs(keyframeSelect.selectedValue());

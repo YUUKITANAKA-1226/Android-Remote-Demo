@@ -27,6 +27,10 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
                 RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS, RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS, 0, false,
                 RemotePrefs.ENCODE_QUALITY_FAST);
     }
+    record SessionTuning(int rateControl, int encodeQuality, int centerFocus,
+                         int opusBitrateKbps, int keyframeIntervalMs, int gamepadHoldSec,
+                         boolean noAudio, boolean localCursor) { }
+
     enum Fallback { OPTIONAL, COMPATIBLE, FIXED_RATE, H264, EXHAUSTED }
 
     // State is local to one connection. Authentication retries reuse it;
@@ -43,19 +47,26 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
         private boolean sendGamepadHold;
         private boolean lowLatencyAudio = true;
 
+        // Legacy 10-argument constructor retained for MediaOfferCheck.
         Attempts(StreamClient.Options options, boolean hasAv1, boolean hasHevc,
                  boolean opus, boolean udp, boolean dualUdp, boolean largeVbv, boolean ultraLow, boolean noAudio,
                  boolean localCursor) {
-            this(options, hasAv1, hasHevc, opus, udp, dualUdp, largeVbv, ultraLow, noAudio, localCursor,
-                    RemotePrefs.CENTER_FOCUS_OFF, RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS,
-                    RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS, RemotePrefs.DEFAULT_GAMEPAD_HOLD_SEC, false,
-                    RemotePrefs.ENCODE_QUALITY_FAST);
+            this(options, hasAv1, hasHevc, opus, udp, dualUdp,
+                    new SessionTuning(
+                            largeVbv ? RemotePrefs.RATE_CONTROL_CQP : RemotePrefs.RATE_CONTROL_CBR,
+                            RemotePrefs.ENCODE_QUALITY_FAST, RemotePrefs.CENTER_FOCUS_OFF,
+                            RemotePrefs.DEFAULT_OPUS_BITRATE_KBPS, RemotePrefs.DEFAULT_KEYFRAME_INTERVAL_MS,
+                            RemotePrefs.DEFAULT_GAMEPAD_HOLD_SEC, noAudio, localCursor),
+                    ultraLow);
         }
 
         Attempts(StreamClient.Options options, boolean hasAv1, boolean hasHevc,
-                 boolean opus, boolean udp, boolean dualUdp, boolean largeVbv, boolean ultraLow, boolean noAudio,
-                 boolean localCursor, int centerFocus, int opusBitrateKbps, int keyframeIntervalMs, int gamepadHoldSec,
-                 boolean vbr, int encodeQuality) {
+                 boolean opus, boolean udp, boolean dualUdp, SessionTuning tuning) {
+            this(options, hasAv1, hasHevc, opus, udp, dualUdp, tuning, false);
+        }
+
+        private Attempts(StreamClient.Options options, boolean hasAv1, boolean hasHevc,
+                         boolean opus, boolean udp, boolean dualUdp, SessionTuning tuning, boolean legacyUltraLow) {
             this.hasHevc = hasHevc;
             codec = options.videoCodec() == StreamMedia.CODEC_AV1 && hasAv1 ? StreamMedia.CODEC_AV1
                     : options.videoCodec() >= StreamMedia.CODEC_HEVC && hasHevc ? StreamMedia.CODEC_HEVC
@@ -67,17 +78,17 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
             fecSplit = dualUdp && options.wifiMode() == RemotePrefs.WIFI_MODE_FEC_SPLIT;
             rumble = options.enableRumble();
             subframes = options.preferSubframes();
-            this.largeVbv = largeVbv;
-            this.ultraLow = ultraLow;
-            this.noAudio = noAudio;
-            this.localCursor = localCursor;
-            this.centerFocus = centerFocus;
-            this.opusBitrateKbps = opusBitrateKbps;
-            this.keyframeIntervalMs = keyframeIntervalMs;
-            this.gamepadHoldSec = gamepadHoldSec;
+            this.largeVbv = tuning.rateControl() == RemotePrefs.RATE_CONTROL_CQP;
+            this.vbr = tuning.rateControl() == RemotePrefs.RATE_CONTROL_VBR;
+            this.ultraLow = legacyUltraLow;
+            this.noAudio = tuning.noAudio();
+            this.localCursor = tuning.localCursor();
+            this.centerFocus = tuning.centerFocus();
+            this.opusBitrateKbps = tuning.opusBitrateKbps();
+            this.keyframeIntervalMs = tuning.keyframeIntervalMs();
+            this.gamepadHoldSec = tuning.gamepadHoldSec();
             this.sendGamepadHold = true;
-            this.vbr = vbr;
-            this.encodeQuality = encodeQuality;
+            this.encodeQuality = tuning.encodeQuality();
         }
 
         MediaOffer offer(boolean legacy) {

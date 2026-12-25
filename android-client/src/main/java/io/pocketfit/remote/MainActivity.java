@@ -57,41 +57,11 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private int activeMonitorIndex, activeMonitorCount = 1;
     private boolean inPlayback, inControllerOnly, streamReady, scanningHosts, resumed;
     // Wake-on-LAN state: bounded wait for an offline host to appear on LAN.
-    private static final long WOL_WAIT_TIMEOUT_MS = 60_000L;
-    private static final long WOL_POLL_INTERVAL_MS = 1_500L;
-    private volatile boolean wakeCancelled;
-    private AlertDialog wakeDialog;
-    private Thread wakeThread;
+    private WakeFlowController wakeFlow;
+    private ProbeFlowController probeFlow;
     // Auto-reconnect: retry an unexpected disconnect up to 5 times with backoff.
     private static final int MAX_RECONNECT_ATTEMPTS = 5;
     private int reconnectAttempts;
-    // True while a probe result dialog is on screen. The probe session ends
-    // right after the result arrives, so the closed callback must not hide
-    // the dialog by returning to the home screen.
-    private boolean probeResultShown;
-    private long probeProgressStartMs, probeProgressTotalMs;
-    private final Runnable probeProgressTask = new Runnable() {
-        @Override public void run() {
-            long elapsed = System.currentTimeMillis() - probeProgressStartMs;
-            int percent = probeProgressTotalMs > 0
-                    ? (int) Math.min(100, elapsed * 100 / probeProgressTotalMs) : 0;
-            playbackUi.setProbeProgress(percent);
-            if (percent < 100) handler.postDelayed(this, 100);
-        }
-    };
-
-    private void startProbeProgress(long totalMs) {
-        probeProgressStartMs = System.currentTimeMillis();
-        probeProgressTotalMs = totalMs;
-        playbackUi.showProbeProgress();
-        handler.removeCallbacks(probeProgressTask);
-        handler.post(probeProgressTask);
-    }
-
-    private void stopProbeProgress() {
-        handler.removeCallbacks(probeProgressTask);
-        playbackUi.hideProbeProgress();
-    }
 
     private final Runnable showBluetooth = new Runnable() {
         @Override public void run() {
@@ -150,12 +120,39 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         }, value -> { if (homeUi != null) homeUi.setInputSample(value); });
         pad.setForwardingEnabled(false);
         bluetooth = new BluetoothController(this, ui, prefs, handler, pad, haptics);
+        wakeFlow = new WakeFlowController(this, ui, prefs, dialogs, handler, new WakeFlowController.HostCallbacks() {
+            @Override public boolean isAlive() { return !isDestroyed(); }
+            @Override public boolean isResumed() { return resumed; }
+            @Override public boolean hasLocalWifi() { return MainActivity.this.hasLocalWifi(); }
+            @Override public void setNetworkState(String message) { if (homeUi != null) homeUi.setNetworkState(message); }
+            @Override public void refreshWakeUi() { MainActivity.this.refreshWakeUi(); }
+            @Override public void onLocalWakeFound(List<HostDiscovery.FoundHost> hosts, HostDiscovery.FoundHost matched) {
+                onWakeHostFound(hosts, matched);
+            }
+            @Override public void onRelayWakeReady(String targetLabel) {
+                onRelayWakeHostReady(targetLabel);
+            }
+        });
 
         selectedIp = prefs.lastPc();
         selectedFingerprint = prefs.fingerprintForHost(selectedIp);
         prefs.setActiveHostFingerprint(selectedFingerprint);
 
         buildUi();
+        probeFlow = new ProbeFlowController(this, prefs, playbackUi, handler, new ProbeFlowController.HostCallbacks() {
+            @Override public void onRequireHostSelection() {
+                homeUi.setNetworkState("接続先PCが未選択です（「PCを探す」または「接続詳細」から設定）");
+                openConnectionToolsDialog();
+            }
+            @Override public void onStartProbe(int probeMode) { startProbe(probeMode); }
+            @Override public void onConnectWithProbeResult(NetworkProbe.Result result) { connectAfterProbe(result); }
+            @Override public void onConnectFallbackTcp() {
+                stream = null;
+                int mode = prefs.internetMode() ? RemotePrefs.WIFI_MODE_NORMAL : prefs.wifiMode();
+                launchWithMode(mode, StreamClient.PROBE_MODE_OFF, null, false);
+            }
+            @Override public void onCloseToHome() { showControls(""); }
+        });
         if (Build.VERSION.SDK_INT >= 33) {
             getOnBackInvokedDispatcher().registerOnBackInvokedCallback(
                     OnBackInvokedDispatcher.PRIORITY_DEFAULT, this::handleBackAction);
@@ -450,242 +447,17 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void wakeSelectedHost() {
-        if (wakeThread != null) return;
-        String targetIp = selectedIp.trim();
-        String targetFp = selectedFingerprint;
-        String mac = prefs.wolMacForHost(targetIp, targetFp);
-        if (mac.isEmpty()) {
-            refreshWakeUi();
-            return;
-        }
-        if (prefs.internetMode()) {
-            wakeSelectedHostViaRelay(targetIp, targetFp, mac);
-            return;
-        }
-        if (!hasLocalWifi()) {
-            String msg = "ローカルWi-Fiに接続してから「PCを起こす」を実行してください";
-            homeUi.setNetworkState(msg);
-            Toast.makeText(this, "ローカルWi-Fiに接続していません", Toast.LENGTH_SHORT).show();
-            return;
-        }
-
-        String targetName = prefs.hostNameForHost(targetIp, targetFp);
-        String targetLabel = targetName.isEmpty() ? mac : targetName + " (" + mac + ")";
-        wakeCancelled = false;
-        wakeDialog = ui.menuDialog()
-                .setTitle("PCを起動中 (Wake-on-LAN)")
-                .setMessage("マジックパケットを送信しています…\n対象: " + targetLabel)
-                .setNegativeButton("キャンセル", (d, w) -> cancelWakeHost("PCの起動待機をキャンセルしました"))
-                .setOnCancelListener(d -> cancelWakeHost("PCの起動待機をキャンセルしました"))
-                .create();
-        wakeDialog.setCanceledOnTouchOutside(false);
-        wakeDialog.show();
-        homeUi.setNetworkState("マジックパケット送信中… (" + targetLabel + ")");
-
-        Thread worker = new Thread(() -> runWakeLoop(targetIp, targetFp, mac, targetLabel), "PocketFit WoL");
-        wakeThread = worker;
-        worker.start();
-    }
-
-    private void wakeSelectedHostViaRelay(String targetIp, String targetFp, String mac) {
-        String targetTailscaleIp = prefs.tailscaleIp().trim();
-        if (!Wire.validIp(targetTailscaleIp)) {
-            homeUi.setNetworkState("対象PCの Tailscale IP を「接続詳細」で設定してください");
-            return;
-        }
-        var candidates = prefs.wolRelayCandidates(targetFp);
-        if (candidates.isEmpty()) {
-            homeUi.setNetworkState("遠隔起動の中継ホスト（常時起動PC）がありません。接続詳細で Tailscale IP を設定してください");
-            return;
-        }
-        var resolved = prefs.resolveWolRelay(targetFp);
-        if (resolved != null) {
-            beginRelayWakeWithAuth(resolved, targetIp, targetFp, targetTailscaleIp, mac);
-            return;
-        }
-        dialogs.showWolRelayPicker(prefs.wolRelayFingerprint(), candidates, chosenFp -> {
-            if (chosenFp == null || chosenFp.isEmpty()) return;
-            prefs.setWolRelayFingerprint(chosenFp);
-            for (var c : candidates) {
-                if (c.fingerprintId().equals(chosenFp)) {
-                    beginRelayWakeWithAuth(c, targetIp, targetFp, targetTailscaleIp, mac);
-                    return;
-                }
-            }
-        });
-    }
-
-    private void beginRelayWakeWithAuth(RemotePrefs.RelayCandidate relay, String targetIp, String targetFp,
-                                        String targetTailscaleIp, String mac) {
-        if (RemoteSessionTokenStore.get(relay.fingerprintId()) != null) {
-            launchRelayWakeThread(relay, targetIp, targetFp, targetTailscaleIp, mac, null);
-            return;
-        }
-        dialogs.showRemotePin(
-                "中継ホストの遠隔接続用 PIN",
-                "中継ホスト「" + relay.label() + "」へ起動依頼を送るため、中継ホスト側で設定した 6桁の遠隔接続用 PIN を入力してください。",
-                "起動を依頼",
-                pin -> launchRelayWakeThread(relay, targetIp, targetFp, targetTailscaleIp, mac, pin));
-    }
-
-    private void launchRelayWakeThread(RemotePrefs.RelayCandidate relay, String targetIp, String targetFp,
-                                       String targetTailscaleIp, String mac, char[] relayPin) {
-        if (wakeThread != null) {
-            if (relayPin != null) java.util.Arrays.fill(relayPin, '\0');
-            return;
-        }
-        String targetName = prefs.hostNameForHost(targetIp, targetFp);
-        String targetLabel = targetName.isEmpty() ? targetTailscaleIp : targetName + " (" + targetTailscaleIp + ")";
-        wakeCancelled = false;
-        wakeDialog = ui.menuDialog()
-                .setTitle("PCを遠隔起動中 (中継WoL)")
-                .setMessage("中継ホストへ起動を依頼しています…\n中継: " + relay.label() + "\n対象: " + targetLabel)
-                .setNegativeButton("キャンセル", (d, w) -> cancelWakeHost("PCの遠隔起動待機をキャンセルしました"))
-                .setOnCancelListener(d -> cancelWakeHost("PCの遠隔起動待機をキャンセルしました"))
-                .create();
-        wakeDialog.setCanceledOnTouchOutside(false);
-        wakeDialog.show();
-        homeUi.setNetworkState("中継ホストへ起動依頼中… (" + relay.label() + ")");
-
-        Thread worker = new Thread(() -> runRelayWakeLoop(relay, targetIp, targetFp, targetTailscaleIp, mac, targetLabel, relayPin),
-                "PocketFit RelayWoL");
-        wakeThread = worker;
-        worker.start();
-    }
-
-    private void runRelayWakeLoop(RemotePrefs.RelayCandidate relay, String targetIp, String targetFp,
-                                  String targetTailscaleIp, String mac, String targetLabel, char[] relayPin) {
-        try {
-            WakeRelayClient.requestWake(relay.tailscaleIp(), relay.fingerprintId(), mac, relayPin);
-        } catch (WakeRelayClient.PinRequiredException needPin) {
-            handler.post(() -> {
-                if (wakeCancelled || isDestroyed()) return;
-                dismissWakeState();
-                dialogs.showRemotePin(
-                        "中継ホストの遠隔接続用 PIN",
-                        "中継ホスト「" + relay.label() + "」のセッションが期限切れのため、6桁の遠隔接続用 PIN を再入力してください。",
-                        "起動を依頼",
-                        pin -> launchRelayWakeThread(relay, targetIp, targetFp, targetTailscaleIp, mac, pin));
-            });
-            return;
-        } catch (IOException error) {
-            handler.post(() -> finishWakeWithFailure("中継ホスト（" + relay.label() + "）へ起動依頼を送れませんでした: " + error.getMessage()));
-            return;
-        }
-
-        long startedAt = SystemClock.elapsedRealtime();
-        long deadline = startedAt + WOL_WAIT_TIMEOUT_MS;
-        while (!wakeCancelled && SystemClock.elapsedRealtime() < deadline) {
-            long elapsedSec = Math.max(0, (SystemClock.elapsedRealtime() - startedAt) / 1000L);
-            long totalSec = WOL_WAIT_TIMEOUT_MS / 1000L;
-            handler.post(() -> {
-                if (wakeDialog != null && wakeDialog.isShowing() && !wakeCancelled) {
-                    wakeDialog.setMessage("中継ホストからマジックパケットを送信しました。\n対象PCの起動を待っています…（"
-                            + elapsedSec + " / " + totalSec + "秒）\n対象: " + targetLabel);
-                }
-            });
-
-            if (WakeRelayClient.isHostPortReachable(targetTailscaleIp, 2_000)) {
-                handler.post(() -> onRelayWakeHostReady(targetLabel));
-                return;
-            }
-            if (wakeCancelled) return;
-
-            long remaining = deadline - SystemClock.elapsedRealtime();
-            if (remaining <= 0) break;
-            try {
-                Thread.sleep(Math.min(WOL_POLL_INTERVAL_MS, remaining));
-            } catch (InterruptedException interrupted) {
-                return;
-            }
-        }
-
-        if (!wakeCancelled) {
-            handler.post(() -> finishWakeWithFailure(
-                    "対象PC（" + targetLabel + "）が起動しませんでした（" + (WOL_WAIT_TIMEOUT_MS / 1000L)
-                            + "秒タイムアウト）。PCのWake-on-LAN設定やTailscaleの自動起動を確認してください。"));
-        }
+        wakeFlow.startWake(selectedIp.trim(), selectedFingerprint);
     }
 
     private void onRelayWakeHostReady(String targetLabel) {
-        if (wakeCancelled || isDestroyed()) return;
-        dismissWakeState();
         homeUi.setNetworkState(targetLabel + " の起動を確認しました。接続します…");
         if (resumed && !inPlayback && !inControllerOnly) {
             connectWithMode(RemotePrefs.WIFI_MODE_NORMAL);
         }
     }
 
-    private void runWakeLoop(String targetIp, String targetFp, String mac, String targetLabel) {
-        try {
-            WakeOnLan.sendBurst(mac, WakeOnLan.DEFAULT_BURST_COUNT, WakeOnLan.DEFAULT_BURST_INTERVAL_MS);
-        } catch (IOException error) {
-            handler.post(() -> finishWakeWithFailure("マジックパケットを送信できませんでした: " + error.getMessage()));
-            return;
-        }
-
-        long startedAt = SystemClock.elapsedRealtime();
-        long deadline = startedAt + WOL_WAIT_TIMEOUT_MS;
-        int pollCount = 0;
-
-        while (!wakeCancelled && SystemClock.elapsedRealtime() < deadline) {
-            long elapsedSec = Math.max(0, (SystemClock.elapsedRealtime() - startedAt) / 1000L);
-            long totalSec = WOL_WAIT_TIMEOUT_MS / 1000L;
-            handler.post(() -> {
-                if (wakeDialog != null && wakeDialog.isShowing() && !wakeCancelled) {
-                    wakeDialog.setMessage("マジックパケットを送信しました。\nPCの起動を待っています…（"
-                            + elapsedSec + " / " + totalSec + "秒）\n対象: " + targetLabel);
-                }
-            });
-
-            if (pollCount == 2 || pollCount == 4) {
-                try { WakeOnLan.sendBurst(mac, 1, 0); }
-                catch (IOException ignored) { }
-            }
-            pollCount++;
-
-            List<HostDiscovery.FoundHost> hosts = HostDiscovery.scan();
-            if (wakeCancelled) return;
-            HostDiscovery.FoundHost matched = findMatchingHost(hosts, targetIp, targetFp);
-            if (matched != null) {
-                handler.post(() -> onWakeHostFound(hosts, matched));
-                return;
-            }
-
-            long remaining = deadline - SystemClock.elapsedRealtime();
-            if (remaining <= 0) break;
-            try {
-                Thread.sleep(Math.min(WOL_POLL_INTERVAL_MS, remaining));
-            } catch (InterruptedException interrupted) {
-                return;
-            }
-        }
-
-        if (!wakeCancelled) {
-            handler.post(() -> finishWakeWithFailure(
-                    "PCが起動しませんでした（" + (WOL_WAIT_TIMEOUT_MS / 1000L)
-                            + "秒タイムアウト）。有線LAN接続やPCのBIOS・NICのWake-on-LAN設定を確認してください。"));
-        }
-    }
-
-    private static HostDiscovery.FoundHost findMatchingHost(List<HostDiscovery.FoundHost> hosts,
-                                                            String targetIp, String targetFp) {
-        if (targetFp != null && !targetFp.isEmpty()) {
-            for (HostDiscovery.FoundHost host : hosts) {
-                if (targetFp.equals(host.fingerprintId())) return host;
-            }
-        }
-        if (targetIp != null && !targetIp.isEmpty()) {
-            for (HostDiscovery.FoundHost host : hosts) {
-                if (targetIp.equals(host.address())) return host;
-            }
-        }
-        return null;
-    }
-
     private void onWakeHostFound(List<HostDiscovery.FoundHost> hosts, HostDiscovery.FoundHost matched) {
-        if (wakeCancelled || isDestroyed()) return;
-        dismissWakeState();
         discoveredByIp.clear();
         for (HostDiscovery.FoundHost host : hosts) {
             discoveredByIp.put(host.address(), host);
@@ -706,37 +478,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         }
     }
 
-    private void finishWakeWithFailure(String message) {
-        if (wakeCancelled || isDestroyed()) return;
-        dismissWakeState();
-        homeUi.setNetworkState(message);
-        refreshWakeUi();
-        if (resumed) {
-            ui.menuDialog()
-                    .setTitle("PCを起動できませんでした")
-                    .setMessage(message)
-                    .setPositiveButton("閉じる", null)
-                    .show();
-        }
-    }
-
     private void cancelWakeHost(String statusMessage) {
-        wakeCancelled = true;
-        Thread worker = wakeThread;
-        dismissWakeState();
-        if (worker != null) worker.interrupt();
-        if (statusMessage != null && homeUi != null) {
-            homeUi.setNetworkState(statusMessage);
-        }
-    }
-
-    private void dismissWakeState() {
-        wakeThread = null;
-        if (wakeDialog != null) {
-            try { wakeDialog.dismiss(); }
-            catch (RuntimeException ignored) { }
-            wakeDialog = null;
-        }
+        if (wakeFlow != null) wakeFlow.cancel(statusMessage);
     }
 
     private String effectiveHotspotSsid(HostDiscovery.FoundHost host) {
@@ -951,7 +694,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         String hotspotSsid = effectiveHotspotSsid(host);
         prefs.setActiveHostFingerprint(sha);
         if (pending != null) pending.clearRemotePin();
-        probeResultShown = false;
+        if (probeFlow != null) probeFlow.resetResultShown();
         pending = prefs.buildStreamOptions(ip, sha, code, mode, onHotspotSelf, hotspotIp, hotspotSsid,
                 probeMode, overrideProfile, internetMode, remotePin);
         homeUi.clearFocus();
@@ -966,34 +709,11 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void openProbeMethodDialog() {
-        String ip = selectedIp.trim();
-        if (!Wire.validIp(ip)) {
-            homeUi.setNetworkState("接続先PCが未選択です（「PCを探す」または「接続詳細」から設定）");
-            openConnectionToolsDialog();
-            return;
-        }
-        String last = prefs.lastProbeResult(ip);
-        String message = "自宅PCとの実際の配信経路を約18秒かけて測定し、推奨設定を表示します。";
-        if (last != null) message += "\n\n前回の測定：" + formatProbeSummary(last);
-        new AlertDialog.Builder(this)
-                .setTitle("回線診断")
-                .setMessage(message)
-                .setPositiveButton("診断して接続", (d, w) -> startProbe(StreamClient.PROBE_MODE_DIAGNOSE_AND_CONNECT))
-                .setNeutralButton("回線診断のみ", (d, w) -> startProbe(StreamClient.PROBE_MODE_DIAGNOSE))
-                .setNegativeButton("キャンセル", null)
-                .show();
+        probeFlow.openMethodDialog(selectedIp);
     }
 
     private void startProbe(int probeMode) {
         launchWithMode(prefs.wifiMode(), probeMode, null, false);
-    }
-
-    private static String formatProbeSummary(String saved) {
-        String[] parts = saved.split(",");
-        if (parts.length < 9) return saved;
-        String rtt = "-1".equals(parts[1]) ? "-" : parts[1] + "ms";
-        return parts[4] + " · " + parts[0] + "kbps · RTT " + rtt + " · 推奨 "
-                + parts[5] + "p" + parts[6] + "fps " + parts[7] + "Mbps";
     }
 
     private void connectAfterProbe(NetworkProbe.Result result) {
@@ -1005,44 +725,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void showProbeResult(NetworkProbe.Result result, int probeMode) {
-        stopProbeProgress();
-        String ip = selectedIp.trim();
-        prefs.saveProbeResult(ip, result);
-        probeResultShown = true;
-        if (!result.udpOk()) {
-            new AlertDialog.Builder(this)
-                    .setTitle("回線診断")
-                    .setMessage("UDP 経路が使えませんでした。TCP フォールバックのみで接続します。")
-                    .setPositiveButton("接続する", (d, w) -> {
-                        stream = null; // Old probe client already closed; allow the new connection to start.
-                        int mode = prefs.internetMode() ? RemotePrefs.WIFI_MODE_NORMAL : prefs.wifiMode();
-                        launchWithMode(mode, StreamClient.PROBE_MODE_OFF, null, false);
-                    })
-                    .setNegativeButton("閉じる", (d, w) -> showControls(""))
-                    .setOnDismissListener(d -> probeResultShown = false)
-                    .show();
-            return;
-        }
-        int effectiveMode = prefs.internetMode() ? RemotePrefs.WIFI_MODE_NORMAL : prefs.wifiMode();
-        String codecLabel = StreamMedia.codecName(prefs.profileForMode(effectiveMode).videoCodec());
-        String text = "回線状態：" + result.quality() + "\n"
-                + "安定通信帯域：" + (result.stableBandwidthKbps() / 1000.0) + " Mbps\n"
-                + "平均RTT：" + (result.avgRttMs() < 0 ? "-" : result.avgRttMs() + " ms") + "\n"
-                + "パケットロス：" + String.format(java.util.Locale.ROOT, "%.1f", result.lossPct()) + "%\n"
-                + "ジッター：" + String.format(java.util.Locale.ROOT, "%.1f", result.jitterMs()) + " ms\n\n"
-                + "推奨設定：" + result.height() + "p" + result.fps() + "fps " + result.bitrateMbps() + "Mbps（" + codecLabel + "）";
-        if (probeMode == StreamClient.PROBE_MODE_DIAGNOSE_AND_CONNECT) {
-            Toast.makeText(this, text, Toast.LENGTH_LONG).show();
-            connectAfterProbe(result);
-            return;
-        }
-        new AlertDialog.Builder(this)
-                .setTitle("回線診断結果")
-                .setMessage(text)
-                .setPositiveButton("この設定で接続", (d, w) -> connectAfterProbe(result))
-                .setNegativeButton("閉じる", (d, w) -> showControls(""))
-                .setOnDismissListener(d -> probeResultShown = false)
-                .show();
+        probeFlow.showResult(selectedIp, result, probeMode);
     }
 
     private void startStream(SurfaceHolder holder) {
@@ -1139,7 +822,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             }
             @Override public void probeStarted(int stepCount, int stepDurationMs) {
                 handler.post(() -> {
-                    if (pending == options) startProbeProgress((long) stepCount * stepDurationMs);
+                    if (pending == options && probeFlow != null) probeFlow.startProgress((long) stepCount * stepDurationMs);
                 });
             }
             @Override public void wifiScanActive(boolean scanning) {
@@ -1168,7 +851,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     // If the probe ended without a result, say so instead of going
                     // home silently. Probe sessions never auto-reconnect.
                     if (options.probeMode() != StreamClient.PROBE_MODE_OFF) {
-                        if (probeResultShown) return;
+                        if (probeFlow != null && probeFlow.isResultShown()) return;
                         showControls("回線診断が完了しませんでした（結果が届きませんでした）");
                         return;
                     }
@@ -1263,7 +946,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void showControls(String status) {
-        stopProbeProgress();
+        if (probeFlow != null) probeFlow.stopProgress();
         releaseWifiLowLatencyLock();
         inPlayback = false;
         reconnectAttempts = 0;

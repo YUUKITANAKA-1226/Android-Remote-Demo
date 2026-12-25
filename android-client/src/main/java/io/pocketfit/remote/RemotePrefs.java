@@ -55,6 +55,12 @@ final class RemotePrefs {
     private static final String KEY_WOL_RELAY_FP = "wol_relay_fp";
     static final String KEY_ULTRA_LOW = "ultra_low";
     static final String KEY_NO_AUDIO = "no_audio";
+    private static final String KEY_CENTER_FOCUS = "center_focus_mode";
+    private static final String KEY_OPUS_BITRATE_KBPS = "opus_bitrate_kbps";
+    private static final String KEY_KEYFRAME_INTERVAL_MS = "keyframe_interval_ms";
+    private static final String KEY_GAMEPAD_HOLD_SEC = "gamepad_hold_sec";
+    private static final String KEY_RATE_CONTROL = "rate_control_mode";
+    private static final String KEY_ENCODE_QUALITY = "encode_quality_mode";
     static final int WIFI_MODE_NORMAL = 0;
     static final int WIFI_MODE_HOTSPOT_ONLY = 1;
     static final int WIFI_MODE_DUAL = 2;
@@ -180,6 +186,19 @@ final class RemotePrefs {
 
     void setActiveHostFingerprint(String fingerprint) {
         activeFingerprint = Wire.normalizeFingerprint(fingerprint);
+        migrateLegacyUltraLowIfNeeded();
+    }
+
+    // One-time migration from the retired "ultra_low" toggle to independent settings.
+    private void migrateLegacyUltraLowIfNeeded() {
+        if (!getBoolPc(KEY_ULTRA_LOW, false)) return;
+        var editor = prefs.edit();
+        putIntPc(editor, KEY_BITRATE, 500);
+        putIntPc(editor, KEY_DUAL_BITRATE, 500);
+        putIntPc(editor, KEY_OPUS_BITRATE_KBPS, 48);
+        putIntPc(editor, KEY_KEYFRAME_INTERVAL_MS, 3000);
+        putBoolPc(editor, KEY_ULTRA_LOW, false);
+        editor.apply();
     }
 
     private String pcSuffix() {
@@ -261,6 +280,8 @@ final class RemotePrefs {
             KEY_DUAL_AUDIO_BUFFER_MS, KEY_MONITOR, KEY_WIFI_MODE, KEY_DUAL_WIFI_LEGACY,
             KEY_HOTSPOT_SSID, KEY_HOTSPOT_PASS, KEY_HOTSPOT_WPA3,
             KEY_INTERNET_MODE, KEY_TAILSCALE_IP, KEY_ULTRA_LOW, KEY_NO_AUDIO,
+            KEY_CENTER_FOCUS, KEY_OPUS_BITRATE_KBPS, KEY_KEYFRAME_INTERVAL_MS,
+            KEY_GAMEPAD_HOLD_SEC, KEY_RATE_CONTROL, KEY_ENCODE_QUALITY,
     };
 
     boolean hasPcSettings() {
@@ -507,53 +528,6 @@ final class RemotePrefs {
                 true, true, true, StreamAudio.DEFAULT_BALANCED_MS);
     }
 
-    static double estimateTotalMbps(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
-                                    boolean ultraLow, boolean noAudio) {
-        return estimateTotalMbps(p, isUsb, isDual, fecSplit, ultraLow, noAudio,
-                ultraLow ? 48 : DEFAULT_OPUS_BITRATE_KBPS);
-    }
-
-    static double estimateTotalMbps(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
-                                    boolean ultraLow, boolean noAudio, int opusBitrateKbps) {
-        double videoMbps = (!isUsb && ultraLow) ? 0.5 : (p.bitrateKbps() / 1000.0);
-        double opusMbps = Math.max(24, Math.min(256, opusBitrateKbps)) / 1000.0;
-        double audioMbps = noAudio ? 0.0 : (p.preferOpus() ? ((!isUsb && ultraLow) ? 0.048 : opusMbps) : 1.536);
-        double overhead = (isUsb || !p.preferUdp()) ? 1.04
-                : (isDual && !fecSplit) ? 2.25
-                : 1.15;
-        return (videoMbps + audioMbps) * overhead;
-    }
-
-    static String formatDataUsageCompact(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
-                                         boolean ultraLow, boolean noAudio) {
-        return formatDataUsageCompact(p, isUsb, isDual, fecSplit, ultraLow, noAudio,
-                ultraLow ? 48 : DEFAULT_OPUS_BITRATE_KBPS);
-    }
-
-    static String formatDataUsageCompact(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
-                                         boolean ultraLow, boolean noAudio, int opusBitrateKbps) {
-        double gbPerHour = estimateTotalMbps(p, isUsb, isDual, fecSplit, ultraLow, noAudio, opusBitrateKbps) * 0.45;
-        if (gbPerHour < 1.0) {
-            return String.format(java.util.Locale.US, "約 %d MB/h", Math.round(gbPerHour * 1000.0));
-        }
-        return String.format(java.util.Locale.US, "約 %.1f GB/h", gbPerHour);
-    }
-
-    static String formatDataUsageDetail(QualityProfile p, boolean isUsb, boolean isDual, boolean fecSplit,
-                                        boolean variableHint, boolean ultraLow, boolean noAudio) {
-        double mbps = estimateTotalMbps(p, isUsb, isDual, fecSplit, ultraLow, noAudio);
-        long mbPer10Min = Math.round(mbps * 75.0);
-        double gbPerHour = mbps * 0.45;
-        String perHour = gbPerHour < 1.0
-                ? String.format(java.util.Locale.US, "約 %d MB", Math.round(gbPerHour * 1000.0))
-                : String.format(java.util.Locale.US, "約 %.1f GB", gbPerHour);
-        String modeNote = (!isUsb && ultraLow)
-                ? (noAudio ? "［極限 0.5Mbps・無音］" : "［極限 0.5Mbps＋Opus 48k］")
-                : (noAudio ? "［無音］" : "");
-        String suffix = variableHint ? "（CQP/ABR有効時は上限目安・静止画ではさらに減ります）" : "";
-        return String.format(java.util.Locale.US, "通信量目安%s：10分 約 %d MB ／ 1時間 %s%s", modeNote, mbPer10Min, perHour, suffix);
-    }
-
     static QualityProfile recommendedDualProfile() {
         return new QualityProfile(
                 1080, 90, 30_000, defaultVideoCodec(),
@@ -763,19 +737,14 @@ final class RemotePrefs {
     static final int ENCODE_QUALITY_FAST = 0;
     static final int ENCODE_QUALITY_HIGH = 1;
     static final int ENCODE_QUALITY_LOOKAHEAD = 2;
-    private static final String KEY_CENTER_FOCUS = "center_focus_mode";
-    private static final String KEY_OPUS_BITRATE_KBPS = "opus_bitrate_kbps";
-    private static final String KEY_KEYFRAME_INTERVAL_MS = "keyframe_interval_ms";
-    private static final String KEY_GAMEPAD_HOLD_SEC = "gamepad_hold_sec";
-    private static final String KEY_RATE_CONTROL = "rate_control_mode";
-    private static final String KEY_ENCODE_QUALITY = "encode_quality_mode";
 
-    boolean ultraLow() { return getBoolPc(KEY_ULTRA_LOW, false); }
-    void setUltraLow(boolean enabled) {
-        var editor = prefs.edit();
-        putBoolPc(editor, KEY_ULTRA_LOW, enabled);
-        editor.apply();
+    MediaOffer.SessionTuning sessionTuning() {
+        return new MediaOffer.SessionTuning(
+                rateControl(), encodeQuality(), centerFocus(),
+                opusBitrateKbps(), keyframeIntervalMs(), gamepadHoldSec(),
+                noAudio(), localCursor());
     }
+
     int centerFocus() {
         int saved = getIntPc(KEY_CENTER_FOCUS, CENTER_FOCUS_OFF);
         return (saved == CENTER_FOCUS_STRONG || saved == CENTER_FOCUS_CHROMA) ? saved : CENTER_FOCUS_OFF;
@@ -876,27 +845,8 @@ final class RemotePrefs {
         return Wire.USB_LOOPBACK_HOST.equals(address) ? usbProfile() : profileForMode(wifiMode);
     }
 
-    private static String formatProfileLine(String label, QualityProfile p, boolean dual, boolean ultraLow, boolean noAudio, int opusKbps) {
-        String codec = StreamMedia.codecName(p.videoCodec()) + (p.videoCodec() == StreamMedia.CODEC_H264 ? "" : "優先");
-        String rateTag = ultraLow ? "0.5 Mbps（極限）" : formatBitrateMbps(p.bitrateKbps());
-        int effOpus = ultraLow ? 48 : opusKbps;
-        String audioTag = noAudio ? "無音" : (p.preferOpus() ? (effOpus != DEFAULT_OPUS_BITRATE_KBPS ? "Opus " + effOpus + "k" : "Opus") : "PCM");
-        String udpTag = dual ? "/UDP×2・FEC分離" : (p.preferUdp() ? "/UDP" : "");
-        String abrTag = p.adaptiveBitrate() ? " ABR" : "";
-        String bufTag = noAudio ? "" : (" " + p.audioBufferMs() + "ms");
-        return label + ": " + p.height() + "p / " + p.fps() + " FPS / " + rateTag
-                + " · " + codec + " · " + audioTag + udpTag + abrTag + bufTag;
-    }
-
     String formatQualitySummary() {
-        var single = singleProfile();
-        boolean ultra = ultraLow();
-        boolean mute = noAudio();
-        int opusKbps = opusBitrateKbps();
-        return formatProfileLine("USB", usbProfile(), false, false, mute, opusKbps) + "\n"
-                + formatProfileLine("1回線", single, false, ultra, mute, opusKbps)
-                + " · " + formatDataUsageCompact(single, false, false, false, ultra, mute, opusKbps) + "\n"
-                + formatProfileLine("2回線", dualProfile(), true, ultra, mute, opusKbps);
+        return QualitySummary.formatAllProfiles(this);
     }
 
     StreamClient.Options buildStreamOptions(String ip, String sha, String code,
