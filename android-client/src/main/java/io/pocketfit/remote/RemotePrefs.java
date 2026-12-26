@@ -342,6 +342,9 @@ final class RemotePrefs {
     boolean preferLanInput() { return prefs.getBoolean(KEY_PREFER_LAN_INPUT, false); }
     void setPreferLanInput(boolean enabled) { prefs.edit().putBoolean(KEY_PREFER_LAN_INPUT, enabled).apply(); }
 
+    boolean padHud() { return prefs.getBoolean("pad_hud", false); }
+    void setPadHud(boolean enabled) { prefs.edit().putBoolean("pad_hud", enabled).apply(); }
+
     boolean miniStats() { return prefs.getBoolean(KEY_MINI_STATS, false); }
     void setMiniStats(boolean enabled) { prefs.edit().putBoolean(KEY_MINI_STATS, enabled).apply(); }
     boolean modeBadge() { return prefs.getBoolean(KEY_MODE_BADGE, true); }

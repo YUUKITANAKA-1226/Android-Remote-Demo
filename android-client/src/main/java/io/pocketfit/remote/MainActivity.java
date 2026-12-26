@@ -193,7 +193,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 });
         root.addView(homeUi.view(), new FrameLayout.LayoutParams(-1, -1));
 
-        playbackUi = new PlaybackOverlayController(this, ui, handler, pad, prefs.miniStats(), prefs.modeBadge(),
+        playbackUi = new PlaybackOverlayController(this, ui, handler, pad, prefs.miniStats(), prefs.modeBadge(), prefs.padHud(),
                 new PlaybackOverlayController.Callbacks() {
                     @Override public void onSurfaceCreated(SurfaceHolder holder) { startStream(holder); }
                     @Override public void onSurfaceDestroyed() { if (inPlayback) showControls("映像の表示が終了しました"); }
@@ -201,6 +201,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     @Override public void onToggleKeyboard() { virtualKeyboard.toggle(); }
                     @Override public void onSwitchMonitor() { switchMonitor(); }
                     @Override public void onOpenMapping() { openMouseMappingDialog(); }
+                    @Override public void onTogglePadHud(boolean enabled) { prefs.setPadHud(enabled); }
                     @Override public void onToggleMiniStats(boolean enabled) { prefs.setMiniStats(enabled); }
                     @Override public void onToggleModeBadge(boolean enabled) { prefs.setModeBadge(enabled); }
                     @Override public void onStopPlayback() { showControls("配信を停止しました"); }
@@ -217,7 +218,10 @@ public final class MainActivity extends Activity implements InputManager.InputDe
 
         virtualKeyboard = new VirtualKeyboardOverlay(this,
                 (mods, hid, vk) -> pad.sendKeyTap(mods, hid, vk),
-                () -> pad.setKeyboardOverlayActive(virtualKeyboard.isVisible()));
+                () -> {
+                    pad.setKeyboardOverlayActive(virtualKeyboard.isVisible());
+                    playbackUi.setKeyboardVisible(virtualKeyboard.isVisible());
+                });
         root.addView(virtualKeyboard.view(), new FrameLayout.LayoutParams(-1, -1));
 
         pad.setKeyboardToggleListener(() -> {

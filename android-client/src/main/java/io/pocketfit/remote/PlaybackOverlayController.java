@@ -34,6 +34,7 @@ final class PlaybackOverlayController {
         void onToggleKeyboard();
         void onSwitchMonitor();
         void onOpenMapping();
+        void onTogglePadHud(boolean enabled);
         void onToggleMiniStats(boolean enabled);
         void onToggleModeBadge(boolean enabled);
         void onStopPlayback();
@@ -51,6 +52,9 @@ final class PlaybackOverlayController {
     private final LinearLayout playbackOverlay;
     private final TextView streamState, miniStats, modeBadge, playbackToast, playbackMode, playbackHid;
     private final Button switchMonitorButton, miniStatsButton, modeBadgeButton, rotateButton;
+    private final PadHud padHud;
+    private boolean padHudEnabled, keyboardVisible;
+    private final Button padHudButton;
     private final Button pinButton;
     private boolean pinRequested, pinnedByPlayback;
     private boolean landscapePlayback = true;
@@ -67,7 +71,8 @@ final class PlaybackOverlayController {
     private final Runnable hideToastTask = this::hideToast;
 
     PlaybackOverlayController(Activity activity, UiKit ui, Handler handler, PadInput pad,
-                              boolean initialMiniStats, boolean initialModeBadge, Callbacks callbacks) {
+                              boolean initialMiniStats, boolean initialModeBadge,
+                              boolean initialPadHud, Callbacks callbacks) {
         this.activity = activity;
         this.ui = ui;
         this.handler = handler;
@@ -94,6 +99,10 @@ final class PlaybackOverlayController {
             fitPicture();
             if (inPlayback) updateGestureExclusion();
         });
+
+        padHud = new PadHud(activity);
+        padHudEnabled = initialPadHud;
+        container.addView(padHud, new FrameLayout.LayoutParams(-1, -1));
 
         miniStats = ui.label("", 11, 0xddeff4f9);
         miniStats.setPadding(ui.dp(8), ui.dp(3), ui.dp(8), ui.dp(3));
@@ -147,6 +156,11 @@ final class PlaybackOverlayController {
         var toolbar = addScrollableRow(playbackOverlay, 4, true);
         ui.toolbarButton(toolbar, "モード", () -> { callbacks.onToggleMode(); resetHudAutoHide(); });
         ui.toolbarButton(toolbar, "⌨", () -> { setHudVisible(false); callbacks.onToggleKeyboard(); });
+        padHudButton = ui.toolbarButton(toolbar, padHudEnabled ? "パッド表示:ON" : "パッド表示:OFF", () -> {
+            togglePadHud();
+            callbacks.onTogglePadHud(padHudEnabled);
+            resetHudAutoHide();
+        });
         rotateButton = ui.toolbarButton(toolbar, "縦画面", () -> {
             landscapePlayback = !landscapePlayback;
             applyPlaybackOrientation();
@@ -375,6 +389,7 @@ final class PlaybackOverlayController {
         handler.removeCallbacks(hideHudTask);
         handler.removeCallbacks(hideToastTask);
         inPlayback = false;
+        updatePadHud();
         updateGestureExclusion();
         streamReady = false;
         mouseLayer = MouseMapping.Layer.NORMAL;
@@ -501,7 +516,25 @@ final class PlaybackOverlayController {
                 .withEndAction(() -> playbackToast.setVisibility(View.GONE)).start();
     }
 
+    private void togglePadHud() {
+        padHudEnabled = !padHudEnabled;
+        padHudButton.setText(padHudEnabled ? "パッド表示:ON" : "パッド表示:OFF");
+        updatePadHud();
+    }
+
+    void setKeyboardVisible(boolean visible) {
+        keyboardVisible = visible;
+        updatePadHud();
+    }
+
+    private void updatePadHud() {
+        boolean visible = inPlayback && streamReady && padHudEnabled && !keyboardVisible;
+        pad.setPadHud(visible ? padHud : null);
+        padHud.setVisibility(visible ? View.VISIBLE : View.GONE);
+    }
+
     void updateOverlaysVisibility() {
+        updatePadHud();
         boolean showStats = inPlayback && streamReady && !hudVisible && miniStatsEnabled && miniStats.getText().length() > 0;
         miniStats.setVisibility(showStats ? View.VISIBLE : View.GONE);
         updateModeBadge();

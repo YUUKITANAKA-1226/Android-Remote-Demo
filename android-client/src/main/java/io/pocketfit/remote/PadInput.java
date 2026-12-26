@@ -128,6 +128,14 @@ final class PadInput {
         synchronized (stateLock) { return mapping.activeProfile(); }
     }
 
+    private PadHud hud;
+
+    void setPadHud(PadHud view) {
+        if (hud == view) return;
+        if (hud != null) hud.reset();
+        hud = view;
+    }
+
     void setKeyboardOverlayActive(boolean active) {
         if (keyboardOverlayActive == active) return;
         keyboardOverlayActive = active;
@@ -227,6 +235,7 @@ final class PadInput {
         useDevice(event.getDevice());
         boolean down = event.getAction() == KeyEvent.ACTION_DOWN;
         if (event.getRepeatCount() > 0) return true;
+        if (hud != null) hud.key(key, down);
         if (android.util.Log.isLoggable("PocketFitInput", android.util.Log.DEBUG))
             android.util.Log.d("PocketFitInput", "button deliveryMs=" + (SystemClock.uptimeMillis() - event.getEventTime())
                     + " key=" + key + " down=" + down + " eventMs=" + event.getEventTime()
@@ -475,8 +484,9 @@ final class PadInput {
         if (!resumed || !forwardingEnabled || keyboardOverlayActive || !event.isFromSource(InputDevice.SOURCE_JOYSTICK) || event.getDevice() == null ||
                 event.getActionMasked() != MotionEvent.ACTION_MOVE) return false;
         useDevice(event.getDevice());
+        float ySign;
         synchronized (stateLock) {
-            float ySign = invertY ? -1f : 1f;
+            ySign = invertY ? -1f : 1f;
             float leftFlatX = axisFlat(event, MotionEvent.AXIS_X);
             float leftFlatY = axisFlat(event, MotionEvent.AXIS_Y);
             float rightFlatX = axisFlat(event, MotionEvent.AXIS_Z, MotionEvent.AXIS_RX);
@@ -498,6 +508,8 @@ final class PadInput {
             hatY = direction(event.getAxisValue(MotionEvent.AXIS_HAT_Y));
         }
         publish();
+        if (hud != null) hud.axes(rawLeftX, rawLeftY * ySign, rawRightX, rawRightY * ySign,
+                leftTrigger, rightTrigger, hatX, hatY);
         return true;
     }
 
@@ -625,6 +637,7 @@ final class PadInput {
     }
 
     void release() {
+        if (hud != null) hud.reset();
         synchronized (outputLock) { releaseInputs(); }
     }
 
