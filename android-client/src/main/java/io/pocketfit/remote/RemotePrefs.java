@@ -924,12 +924,19 @@ final class RemotePrefs {
     // Past results do not guarantee current line quality.
     private static final String KEY_PROBE_PREFIX = "probe_result_";
 
-    void saveProbeResult(String hostKey, NetworkProbe.Result result) {
+    private static final String KEY_PROBE_DETAILS = "probe_details_";
+
+    void saveProbeResult(String hostKey, NetworkProbe.Result result, String details) {
         if (hostKey == null || hostKey.isEmpty()) return;
         String value = result.stableBandwidthKbps() + "," + result.avgRttMs() + "," + result.lossPct() + ","
                 + result.jitterMs() + "," + result.quality() + "," + result.height() + ","
                 + result.fps() + "," + result.bitrateMbps() + "," + System.currentTimeMillis();
-        prefs.edit().putString(KEY_PROBE_PREFIX + hostKey, value).apply();
+        prefs.edit().putString(KEY_PROBE_PREFIX + hostKey, value)
+                .putString(KEY_PROBE_DETAILS + hostKey, details).apply();
+    }
+
+    String lastProbeDetails(String hostKey) {
+        return prefs.getString(KEY_PROBE_DETAILS + hostKey, null);
     }
 
     String lastProbeResult(String hostKey) {

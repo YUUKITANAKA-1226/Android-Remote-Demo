@@ -1,10 +1,15 @@
 package io.pocketfit.remote;
 
 import android.app.AlertDialog;
+import android.content.ClipData;
+import android.content.ClipboardManager;
 import android.content.Context;
 import android.os.Handler;
+import android.widget.Button;
 import android.widget.Toast;
 
+import java.text.SimpleDateFormat;
+import java.util.Date;
 import java.util.Locale;
 
 /**
@@ -78,21 +83,43 @@ final class ProbeFlowController {
         String last = prefs.lastProbeResult(ip);
         String message = "自宅PCとの実際の配信経路を約18秒かけて測定し、推奨設定を表示します。";
         if (last != null) message += "\n\n前回の測定：" + formatProbeSummary(last);
-        new AlertDialog.Builder(context)
+        AlertDialog.Builder builder = new AlertDialog.Builder(context)
                 .setTitle("回線診断")
                 .setMessage(message)
                 .setPositiveButton("診断して接続", (d, w) -> callbacks.onStartProbe(StreamClient.PROBE_MODE_DIAGNOSE_AND_CONNECT))
                 .setNeutralButton("回線診断のみ", (d, w) -> callbacks.onStartProbe(StreamClient.PROBE_MODE_DIAGNOSE))
-                .setNegativeButton("キャンセル", null)
-                .show();
+                .setNegativeButton("キャンセル", null);
+        String previous = prefs.lastProbeDetails(ip);
+        if (previous != null) {
+            Button button = new Button(context);
+            button.setText("前回の詳細を見る・コピー");
+            button.setOnClickListener(v -> new AlertDialog.Builder(context)
+                    .setTitle("前回の回線診断")
+                    .setMessage(previous)
+                    .setPositiveButton("閉じる", null)
+                    .setNeutralButton("コピー", (d, w) -> copyReport(previous))
+                    .show());
+            builder.setView(button);
+        }
+        builder.show();
+    }
+
+    private void copyReport(String report) {
+        ClipboardManager clipboard = context.getSystemService(ClipboardManager.class);
+        if (clipboard != null) {
+            clipboard.setPrimaryClip(ClipData.newPlainText("PocketFitProbe", report));
+            Toast.makeText(context, "回線診断をコピーしました", Toast.LENGTH_SHORT).show();
+        }
     }
 
     void showResult(String selectedIp, NetworkProbe.Result result, int probeMode) {
         stopProgress();
         String ip = selectedIp == null ? "" : selectedIp.trim();
-        prefs.saveProbeResult(ip, result);
+        String header = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date())
+                + (prefs.internetMode() ? " インターネット" : " ローカル") + "\n";
         resultShown = true;
         if (!result.udpOk()) {
+            prefs.saveProbeResult(ip, result, header + result.details());
             new AlertDialog.Builder(context)
                     .setTitle("回線診断")
                     .setMessage("UDP 経路が使えませんでした。TCP フォールバックのみで接続します。")
@@ -110,18 +137,23 @@ final class ProbeFlowController {
                 + "パケットロス：" + String.format(Locale.ROOT, "%.1f", result.lossPct()) + "%\n"
                 + "ジッター：" + String.format(Locale.ROOT, "%.1f", result.jitterMs()) + " ms\n\n"
                 + "推奨設定：" + result.height() + "p" + result.fps() + "fps " + result.bitrateMbps() + "Mbps（" + codecLabel + "）";
+        String report = header + text + "\n\n" + result.details();
+        prefs.saveProbeResult(ip, result, report);
         if (probeMode == StreamClient.PROBE_MODE_DIAGNOSE_AND_CONNECT) {
             Toast.makeText(context, text, Toast.LENGTH_LONG).show();
             callbacks.onConnectWithProbeResult(result);
             return;
         }
-        new AlertDialog.Builder(context)
+        AlertDialog dialog = new AlertDialog.Builder(context)
                 .setTitle("回線診断結果")
-                .setMessage(text)
+                .setMessage(report)
+                .setNeutralButton("コピー", null)
                 .setPositiveButton("この設定で接続", (d, w) -> callbacks.onConnectWithProbeResult(result))
                 .setNegativeButton("閉じる", (d, w) -> callbacks.onCloseToHome())
                 .setOnDismissListener(d -> resultShown = false)
                 .show();
+        // Keep the connection action available after copying.
+        dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener(v -> copyReport(report));
     }
 
     static String formatProbeSummary(String saved) {

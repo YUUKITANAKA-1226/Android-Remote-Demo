@@ -99,6 +99,37 @@ public final class NetworkProbeCheck {
             throw new AssertionError("Full reported probe result: " + reportedFullRes);
         }
 
+        // The same loss rate can hide very different bursts. Count unique packets
+        // after reordering and include leading and trailing losses.
+        var probe = new NetworkProbe(new int[]{1000, 2000, 4000, 6000});
+        probe.onProbePacket(0, 1, 10);
+        probe.onProbePacket(0, 3, 20);
+        probe.onProbePacket(0, 3, 21);
+        probe.onProbePacket(0, 2, 70);
+        probe.onProbePacket(0, 4, 80);
+        probe.onProbePacket(0, Integer.MAX_VALUE, 90);
+        probe.onProbePacket(0, -1, 91);
+        for (int seq : new int[]{1, 3, 5, 7}) probe.onProbePacket(1, seq, 100 + seq);
+        var report = probe.finish(8, true, new int[]{8, 8, 8, 0}, 8);
+        var burst = report.steps().get(0);
+        var isolated = report.steps().get(1);
+        if (burst.sent() != 8 || burst.received() != 4 || burst.lossPct() != 50
+                || isolated.lossPct() != 50 || isolated.maxLostRun() != 1 || burst.maxLostRun() != 3
+                || burst.maxGapMs() != 50 || Math.abs(burst.jitterMs() - 41.2 / 3) > 0.0001) {
+            throw new AssertionError(report.details());
+        }
+        if (report.steps().get(2).maxLostRun() != 8 || !report.steps().get(3).aborted()
+                || !report.details().contains("送信中断") || !report.details().contains("最大受信間隔 —")
+                || !report.details().contains("最大連続欠落 3個")) throw new AssertionError(report.details());
+        var legacy = probe.finish(-1, true);
+        if (!legacy.steps().get(0).estimated() || legacy.steps().get(0).sent() != 5
+                || legacy.steps().get(0).maxLostRun() != 1 || !legacy.details().contains("送信数推定")) {
+            throw new AssertionError(legacy.details());
+        }
+        if (!probe.finish(-1, false).steps().isEmpty()) throw new AssertionError("UDP unavailable");
+        if (reportedFullRes.steps().size() != 9 || !reportedFullRes.details().contains("30.0 Mbps")
+                || reportedFullRes.steps().get(8).maxLostRun() != 0) throw new AssertionError("full report");
+
         System.out.println("NetworkProbeCheck passed");
     }
 }

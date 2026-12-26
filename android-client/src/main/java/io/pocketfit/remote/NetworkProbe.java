@@ -1,7 +1,10 @@
 package io.pocketfit.remote;
 
 import java.util.ArrayList;
+import java.util.BitSet;
+import java.util.Collections;
 import java.util.List;
+import java.util.Locale;
 
 // Pre-flight network probe: measures the actual delivery path (host -> client UDP)
 // at stepped bitrates and recommends initial streaming settings.
@@ -15,15 +18,39 @@ final class NetworkProbe {
     private static final double VIDEO_SHARE = 0.67;
 
     record Result(boolean udpOk, int stableBandwidthKbps, long avgRttMs, double lossPct, double jitterMs,
-                  String quality, int height, int fps, int bitrateMbps) { }
+                  String quality, int height, int fps, int bitrateMbps, int durationMs, List<StepResult> steps) {
+        String details() {
+            if (!udpOk) return "UDP 経路を測定できませんでした。";
+            StringBuilder text = new StringBuilder("速度別の受信結果（各" + durationMs + "ms）");
+            for (StepResult step : steps) {
+                String status = step.aborted ? "送信中断" : !step.complete ? "測定不足" : "";
+                if (step.estimated) status += " 送信数推定";
+                text.append(String.format(Locale.ROOT, "\n\n%.1f Mbps　%s%s\n受信 %d / 送信 %s　最大連続欠落 %s",
+                        step.rateKbps / 1000.0,
+                        step.sent == 0 ? "欠落率 —" : String.format(Locale.ROOT, "欠落 %.2f%%", step.lossPct),
+                        status.isEmpty() ? "" : "（" + status.trim() + "）", step.received,
+                        step.sent == 0 && step.estimated ? "不明" : Integer.toString(step.sent),
+                        step.sent == 0 ? "—" : step.maxLostRun + "個"));
+                text.append(step.received < 2 ? "\n最大受信間隔 —　ジッター —"
+                        : String.format(Locale.ROOT, "\n最大受信間隔 %dms　ジッター %.2fms",
+                                step.maxGapMs, step.jitterMs));
+            }
+            return text.append("\n\n低速でも欠けるか、速度を上げたときに欠け始めるかを比較してください。"
+                    + "最大受信間隔は各段階内の到着間隔です。送信数推定の段階は末尾の欠落を検出できません。").toString();
+        }
+    }
+
+    record StepResult(int rateKbps, int sent, int received, boolean estimated, boolean aborted,
+                      boolean complete, double lossPct, int maxLostRun, long maxGapMs, double jitterMs) { }
 
     private static final class StepStat {
+        // Bound allocation even for a malformed sequence number. 50 Mbps for 5s
+        // with the smallest supported 200-byte packet needs only 156250 bits.
+        private static final int MAX_PACKETS = 200_000;
         final int rateKbps;
-        int received;
-        int maxSeq = -1;
-        long firstArrivalMs = -1;
+        final BitSet seen = new BitSet();
         long lastArrivalMs = -1;
-        long prevArrivalMs = -1;
+        long maxGapMs;
         double jitterSum;
         int jitterSamples;
 
@@ -32,38 +59,34 @@ final class NetworkProbe {
         }
 
         synchronized void note(int seq, long arrivedAtMs) {
-            received++;
-            if (seq > maxSeq) maxSeq = seq;
-            if (firstArrivalMs < 0) firstArrivalMs = arrivedAtMs;
-            if (prevArrivalMs >= 0) {
-                double gap = arrivedAtMs - prevArrivalMs;
-                // Expected gap for this step, in ms.
+            if (seq < 0 || seq >= MAX_PACKETS || seen.get(seq)) return;
+            seen.set(seq);
+            if (lastArrivalMs >= 0) {
+                long gap = Math.max(0, arrivedAtMs - lastArrivalMs);
+                maxGapMs = Math.max(maxGapMs, gap);
                 double expected = PACKET_BYTES * 8.0 / rateKbps;
                 jitterSum += Math.abs(gap - expected);
                 jitterSamples++;
             }
-            prevArrivalMs = arrivedAtMs;
-            lastArrivalMs = arrivedAtMs;
+            lastArrivalMs = Math.max(lastArrivalMs, arrivedAtMs);
         }
 
-        synchronized double lossPct() {
-            if (maxSeq < 0) return 100.0;
-            int sent = maxSeq + 1;
-            return sent <= 0 ? 100.0 : Math.max(0.0, 100.0 * (sent - received) / sent);
-        }
-
-        synchronized double lossPct(int reportedSent) {
-            if (reportedSent <= 0) return 100.0;
-            int sent = Math.max(reportedSent, maxSeq + 1);
-            return Math.max(0.0, 100.0 * (sent - received) / sent);
-        }
-
-        synchronized int receivedCount() {
-            return received;
-        }
-
-        synchronized double jitterMs() {
-            return jitterSamples == 0 ? 0.0 : jitterSum / jitterSamples;
+        synchronized StepResult snapshot(int reported, boolean aborted, int minExpected) {
+            int received = seen.cardinality();
+            boolean estimated = reported < seen.length() || reported > MAX_PACKETS;
+            int sent = estimated ? seen.length() : reported;
+            // Count holes only after reordering and duplicates have settled.
+            int longest = 0;
+            for (int start = seen.nextClearBit(0); start < sent; ) {
+                int end = seen.nextSetBit(start);
+                longest = Math.max(longest, (end < 0 ? sent : end) - start);
+                if (end < 0) break;
+                start = seen.nextClearBit(end);
+            }
+            double loss = sent == 0 ? 100.0 : 100.0 * (sent - received) / sent;
+            boolean complete = !aborted && (reported < 0 ? received >= 2 : !estimated && sent >= minExpected);
+            return new StepResult(rateKbps, sent, received, estimated, aborted, complete, loss,
+                    longest, maxGapMs, jitterSamples == 0 ? 0 : jitterSum / jitterSamples);
         }
     }
 
@@ -99,32 +122,24 @@ final class NetworkProbe {
 
     Result finish(long avgRttMs, boolean udpOk, int[] sentCounts, int abortedMask) {
         if (!udpOk) {
-            return new Result(false, 0, avgRttMs, 100.0, 0.0, "測定不可", 480, 30, 1);
+            return new Result(false, 0, avgRttMs, 100.0, 0.0, "測定不可", 480, 30, 1, stepDurationMs, Collections.emptyList());
         }
         int stableKbps = 0;
         double totalLoss = 0.0;
         double totalJitter = 0.0;
-        int counted = 0;
+        List<StepResult> results = new ArrayList<>();
         for (int i = 0; i < steps.size(); i++) {
             StepStat step = steps.get(i);
-            boolean hasReported = sentCounts != null && i < sentCounts.length && sentCounts[i] >= 0;
-            boolean aborted = (abortedMask & (1 << i)) != 0;
-            double loss = hasReported ? step.lossPct(sentCounts[i]) : step.lossPct();
-            double jitter = step.jitterMs();
-            totalLoss += loss;
-            totalJitter += jitter;
-            counted++;
-            boolean completeEnough;
-            if (hasReported) {
-                int minExpected = Math.max(2, expectedPackets(step.rateKbps) / 2);
-                completeEnough = !aborted && sentCounts[i] >= minExpected;
-            } else {
-                // Legacy host without per-step sent counts: reject single-packet fragments.
-                completeEnough = !aborted && step.receivedCount() >= 2;
-            }
-            // Stable = highest completed step whose loss stays under 1%.
-            if (completeEnough && loss < 1.0) stableKbps = step.rateKbps;
+            int reported = sentCounts != null && i < sentCounts.length ? sentCounts[i] : -1;
+            StepResult row = step.snapshot(reported, (abortedMask & (1 << i)) != 0,
+                    Math.max(2, expectedPackets(step.rateKbps) / 2));
+            results.add(row);
+            totalLoss += row.lossPct;
+            totalJitter += row.jitterMs;
+            // Preserve the existing recommendation rule and aggregate metrics.
+            if (row.complete && row.lossPct < 1.0) stableKbps = row.rateKbps;
         }
+        int counted = results.size();
         double lossPct = counted == 0 ? 100.0 : totalLoss / counted;
         double jitterMs = counted == 0 ? 0.0 : totalJitter / counted;
 
@@ -140,6 +155,7 @@ final class NetworkProbe {
         else if (bitrateMbps >= 4) { height = 900; fps = 30; quality = "やや不安定"; }
         else if (bitrateMbps >= 2) { height = 720; fps = 30; quality = "不安定"; }
         else { height = 540; fps = 30; quality = "かなり悪い"; }
-        return new Result(true, stableKbps, avgRttMs, lossPct, jitterMs, quality, height, fps, bitrateMbps);
+        return new Result(true, stableKbps, avgRttMs, lossPct, jitterMs, quality, height, fps, bitrateMbps,
+                stepDurationMs, Collections.unmodifiableList(results));
     }
 }
