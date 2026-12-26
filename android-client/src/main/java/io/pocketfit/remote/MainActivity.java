@@ -871,7 +871,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     // home silently. Probe sessions never auto-reconnect.
                     if (options.probeMode() != StreamClient.PROBE_MODE_OFF) {
                         if (probeFlow != null && probeFlow.isResultShown()) return;
-                        showControls("回線診断が完了しませんでした（結果が届きませんでした）");
+                        showControls("回線診断が完了しませんでした");
+                        if (!isFinishing() && !isDestroyed()) probeFlow.showFailure(reason);
                         return;
                     }
                     if (usbPeer != null && switchToSingleWifi(usbPeer)) return;

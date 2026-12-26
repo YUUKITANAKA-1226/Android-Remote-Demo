@@ -131,6 +131,8 @@ final class StreamClient implements AutoCloseable {
     private byte[] pendingRetransmitRequest;
     private byte[] pendingProbeRequest;
     private volatile NetworkProbe probe;
+    private String probeStage = "接続準備";
+    private volatile IOException probeSendFailure;
     private volatile Socket socket;
     private volatile IOException mediaFailure;
     private volatile boolean closed, ready;
@@ -253,8 +255,10 @@ final class StreamClient implements AutoCloseable {
         try {
             boolean forceApproveRequest = !options.registered() && options.pin().isEmpty();
             boolean legacy = false;
-            boolean opus = options.preferOpus() && StreamAudio.supportsOpus();
-            boolean udp = options.preferUdp() && !isUsb();
+            boolean diagnosing = options.probeMode() != PROBE_MODE_OFF;
+            if (diagnosing && isUsb()) throw new IOException("回線診断にはネットワーク接続が必要です");
+            boolean opus = !diagnosing && options.preferOpus() && StreamAudio.supportsOpus();
+            boolean udp = (diagnosing || options.preferUdp()) && !isUsb();
             // インターネットモード（設計書 4.）：Tailscale 経由の単一路線。ホットスポット・2回線は使わない。
             // また、登録済みでないホストには接続しない（初回登録は家庭内 LAN でのみ）。
             // サーバー認証は TLS ハンドシェイク時のホスト証明書指紋検証で行う（設計書 3.）ため、
@@ -312,17 +316,20 @@ final class StreamClient implements AutoCloseable {
             boolean dualUdp = wantDualWifi && secondaryNetwork.get() != null;
 
             int widthGuess = options.height() * 16 / 9;
-            String av1Decoder = options.videoCodec() == StreamMedia.CODEC_AV1
+            String av1Decoder = !diagnosing && options.videoCodec() == StreamMedia.CODEC_AV1
                     ? StreamMedia.findAv1Decoder(widthGuess, options.height(), options.fps()) : null;
-            String hevcDecoder = options.videoCodec() >= StreamMedia.CODEC_HEVC
+            String hevcDecoder = !diagnosing && options.videoCodec() >= StreamMedia.CODEC_HEVC
                     ? StreamMedia.findHevcDecoder(widthGuess, options.height(), options.fps()) : null;
             var sessionPrefs = new RemotePrefs(appContext);
             sessionPrefs.setActiveHostFingerprint(options.fingerprintId());
             var attempts = new MediaOffer.Attempts(options, av1Decoder != null, hevcDecoder != null,
                     opus, udp, dualUdp, sessionPrefs.sessionTuning());
+            boolean silentProbe = true;
             while (!closed) {
                 try {
-                    var offer = attempts.offer(legacy);
+                    var offer = diagnosing ? MediaOffer.probe(dualUdp,
+                            options.wifiMode() == RemotePrefs.WIFI_MODE_FEC_SPLIT, silentProbe)
+                            : attempts.offer(legacy);
                     session(connectAddress, primaryNetwork, legacy, forceApproveRequest, offer,
                             av1Decoder, hevcDecoder, secondaryNetwork, activeUdpReceiver);
                     break;
@@ -333,6 +340,11 @@ final class StreamClient implements AutoCloseable {
                     if (legacy) throw retry;
                     legacy = true;
                 } catch (OptionalHelloRejected retry) {
+                    if (diagnosing) {
+                        if (!silentProbe) throw new IOException("ホストがUDP回線診断の接続設定を拒否しました");
+                        silentProbe = false;
+                        continue;
+                    }
                     switch (attempts.fallback()) {
                         case OPTIONAL -> { } // Retry silently, as for older hosts.
                         case COMPATIBLE -> listener.status("互換モードで接続し直しています");
@@ -371,6 +383,10 @@ final class StreamClient implements AutoCloseable {
             listener.rumble(0, 0);
             close();
             Log.i("PocketFitInput", "Stream " + controls.waitSummary());
+            if (options.probeMode() != PROBE_MODE_OFF) {
+                if (probeSendFailure != null) error = "制御送信失敗 · " + errorDetail(probeSendFailure);
+                error = probeStage + " · " + error;
+            }
             listener.closed(error);
         }
     }
@@ -473,6 +489,7 @@ final class StreamClient implements AutoCloseable {
         try (Socket raw = primaryNetwork != null ? primaryNetwork.getSocketFactory().createSocket() : new Socket()) {
             socket = raw;
             if (closed) return;
+            probeStage = "PC接続・TLS";
             try (SSLSocket ssl = openTlsSocket(raw, connectAddress, 5_000, 7_000, peerCertHash)) {
                 byte[] certHash = peerCertHash.get();
                 if (certHash == null || certHash.length != 32) throw new IOException("ホスト証明書を確認できませんでした");
@@ -484,9 +501,16 @@ final class StreamClient implements AutoCloseable {
                 String device = sanitizedDeviceName();
                 boolean alreadyPairedCert = options.fingerprint() == null && DeviceKeys.open(certHexLower, false) != null;
                 boolean needApproval = requestApproval || (options.fingerprint() == null && !alreadyPairedCert);
+                probeStage = "端末認証・接続設定";
                 String response = authenticate(in, out, ssl, device,
                         certHexLower, certHexUpper, legacy, needApproval, offer.hello(options));
+                probeStage = "ホスト応答確認";
                 var settings = offer.parseReady(response, hevcDecoder != null);
+                if (options.probeMode() != PROBE_MODE_OFF && settings.udpConfig() == null) {
+                    listener.probeResult(NetworkProbe.withDefaults().finish(-1, false), options.probeMode());
+                    return;
+                }
+                probeStage = "UDP準備";
                 // During a probe the host sends nothing on the control channel for
                 // ~12s (it is busy sending probe packets), so the normal 5s read
                 // timeout would kill the session before ProbeEnd arrives.
@@ -532,6 +556,7 @@ final class StreamClient implements AutoCloseable {
                             udpReceiver.setProbeListener(packet ->
                                     measurer.onProbePacket(packet.step(), packet.seq(), packet.arrivedAtMs()));
                             listener.status("回線診断中です");
+                            probeStage = "診断開始待ち";
                             requestProbe();
                         }
                     }
@@ -810,10 +835,12 @@ final class StreamClient implements AutoCloseable {
                         int stepDurationMs = ((packetBuffer[1] & 0xFF) << 8) | (packetBuffer[2] & 0xFF);
                         NetworkProbe measurer = probe;
                         if (measurer != null) measurer.setStepDurationMs(stepDurationMs);
+                        probeStage = "測定中";
                         listener.status("回線診断：測定中です");
                         listener.probeStarted(stepCount, stepDurationMs);
                     }
                     case PROBE_END -> {
+                        probeStage = "診断結果受信";
                         if (size < 1) throw new IOException("回線診断の終了通知が無効です");
                         NetworkProbe measurer = probe;
                         if (measurer == null) throw new IOException("不明な配信データです");
@@ -840,7 +867,7 @@ final class StreamClient implements AutoCloseable {
                     case ERROR -> throw new IOException(new String(packetBuffer, 0, size, StandardCharsets.UTF_8));
                     default -> throw new IOException("不明な配信データです");
                 }
-                if (now - updated >= 1_000) {
+                if (options.probeMode() == PROBE_MODE_OFF && now - updated >= 1_000) {
                     long elapsed = now - updated;
                     long udpBytes = udpReceiver != null ? udpReceiver.drainBytes() : 0;
                     long udpFrames = udpReceiver != null ? udpReceiver.drainFrames() : 0;
@@ -894,7 +921,7 @@ final class StreamClient implements AutoCloseable {
             String summary = media.buildSessionSummary(rttSum, rttSamples, rttMax, everUdpActive,
                     primaryWins, secondaryWins, fecTotal, fecSplit,
                     options.bitrateKbps(), adaptive, totalReceivedFrames);
-            if (summary != null) {
+            if (summary != null && options.probeMode() == PROBE_MODE_OFF) {
                 Log.i("PocketFitStream", "Session summary:\n" + summary);
                 listener.sessionSummary(summary);
             }
@@ -909,6 +936,7 @@ final class StreamClient implements AutoCloseable {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         } catch (IOException error) {
+            if (!closed && options.probeMode() != PROBE_MODE_OFF) probeSendFailure = error;
             close();
         }
     }

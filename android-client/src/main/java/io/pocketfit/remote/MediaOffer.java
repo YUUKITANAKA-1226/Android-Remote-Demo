@@ -138,9 +138,20 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
         }
     }
 
+    // A probe runs no video capture. Do not negotiate the playback preset or
+    // drop UDP on compatibility retries: the host rejects "probe" without UDP.
+    static MediaOffer probe(boolean dual, boolean split, boolean noAudio) {
+        return new MediaOffer(StreamMedia.CODEC_H264, false, false, false, true, false,
+                dual, dual && split, false, false, false, false, noAudio, false);
+    }
+
     record Hello(String quality, boolean hasFeatures) {}
 
     Hello hello(StreamClient.Options options) {
+        if (options.probeMode() != StreamClient.PROBE_MODE_OFF) {
+            String path = requestDualUdp ? (requestFecSplit ? "+dualudp+fecsplit" : "+dualudp") : "";
+            return new Hello("720\n30\n1\n-1\nudp+probe" + path + (requestNoAudio ? "+noaudio" : ""), true);
+        }
         var features = new ArrayList<String>();
         if (requestedCodec == StreamMedia.CODEC_AV1) features.add("av1");
         else if (requestedCodec == StreamMedia.CODEC_HEVC) features.add("hevc");
@@ -153,7 +164,6 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
         if (requestFecSplit) features.add("fecsplit");
         if (requestRumble) features.add("rumble");
         if (requestSubframes) features.add("subframe");
-        if (options.probeMode() != StreamClient.PROBE_MODE_OFF) features.add("probe");
         // Dynamic FPS ceiling: tell the host the user-specified FPS before a
         // diagnosis override, so it may step back up to it on recovery.
         // Only sent when it differs from the session FPS.

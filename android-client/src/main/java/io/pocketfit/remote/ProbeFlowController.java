@@ -104,6 +104,15 @@ final class ProbeFlowController {
         builder.show();
     }
 
+    void showFailure(String reason) {
+        new AlertDialog.Builder(context)
+                .setTitle("回線診断が中断されました")
+                .setMessage(reason)
+                .setPositiveButton("閉じる", null)
+                .setNeutralButton("コピー", (d, w) -> copyReport(reason))
+                .show();
+    }
+
     private void copyReport(String report) {
         ClipboardManager clipboard = context.getSystemService(ClipboardManager.class);
         if (clipboard != null) {
