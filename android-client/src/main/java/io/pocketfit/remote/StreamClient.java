@@ -219,16 +219,21 @@ final class StreamClient implements AutoCloseable {
         }
     }
 
-    private void requestKeyframe() {
+    private void requestKeyframe() { requestKeyframe(false); }
+
+    private void requestKeyframe(boolean retry) {
         long now = SystemClock.elapsedRealtime();
         long prev = lastKeyframeRequestAt.get();
-        if (now - prev < tuning.keyframeThrottleMs() || !lastKeyframeRequestAt.compareAndSet(prev, now)) return;
+        if (now - prev < (retry ? Math.max(1500, tuning.keyframeThrottleMs()) : tuning.keyframeThrottleMs()) || !lastKeyframeRequestAt.compareAndSet(prev, now)) return;
         if (!ready()) return;
         synchronized (controls) {
             if (!ready()) return;
             pendingKeyframeRequest = frame(KEYFRAME_REQUEST, new byte[0]);
             StreamMedia media = activeMedia.get();
-            if (media != null) media.noteKeyframeRequested();
+            if (media != null) {
+                media.noteKeyframeRequested();
+                if (retry) media.noteExtraRequest();
+            }
             controls.notifyAll();
         }
     }
@@ -892,6 +897,7 @@ final class StreamClient implements AutoCloseable {
                     default -> throw new IOException("不明な配信データです");
                 }
                 if (options.probeMode() == PROBE_MODE_OFF && now - updated >= 1_000) {
+                    if (media.retryDue(now, lastKeyframeRequestAt.get())) requestKeyframe(true);
                     long elapsed = now - updated;
                     long udpBytes = udpReceiver != null ? udpReceiver.drainBytes() : 0;
                     long udpFrames = udpReceiver != null ? udpReceiver.drainFrames() : 0;

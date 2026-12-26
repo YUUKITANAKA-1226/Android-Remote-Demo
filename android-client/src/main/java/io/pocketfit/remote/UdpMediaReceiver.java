@@ -545,7 +545,7 @@ final class UdpMediaReceiver implements AutoCloseable {
                     }
                     if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
                             now + ",whole_frame_gap," + (lastDeliveredFrameId + 1) + "," + (first.frameId - 1));
-                    notifyPacketLoss();
+                    notifyPacketLoss(true);
                 }
                 activeFrames.pollFirstEntry();
                 if (traceWifi) {
@@ -584,13 +584,13 @@ final class UdpMediaReceiver implements AutoCloseable {
             activeFrames.pollFirstEntry();
             recycleVideoBuffer(first.data);
             lastDeliveredFrameId = first.frameId;
-            notifyPacketLoss();
+            notifyPacketLoss(false);
         }
     }
 
-    private void notifyPacketLoss() {
+    private void notifyPacketLoss(boolean wholeGap) {
         lostFrames.incrementAndGet();
-        media.markPacketLoss();
+        media.markPacketLoss(wholeGap);
         if (onPacketLoss != null) onPacketLoss.run();
     }
 

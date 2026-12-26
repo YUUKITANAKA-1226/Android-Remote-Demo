@@ -178,7 +178,16 @@ final class StreamMedia implements AutoCloseable {
         return candidate;
     }
 
-    void markPacketLoss() {
+    boolean retryDue(long now, long lastRequest) {
+        return !closed && stats.retryDue(now, lastRequest, needKey);
+    }
+
+    void noteExtraRequest() { stats.video.retries.incrementAndGet(); }
+
+    void markPacketLoss() { markPacketLoss(false); }
+
+    void markPacketLoss(boolean wholeGap) {
+        (wholeGap ? stats.video.udpGaps : stats.video.udpIncomplete).incrementAndGet();
         synchronized (ingestLock) {
             if (subframes != null) subframes.discardPartial();
             signalLoss(false);
@@ -195,7 +204,7 @@ final class StreamMedia implements AutoCloseable {
             lossGeneration++;
             while (!pendingFrames.isEmpty()) {
                 returnSlotLocked(pendingFrames.removeFirst());
-                stats.recordDropped();
+                stats.recordDropped(stats.video.invalidated);
             }
             queueLock.notifyAll();
         }
@@ -324,6 +333,7 @@ final class StreamMedia implements AutoCloseable {
                 if (length > 0 && (packet[0] & 0xff) == H264Subframes.MARKER) {
                     length = subframes.append(packet, length);
                     if (subframes.lostPacket()) {
+                        stats.video.partial.incrementAndGet();
                         signalLoss(false);
                         requestKeyframe = true;
                     }
@@ -335,6 +345,7 @@ final class StreamMedia implements AutoCloseable {
                         packet = subframes.buffer();
                     }
                 } else if (subframes.discardPartial()) {
+                    stats.video.partial.incrementAndGet();
                     signalLoss(false);
                     requestKeyframe = true;
                 }
@@ -391,13 +402,14 @@ final class StreamMedia implements AutoCloseable {
                             + "," + pendingFrames.getLast().frameId + "," + (now - pendingFrames.getFirst().enqueuedAtNs));
                 }
                 queueOverflows++;
+                stats.video.overflow.incrementAndGet();
                 lossGeneration++;
                 while (!pendingFrames.isEmpty()) {
                     returnSlotLocked(pendingFrames.removeFirst());
-                    stats.recordDropped();
+                    stats.recordDropped(stats.video.queueDropped);
                 }
                 if (!isRandomAccessPicture(packet, length)) {
-                    stats.recordDropped();
+                    stats.recordDropped(stats.video.queueDropped);
                     queueLock.notifyAll();
                     return false;
                 }
@@ -452,7 +464,7 @@ final class StreamMedia implements AutoCloseable {
                 }
                 try {
                     if (slot.generation < currentGen) {
-                        stats.recordDropped();
+                        stats.recordDropped(stats.video.staleInput);
                         continue;
                     }
                     if (slot.generation > appliedGeneration) {
@@ -518,10 +530,10 @@ final class StreamMedia implements AutoCloseable {
         if (decoder != null) {
             if (codec != CODEC_AV1 && length < 5) throw new IOException("不正な映像フレームです");
             key = isRandomAccessPicture(packet, length);
-            if (needKey && !key) { stats.recordDropped(); return; }
+            if (needKey && !key) { stats.recordDropped(stats.video.keyWait); return; }
         } else if (codec == CODEC_AV1) {
             key = isAv1KeyFrame(packet, length);
-            if (needKey && !key) { stats.recordDropped(); return; }
+            if (needKey && !key) { stats.recordDropped(stats.video.keyWait); return; }
             startDecoder(null, null, null);
         } else {
             if (length < 5) throw new IOException("不正な映像フレームです");
@@ -544,8 +556,8 @@ final class StreamMedia implements AutoCloseable {
                 }
                 start = next;
             }
-            if (needKey && !key) { stats.recordDropped(); return; }
-            if (sps == null || pps == null || (hevc && vps == null)) { stats.recordDropped(); return; }
+            if (needKey && !key) { stats.recordDropped(stats.video.keyWait); return; }
+            if (sps == null || pps == null || (hevc && vps == null)) { stats.recordDropped(stats.video.missingConfig); return; }
             startDecoder(vps, sps, pps);
         }
 
@@ -566,6 +578,7 @@ final class StreamMedia implements AutoCloseable {
         if (dequeueUs > maxDequeueUs) maxDequeueUs = dequeueUs;
         if (index < 0) {
             dequeueTimeouts++;
+            stats.video.inputTimeout.incrementAndGet();
             synchronized (queueLock) {
                 if (closed || slot.generation != lossGeneration) return;
                 signalLoss(false);
@@ -583,6 +596,8 @@ final class StreamMedia implements AutoCloseable {
         if (traceFrames) Log.d(StreamStats.WIFI_DIAGNOSTICS, timestamp / 1000 + ",decoder_in," + slot.frameId
                 + "," + timestamp + "," + (timestamp - slot.enqueuedAtNs / 1000) + "," + key);
         decoder.queueInputBuffer(index, 0, length, timestamp, key ? MediaCodec.BUFFER_FLAG_KEY_FRAME : 0);
+        stats.video.submitted.incrementAndGet();
+        if (key) stats.video.submittedKeys.incrementAndGet();
         needKey = false;
     }
 
@@ -686,7 +701,7 @@ final class StreamMedia implements AutoCloseable {
                 while ((next = decoder.dequeueOutputBuffer(output, 0)) >= 0) {
                     supersededOutputs++;
                     decoder.releaseOutputBuffer(latest, false);
-                    stats.recordDropped();
+                    stats.recordDropped(stats.video.superseded);
                     latest = next;
                     timestamp = output.presentationTimeUs;
                 }
@@ -695,14 +710,15 @@ final class StreamMedia implements AutoCloseable {
                 var frame = timing.find(timestamp);
                 // Decode references normally, but keep the last good image on
                 // screen instead of playing stale or pre-loss output in a burst.
-                boolean obsolete = frame != null && (frame.generation() != lossGeneration || frame.expired(nowNs));
+                boolean stale = frame != null && frame.generation() != lossGeneration;
+                boolean obsolete = stale || (frame != null && frame.expired(nowNs));
                 if (traceFrames && frame != null) Log.d(StreamStats.WIFI_DIAGNOSTICS, nowNs / 1_000_000
                         + (obsolete ? ",hold," : ",decoder_out,") + frame.id() + "," + decUs
                         + "," + (nowNs / 1_000_000 - frame.firstPacketMs()));
                 if (obsolete) {
                     decoder.releaseOutputBuffer(latest, false);
                     expiredOutputs++;
-                    stats.recordDropped();
+                    stats.recordDropped(stale ? stats.video.staleOutput : stats.video.expired);
                     continue;
                 }
                 decoder.releaseOutputBuffer(latest, true);

@@ -74,7 +74,14 @@ final class StreamStats {
         lastInputMs = nowMs;
     }
 
-    void recordDropped() {
+    final VideoDiagnostics video = new VideoDiagnostics();
+
+    boolean retryDue(long now, long lastRequest, boolean waiting) {
+        return video.retryDue(now, lastRequest, waiting, totalRenderedFrames.get());
+    }
+
+    void recordDropped(AtomicLong reason) {
+        reason.incrementAndGet();
         dropped.incrementAndGet();
     }
 
@@ -88,7 +95,7 @@ final class StreamStats {
         if (!alreadyWaitingForKey) {
             lossStartedMs = SystemClock.elapsedRealtime();
         }
-        dropped.incrementAndGet();
+        recordDropped(video.generations);
     }
 
     void recordAbrChange() {
@@ -263,7 +270,7 @@ final class StreamStats {
                 dropped.get(), recovered, recAvg, recMax, fecRecovered, dualRatio, abrText,
                 gapOver50Count.get(), gapOver100Count.get(), maxGapMs.get(),
                 inputGapOver50Count.get(), inputMaxGapMs.get(), audioGlitches,
-                retries, saved, keyframeRequests.get(), waits, timeouts, audioLine);
+                retries, saved, keyframeRequests.get(), waits, timeouts, audioLine) + video.summary(rendered);
     }
 
     private static void updateMax(AtomicLong target, long candidate) {
