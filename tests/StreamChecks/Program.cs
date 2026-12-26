@@ -48,6 +48,14 @@ static void CheckAccessControls()
     state.Release(first);
 }
 
+AbrStartupChecks.Run();
+CheckAdaptiveRecovery();
+if (args is ["--abr-only"])
+{
+    await NvencRateChecks.Run();
+    Console.WriteLine("ABR checks passed");
+    return;
+}
 CheckAccessControls();
 
 static string ReadyText(VideoCodec codec, params string[] features) =>
@@ -96,35 +104,38 @@ foreach (string method in new[] { "HSYNC", "HSYNC2" })
 }
 Console.WriteLine("Hotspot credential negotiation passed");
 
-var tiers = new AdaptiveTier(1440, 90, 1440, 90, 30);
-var rate = new AdaptiveVideoRate(30, 6, 10000);
-long now = 0;
-void Sample(bool blocked, int loss)
+static void CheckAdaptiveRecovery()
 {
-    now += 2000;
-    int fps = tiers.Current.Fps;
-    rate.Update(now, fps, fps, 5, fps, blocked, 1.8, loss);
-    if (tiers.Update(now, fps, fps, 5, fps, blocked, loss) != null)
+    var tiers = new AdaptiveTier(1440, 90, 1440, 90, 30);
+    var rate = new AdaptiveVideoRate(30, 6, 10000);
+    long now = 0;
+    void Sample(bool blocked, int loss)
     {
-        rate.SetMaximum(tiers.CurrentBitrateCeiling());
-        Console.WriteLine($"{now/1000}s {tiers.Current} {rate.Target} Mbps");
-        Check(rate.Target <= tiers.CurrentBitrateCeiling(), "tier ceiling exceeded");
+        now += 2000;
+        int fps = tiers.Current.Fps;
+        rate.Update(now, fps, fps, 5, fps, blocked, 1.8, loss);
+        if (tiers.Update(now, fps, fps, 5, fps, blocked, loss) != null)
+        {
+            rate.SetMaximum(tiers.CurrentBitrateCeiling());
+            Console.WriteLine($"{now/1000}s {tiers.Current} {rate.Target} Mbps");
+            Check(rate.Target <= tiers.CurrentBitrateCeiling(), "tier ceiling exceeded");
+        }
     }
+    for (int i = 0; i < 18; i++) Sample(true, 0);
+    Check(tiers.Current.Height == 480 && rate.Target == 1, "floor");
+    for (int i = 0; i < 14; i++) Sample(false, 0);
+    Check(tiers.Current.Height == 480, "premature recovery");
+    Sample(false, 0);
+    Check(tiers.Current.Height == 540, "missing recovery");
+    Sample(true, 0);
+    Sample(true, 0);
+    Check(rate.Target == 1, "congestion increased rate");
+    rate.SetMaximum(10);
+    for (int i = 0; i < 10; i++) rate.Update(now += 2000, 30, 30, 5, 30, false, 1, 25);
+    Check(rate.Target == 1, "loss allowed probe");
+    for (int i = 0; i < 5; i++) rate.Update(now += 2000, 30, 30, 5, 30, false, 1);
+    Check(rate.Target == 2, "legacy feedback stalled");
 }
-for (int i = 0; i < 18; i++) Sample(true, 0);
-Check(tiers.Current.Height == 480 && rate.Target == 1, "floor");
-for (int i = 0; i < 14; i++) Sample(false, 0);
-Check(tiers.Current.Height == 480, "premature recovery");
-Sample(false, 0);
-Check(tiers.Current.Height == 540, "missing recovery");
-Sample(true, 0);
-Sample(true, 0);
-Check(rate.Target == 1, "congestion increased rate");
-rate.SetMaximum(10);
-for (int i = 0; i < 10; i++) rate.Update(now += 2000, 30, 30, 5, 30, false, 1, 25);
-Check(rate.Target == 1, "loss allowed probe");
-for (int i = 0; i < 5; i++) rate.Update(now += 2000, 30, 30, 5, 30, false, 1);
-Check(rate.Target == 2, "legacy feedback stalled");
 
 // Use ephemeral ports so a running worker can keep its production socket.
 using var sink = new UdpClient(new IPEndPoint(IPAddress.Loopback, 0));

@@ -151,6 +151,7 @@ internal sealed partial class RemoteSession(Stream stream, RemoteSessionConfig c
     private int pendingRateNotice;
     private int probeRunning;
     private NetworkSample? networkSample;
+    private readonly AbrStartup abrStartup = new();
 
     private string ffmpeg => config.Ffmpeg;
     private string encoder => config.Encoder;
@@ -166,8 +167,6 @@ internal sealed partial class RemoteSession(Stream stream, RemoteSessionConfig c
     private VideoCodec videoCodec => config.VideoCodec;
     private bool supportsRumble => config.SupportsRumble;
     private bool probeOnly => config.ProbeOnly;
-
-    private sealed record NetworkSample(int Rtt, int ArrivalFps, long RecordedAt, int? LostPermille = null);
 
     private IVirtualGamepad? EnsureVirtualGamepad()
     {
@@ -513,10 +512,34 @@ internal sealed partial class RemoteSession(Stream stream, RemoteSessionConfig c
         bool sendBlocked = (waits >= 2 && Stopwatch.GetElapsedTime(0, waitTicks).TotalMilliseconds >= 80) ||
             (waitingSince != 0 && waitingSince < now && Stopwatch.GetElapsedTime(waitingSince, now).TotalMilliseconds >= 120);
         long current = Environment.TickCount64;
-        var sample = Volatile.Read(ref networkSample);
-        if (sample != null && current - sample.RecordedAt > 4_000) sample = null;
+        var sample = NetworkSample.Take(ref networkSample, current);
         int previous = adaptiveRate.TargetKbps;
         int rate = adaptiveRate.UpdateKbps(current, targetFps, captureFps, sample?.Rtt, sample?.ArrivalFps, sendBlocked, sentMbps, sample?.LostPermille);
+        if (abrStartup.Ticks < 2)
+        {
+            log($"Adaptive startup #{abrStartup.Ticks + 1}: capture {captureFps:F1}/{targetFps} fps, arrival {sample?.ArrivalFps.ToString() ?? "–"}, "
+                + $"RTT {sample?.Rtt.ToString() ?? "–"} ms, loss {sample?.LostPermille.ToString() ?? "–"}‰, "
+                + $"feedback age {(sample == null ? "–" : Math.Max(0, current - sample.RecordedAt).ToString())} ms, "
+                + $"send blocked {sendBlocked}, sent {sentMbps:F1} Mbps.");
+        }
+        var startup = abrStartup.Observe(targetFps, captureFps, sample, sendBlocked, sentMbps, previous);
+        if (adaptiveTier is { CanStep: true, AtCeiling: true } && startup != AbrStartup.Action.Normal)
+        {
+            if (startup == AbrStartup.Action.WaitOneTick && rate == 0)
+            {
+                log($"Adaptive startup: defer one tier vote (arrival {sample!.ArrivalFps}/{targetFps}, RTT {sample.Rtt} ms, loss 0).");
+                return;
+            }
+            if (startup == AbrStartup.Action.TryDynamicRate && rate > 0 && rate < previous
+                && await TryDynamicBitrate(rate, token))
+            {
+                PublishBitrate(rate, true);
+                log($"Adaptive startup: kept {targetFps} fps after NVENC acknowledged {FormatBitrate(rate)} (send blocked, arrival {sample!.ArrivalFps}).");
+                return;
+            }
+            // An unsupported or failed dynamic change falls through to the
+            // normal tier change, which publishes both settings in one restart.
+        }
         // ApplyTier publishes the final rate and restarts capture itself.
         if (UpdateAdaptiveTier(current, captureFps, sample, sendBlocked, rate != 0)) return;
         if (rate != 0)
@@ -528,21 +551,31 @@ internal sealed partial class RemoteSession(Stream stream, RemoteSessionConfig c
 
     private async Task ApplyBitrate(int rateKbps, NvencRateTest? test, CancellationToken token)
     {
-        int pid = Volatile.Read(ref subframeProcessId);
-        bool applied = test?.UseDynamic != false && pid != 0 &&
-            await nvencRateControl.TryApply(pid, rateKbps, token, log) &&
-            pid == Volatile.Read(ref subframeProcessId);
+        bool applied = test?.UseDynamic != false && await TryDynamicBitrate(rateKbps, token);
         // A failed test capture may have restored the normal ABR target while awaiting the helper.
         if (test != null && rateTest == null) return;
+        if (test != null)
+            log($"NVENC rate test: {FormatBitrate(rateKbps)}, pid {Volatile.Read(ref subframeProcessId)}, {(applied ? "reconfigured" : "restart")}.");
+        PublishBitrate(rateKbps, applied);
+    }
+
+    private async Task<bool> TryDynamicBitrate(int rateKbps, CancellationToken token)
+    {
+        int pid = Volatile.Read(ref subframeProcessId);
+        if (pid == 0 || !await nvencRateControl.TryApply(pid, rateKbps, token, log)
+            || pid != Volatile.Read(ref subframeProcessId)) return false;
+        log($"NVENC bitrate reconfigured: {FormatBitrate(rateKbps)}, pid {pid}.");
+        return true;
+    }
+
+    private void PublishBitrate(int rateKbps, bool applied)
+    {
         Interlocked.Increment(ref abrChanges);
         Interlocked.Exchange(ref pendingRateNotice, EncodeWireBitrate(rateKbps));
         mediaReady.Writer.TryWrite(true);
-        if (test != null)
-            log($"NVENC rate test: {FormatBitrate(rateKbps)}, pid {pid}, {(applied ? "reconfigured" : "restart")}.");
         if (applied)
         {
             Interlocked.Increment(ref abrReconfigurations);
-            if (test == null) log($"NVENC bitrate reconfigured: {FormatBitrate(rateKbps)}, pid {pid}.");
             return;
         }
         Volatile.Write(ref abrRestartRequestedAt, Stopwatch.GetTimestamp());
@@ -558,6 +591,7 @@ internal sealed partial class RemoteSession(Stream stream, RemoteSessionConfig c
     {
         if (adaptiveTier == null || !adaptiveTier.CanStep) return false;
         int previousIndex = adaptiveTier.Index;
+        int previousFps = targetFps;
         var next = adaptiveTier.Update(now, targetFps, captureFps, sample?.Rtt, sample?.ArrivalFps, sendBlocked, sample?.LostPermille);
         if (next == null) return false;
 
@@ -565,7 +599,7 @@ internal sealed partial class RemoteSession(Stream stream, RemoteSessionConfig c
         noFrameAttemptsAfterTierChange = 0;
         ApplyTier(rateChanged);
         log($"Adaptive tier: {targetSize.Width}x{targetSize.Height} @{targetFps} fps"
-            + $" (ceiling {adaptiveTier.Ceiling.Height}p{adaptiveTier.Ceiling.Fps}, RTT {sample?.Rtt.ToString() ?? "–"} ms, dropped {sample?.LostPermille?.ToString() ?? "–"}‰, send blocked {sendBlocked}).");
+            + $" (capture {captureFps:F1}/{previousFps}, arrival {sample?.ArrivalFps.ToString() ?? "–"}, ceiling {adaptiveTier.Ceiling.Height}p{adaptiveTier.Ceiling.Fps}, RTT {sample?.Rtt.ToString() ?? "–"} ms, dropped {sample?.LostPermille?.ToString() ?? "–"}‰, send blocked {sendBlocked}).");
         return true;
     }
 
