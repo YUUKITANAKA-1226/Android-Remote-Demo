@@ -96,6 +96,8 @@ final class StreamStats {
         abrNoticeAtMs = SystemClock.elapsedRealtime();
     }
 
+    boolean hasRenderedFrame() { return totalRenderedFrames.get() > 0; }
+
     void recordRenderedFrame(long decUs, long nowMs, boolean waitingForKey) {
         decodeUs.addAndGet(decUs);
         totalDecodeUs.addAndGet(decUs);

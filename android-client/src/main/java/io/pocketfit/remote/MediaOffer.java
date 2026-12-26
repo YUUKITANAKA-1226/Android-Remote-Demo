@@ -197,7 +197,13 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
                  boolean udpPcm, boolean subframes, boolean localCursor,
                  UdpMediaReceiver.Config udpConfig, String altUdpHost, boolean fecSplit,
                  boolean adaptiveFec, boolean udpInput, String bluetoothAddress, String wolMacAddress,
-                 List<String> monitorNames) {}
+                 List<String> monitorNames) {
+        void requireHevcSupport(boolean available) throws IOException {
+            if (videoCodec == StreamMedia.CODEC_HEVC && !available)
+                throw new IOException("HEVC " + width + "×" + height + " @" + fps
+                        + " のデコーダーが見つかりません。H.264を試してください");
+        }
+    }
 
     static List<String> parseMonitorList(String raw) {
         if (raw == null || raw.isEmpty()) return Collections.emptyList();
@@ -211,6 +217,12 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
     }
 
     Ready parseReady(String response, boolean hasHevcDecoder) throws IOException {
+        Ready settings = parseSettings(response);
+        settings.requireHevcSupport(hasHevcDecoder);
+        return settings;
+    }
+
+    Ready parseSettings(String response) throws IOException {
         String[] fields = response.split("\n");
         if (fields.length != 5 && fields.length < 7) throw new IOException("配信設定が無効です");
         int width, height, audioRate, channels, fps;
@@ -273,7 +285,7 @@ record MediaOffer(int requestedCodec, boolean requestAdaptive, boolean requestOp
         boolean codecAllowed = videoCodec == StreamMedia.CODEC_H264
                 || (videoCodec == StreamMedia.CODEC_AV1 && requestedCodec == StreamMedia.CODEC_AV1)
                 || (videoCodec == StreamMedia.CODEC_HEVC && (requestedCodec == StreamMedia.CODEC_HEVC
-                        || (requestedCodec == StreamMedia.CODEC_AV1 && hasHevcDecoder)));
+                        || requestedCodec == StreamMedia.CODEC_AV1));
 
         if (width < 2 || width > 2560 || height < 2 || height > 1440 ||
                 !isValidFps(fps) ||

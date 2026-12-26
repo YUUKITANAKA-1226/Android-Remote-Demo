@@ -74,6 +74,11 @@ final class ProbeFlowController {
         playbackUi.hideProbeProgress();
     }
 
+    private String target(String ip) {
+        String name = prefs.hostNameForHost(ip, prefs.fingerprintForHost(ip));
+        return name.isEmpty() ? ip : name;
+    }
+
     void openMethodDialog(String selectedIp) {
         String ip = selectedIp == null ? "" : selectedIp.trim();
         if (!Wire.validIp(ip)) {
@@ -81,7 +86,7 @@ final class ProbeFlowController {
             return;
         }
         String last = prefs.lastProbeResult(ip);
-        String message = "自宅PCとの実際の配信経路を約18秒かけて測定し、推奨設定を表示します。";
+        String message = "対象PC：" + target(ip) + "\n配信経路を約18秒間測定します。高遅延時は接続前に結果を表示します。";
         if (last != null) message += "\n\n前回の測定：" + formatProbeSummary(last);
         AlertDialog.Builder builder = new AlertDialog.Builder(context)
                 .setTitle("回線診断")
@@ -125,7 +130,7 @@ final class ProbeFlowController {
         stopProgress();
         String ip = selectedIp == null ? "" : selectedIp.trim();
         String header = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT).format(new Date())
-                + (prefs.internetMode() ? " インターネット" : " ローカル") + "\n";
+                + (prefs.internetMode() ? " インターネット" : " ローカル") + "　対象PC：" + target(ip) + "\n";
         resultShown = true;
         if (!result.udpOk()) {
             prefs.saveProbeResult(ip, result, header + result.details());
@@ -141,20 +146,21 @@ final class ProbeFlowController {
         int effectiveMode = prefs.internetMode() ? RemotePrefs.WIFI_MODE_NORMAL : prefs.wifiMode();
         String codecLabel = StreamMedia.codecName(prefs.profileForMode(effectiveMode).videoCodec());
         String text = "回線状態：" + result.quality() + "\n"
-                + "安定通信帯域：" + (result.stableBandwidthKbps() / 1000.0) + " Mbps\n"
+                + "受信速度・欠落基準の帯域：" + (result.stableBandwidthKbps() / 1000.0) + " Mbps\n"
                 + "平均RTT：" + (result.avgRttMs() < 0 ? "-" : result.avgRttMs() + " ms") + "\n"
                 + "パケットロス：" + String.format(Locale.ROOT, "%.1f", result.lossPct()) + "%\n"
                 + "ジッター：" + String.format(Locale.ROOT, "%.1f", result.jitterMs()) + " ms\n\n"
-                + "推奨設定：" + result.height() + "p" + result.fps() + "fps " + result.bitrateMbps() + "Mbps（" + codecLabel + "）";
+                + (result.highLatency() ? "帯域のみからの参考設定：" : "推奨設定：") + result.height() + "p" + result.fps() + "fps " + result.bitrateMbps() + "Mbps（" + codecLabel + "）";
         String report = header + text + "\n\n" + result.details();
         prefs.saveProbeResult(ip, result, report);
-        if (probeMode == StreamClient.PROBE_MODE_DIAGNOSE_AND_CONNECT) {
+        if (probeMode == StreamClient.PROBE_MODE_DIAGNOSE_AND_CONNECT && !result.highLatency()) {
             Toast.makeText(context, text, Toast.LENGTH_LONG).show();
             callbacks.onConnectWithProbeResult(result);
             return;
         }
         AlertDialog dialog = new AlertDialog.Builder(context)
                 .setTitle("回線診断結果")
+                .setOnCancelListener(d -> callbacks.onCloseToHome())
                 .setMessage(report)
                 .setNeutralButton("コピー", null)
                 .setPositiveButton("この設定で接続", (d, w) -> callbacks.onConnectWithProbeResult(result))
@@ -169,7 +175,7 @@ final class ProbeFlowController {
         String[] parts = saved.split(",");
         if (parts.length < 9) return saved;
         String rtt = "-1".equals(parts[1]) ? "-" : parts[1] + "ms";
-        return parts[4] + " · " + parts[0] + "kbps · RTT " + rtt + " · 推奨 "
+        return parts[4] + " · " + parts[0] + "kbps · RTT " + rtt + " · 帯域目安 "
                 + parts[5] + "p" + parts[6] + "fps " + parts[7] + "Mbps";
     }
 }

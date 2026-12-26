@@ -373,6 +373,13 @@ final class RemotePrefs {
         prefs.edit().remove("registered_" + fingerprintId).apply();
     }
 
+    void rememberSelection(String ip) {
+        if (Wire.validIp(ip) && !Wire.USB_LOOPBACK_HOST.equals(ip) && !isSharedHotspotIp(ip)
+                && isRegistered(fingerprintForHost(ip))) {
+            prefs.edit().putString(KEY_LAST_PC, ip).apply();
+        }
+    }
+
     void rememberHost(String ip, String fingerprintId) {
         if (ip == null || ip.isEmpty() || Wire.USB_LOOPBACK_HOST.equals(ip)) return;
         // 192.168.137.1 is shared across every Windows Mobile Hotspot PC, so never let it

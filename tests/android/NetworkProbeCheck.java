@@ -3,11 +3,23 @@ package io.pocketfit.remote;
 public final class NetworkProbeCheck {
     private static void feedCleanStep(NetworkProbe probe, int step, int count, long startMs) {
         for (int seq = 0; seq < count; seq++) {
-            probe.onProbePacket(step, seq, startMs + seq);
+            probe.onProbePacket(step, seq, startMs + Math.round(seq * NetworkProbe.PACKET_BYTES * 8.0 / NetworkProbe.DEFAULT_RATES_KBPS[step]));
         }
     }
 
     public static void main(String[] args) {
+        var queued = new NetworkProbe(new int[]{30000});
+        queued.baseline(50);
+        queued.notePing(5500, 3021);
+        for (int i = 0; i < 6250; i++)
+            queued.onProbePacket(0, i, 3000 + Math.round(i * 10000.0 / 6249));
+        var delayed = queued.finish(471, true, new int[]{6250}, 0);
+        var row = delayed.steps().get(0);
+        if (delayed.stableBandwidthKbps() != 0 || delayed.lossPct() != 0 || !delayed.highLatency()
+                || delayed.baselineMs() != 50 || row.peakRttMs() != 3021 || delayed.receiveSpanMs() != 10000
+                || Math.abs(row.actualKbps() - 6000) > 2)
+            throw new AssertionError(delayed.details());
+
         // Default probe must cover all 9 host steps (1..30 Mbps).
         if (NetworkProbe.DEFAULT_RATES_KBPS.length != 9
                 || NetworkProbe.DEFAULT_RATES_KBPS[6] != 15000
@@ -98,6 +110,11 @@ public final class NetworkProbeCheck {
                 || reportedFullRes.lossPct() > 0.01) {
             throw new AssertionError("Full reported probe result: " + reportedFullRes);
         }
+
+        reportedFull.notePing(17000, 3021);
+        var high = reportedFull.finish(471, true, expectedCounts, 0);
+        if (!high.highLatency() || "良好".equals(high.quality()) || high.stableBandwidthKbps() != 30000)
+            throw new AssertionError("fast but delayed");
 
         // The same loss rate can hide very different bursts. Count unique packets
         // after reordering and include leading and trailing losses.

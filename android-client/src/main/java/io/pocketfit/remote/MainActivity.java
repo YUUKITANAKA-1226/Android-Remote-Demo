@@ -253,6 +253,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
             prefs.saveMonitorNames(host.address(), host.fingerprintId(), host.monitorNames());
         }
         selectedIp = host.address();
+        prefs.rememberSelection(selectedIp);
         selectedFingerprint = host.fingerprintId();
         prefs.setActiveHostFingerprint(selectedFingerprint);
         manualPin = "";
@@ -263,6 +264,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void applySelectedIp(String ip) {
         bluetooth.clearRfcommSelection();
         selectedIp = ip == null ? "" : ip.trim();
+        prefs.rememberSelection(selectedIp);
         selectedFingerprint = prefs.fingerprintForHost(selectedIp);
         prefs.setActiveHostFingerprint(selectedFingerprint);
         manualPin = "";
@@ -778,7 +780,6 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     if (pending != options) return;
                     streamReady = true;
                     if (Wire.USB_LOOPBACK_HOST.equals(options.address())) usbPeer = fingerprintId;
-                    reconnectAttempts = 0;
                     activeMonitorCount = Math.max(1, monitorCount);
                     activeMonitorIndex = Math.max(0, activeMonitor);
                     var monNames = prefs.monitorNamesForHost(options.address(), fingerprintId);
@@ -787,7 +788,9 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     playbackUi.setStreamStatus(width + " × " + height + " · " + StreamMedia.codecName(videoCodec) + " 配信中");
                     selectedFingerprint = fingerprintId;
                     prefs.setActiveHostFingerprint(selectedFingerprint);
-                    if (!options.internetMode()) {
+                    if (options.internetMode()) {
+                        if (fingerprintId.equals(prefs.fingerprintForHost(selectedIp))) prefs.rememberSelection(selectedIp);
+                    } else {
                         prefs.rememberHost(options.address(), fingerprintId);
                     }
                     manualPin = "";
@@ -876,10 +879,13 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                         return;
                     }
                     if (usbPeer != null && switchToSingleWifi(usbPeer)) return;
+                    streamReady = false;
+                    if (stream != null && stream.videoStarted()) reconnectAttempts = 0;
                     if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
                         reconnectAttempts++;
                         long delayMs = Math.min(2000L * reconnectAttempts, 10000L);
-                        playbackUi.setStreamStatus("再接続中…（" + reconnectAttempts + "/" + MAX_RECONNECT_ATTEMPTS + "）");
+                        playbackUi.cancelHudAutoHide();
+                        playbackUi.prepareMonitorSwitch("再接続中…（" + reconnectAttempts + "/" + MAX_RECONNECT_ATTEMPTS + "）\n" + reason);
                         if (stream != null) { stream.close(); stream = null; }
                         handler.postDelayed(() -> {
                             if (inPlayback && pending == options && stream == null

@@ -351,7 +351,12 @@ final class StreamMedia implements AutoCloseable {
         return accepted;
     }
 
+    private volatile boolean receivedPicture;
+    boolean hasReceivedPicture() { return receivedPicture; }
+    boolean hasRenderedFrame() { return stats.hasRenderedFrame(); }
+
     private boolean enqueuePicture(byte[] packet, int length, long frameId, long firstPacketMs) {
+        if (!receivedPicture) receivedPicture = true;
         synchronized (queueLock) {
             if (closed) return false;
             boolean full = pendingFrames.size() >= videoQueueCapacity;
@@ -636,6 +641,15 @@ final class StreamMedia implements AutoCloseable {
     }
 
     private void startDecoder(byte[] vps, byte[] sps, byte[] pps) throws IOException {
+        try {
+            initializeDecoder(vps, sps, pps);
+        } catch (IOException | RuntimeException failure) {
+            throw new IOException("映像デコーダー起動失敗 " + width + "×" + height + " @" + fps
+                    + " · " + failure.getClass().getSimpleName(), failure);
+        }
+    }
+
+    private void initializeDecoder(byte[] vps, byte[] sps, byte[] pps) throws IOException {
         var format = decoderFormat(vps, sps, pps);
         format.setInteger(MediaFormat.KEY_PRIORITY, 0);
         format.setInteger(MediaFormat.KEY_OPERATING_RATE, Short.MAX_VALUE);

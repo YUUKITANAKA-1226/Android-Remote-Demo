@@ -17,11 +17,24 @@ final class NetworkProbe {
     // parity), audio/control/encryption overhead, and headroom for variation.
     private static final double VIDEO_SHARE = 0.67;
 
+    private static boolean delayed(long average, long peak) {
+        return average >= 200 || peak >= 500;
+    }
+
     record Result(boolean udpOk, int stableBandwidthKbps, long avgRttMs, double lossPct, double jitterMs,
-                  String quality, int height, int fps, int bitrateMbps, int durationMs, List<StepResult> steps) {
+                  String quality, int height, int fps, int bitrateMbps, int durationMs, List<StepResult> steps,
+                  long baselineMs, long peakMs, long receiveSpanMs) {
+        boolean highLatency() {
+            return delayed(avgRttMs, peakMs);
+        }
+
+        private static String ms(long n) { return n < 0 ? "—" : n + "ms"; }
+
         String details() {
             if (!udpOk) return "UDP 経路を測定できませんでした。";
-            StringBuilder text = new StringBuilder("速度別の受信結果（各" + durationMs + "ms）");
+            StringBuilder text = new StringBuilder("負荷前RTT " + ms(baselineMs) + "　負荷中最大RTT " + ms(peakMs)
+                    + "\n全段階の受信時間 " + ms(receiveSpanMs)
+                    + "\n速度別の受信結果（各" + durationMs + "ms送信）");
             for (StepResult step : steps) {
                 String status = step.aborted ? "送信中断" : !step.complete ? "測定不足" : "";
                 if (step.estimated) status += " 送信数推定";
@@ -31,17 +44,36 @@ final class NetworkProbe {
                         status.isEmpty() ? "" : "（" + status.trim() + "）", step.received,
                         step.sent == 0 && step.estimated ? "不明" : Integer.toString(step.sent),
                         step.sent == 0 ? "—" : step.maxLostRun + "個"));
+                text.append("\n受信時間 " + ms(step.spanMs) + "　実効 "
+                        + (step.spanMs <= 0 ? "—" : String.format(Locale.ROOT, "%.2f Mbps", step.actualKbps() / 1000))
+                        + "\nRTT 平均 " + ms(step.avgRttMs) + "　最大 " + ms(step.peakRttMs));
                 text.append(step.received < 2 ? "\n最大受信間隔 —　ジッター —"
                         : String.format(Locale.ROOT, "\n最大受信間隔 %dms　ジッター %.2fms",
                                 step.maxGapMs, step.jitterMs));
             }
             return text.append("\n\n低速でも欠けるか、速度を上げたときに欠け始めるかを比較してください。"
-                    + "最大受信間隔は各段階内の到着間隔です。送信数推定の段階は末尾の欠落を検出できません。").toString();
+                    + "実効は各段階の最初から最後の受信までの推定値です。RTTはその間に送ったPingの応答で、— は未測定です。送信数推定の段階は末尾の欠落を検出できません。").toString();
         }
     }
 
     record StepResult(int rateKbps, int sent, int received, boolean estimated, boolean aborted,
-                      boolean complete, double lossPct, int maxLostRun, long maxGapMs, double jitterMs) { }
+                      boolean complete, double lossPct, int maxLostRun, long maxGapMs, double jitterMs,
+                      long firstMs, long spanMs, long avgRttMs, long peakRttMs) {
+        double actualKbps() {
+            // N arrivals span N-1 packet intervals. Avoid inflating a short burst.
+            return spanMs > 0 ? (received - 1) * PACKET_BYTES * 8.0 / spanMs : 0;
+        }
+    }
+
+    private record Ping(long sentMs, long rttMs) { }
+    private final List<Ping> pings = new ArrayList<>();
+    private long baselineMs = -1;
+
+    void baseline(long rtt) { baselineMs = rtt; }
+
+    void notePing(long sentMs, long rtt) {
+        if (rtt >= 0 && pings.size() < 120) pings.add(new Ping(sentMs, rtt));
+    }
 
     private static final class StepStat {
         // Bound allocation even for a malformed sequence number. 50 Mbps for 5s
@@ -49,7 +81,7 @@ final class NetworkProbe {
         private static final int MAX_PACKETS = 200_000;
         final int rateKbps;
         final BitSet seen = new BitSet();
-        long lastArrivalMs = -1;
+        long firstArrivalMs = -1, lastArrivalMs = -1;
         long maxGapMs;
         double jitterSum;
         int jitterSamples;
@@ -61,6 +93,7 @@ final class NetworkProbe {
         synchronized void note(int seq, long arrivedAtMs) {
             if (seq < 0 || seq >= MAX_PACKETS || seen.get(seq)) return;
             seen.set(seq);
+            if (firstArrivalMs < 0 || arrivedAtMs < firstArrivalMs) firstArrivalMs = arrivedAtMs;
             if (lastArrivalMs >= 0) {
                 long gap = Math.max(0, arrivedAtMs - lastArrivalMs);
                 maxGapMs = Math.max(maxGapMs, gap);
@@ -71,7 +104,7 @@ final class NetworkProbe {
             lastArrivalMs = Math.max(lastArrivalMs, arrivedAtMs);
         }
 
-        synchronized StepResult snapshot(int reported, boolean aborted, int minExpected) {
+        synchronized StepResult snapshot(int reported, boolean aborted, int minExpected, List<Ping> samples) {
             int received = seen.cardinality();
             boolean estimated = reported < seen.length() || reported > MAX_PACKETS;
             int sent = estimated ? seen.length() : reported;
@@ -85,8 +118,18 @@ final class NetworkProbe {
             }
             double loss = sent == 0 ? 100.0 : 100.0 * (sent - received) / sent;
             boolean complete = !aborted && (reported < 0 ? received >= 2 : !estimated && sent >= minExpected);
+            long sum = 0, peak = -1;
+            int count = 0;
+            for (Ping ping : samples) {
+                if (ping.sentMs < firstArrivalMs || ping.sentMs > lastArrivalMs) continue;
+                sum += ping.rttMs;
+                peak = Math.max(peak, ping.rttMs);
+                count++;
+            }
             return new StepResult(rateKbps, sent, received, estimated, aborted, complete, loss,
-                    longest, maxGapMs, jitterSamples == 0 ? 0 : jitterSum / jitterSamples);
+                    longest, maxGapMs, jitterSamples == 0 ? 0 : jitterSum / jitterSamples,
+                    firstArrivalMs, received < 2 ? -1 : lastArrivalMs - firstArrivalMs,
+                    count == 0 ? -1 : sum / count, peak);
         }
     }
 
@@ -122,8 +165,10 @@ final class NetworkProbe {
 
     Result finish(long avgRttMs, boolean udpOk, int[] sentCounts, int abortedMask) {
         if (!udpOk) {
-            return new Result(false, 0, avgRttMs, 100.0, 0.0, "測定不可", 480, 30, 1, stepDurationMs, Collections.emptyList());
+            return new Result(false, 0, avgRttMs, 100.0, 0.0, "測定不可", 480, 30, 1, stepDurationMs, Collections.emptyList(), baselineMs, -1, -1);
         }
+        long first = Long.MAX_VALUE, last = -1, peak = -1;
+        for (Ping ping : pings) peak = Math.max(peak, ping.rttMs);
         int stableKbps = 0;
         double totalLoss = 0.0;
         double totalJitter = 0.0;
@@ -132,12 +177,18 @@ final class NetworkProbe {
             StepStat step = steps.get(i);
             int reported = sentCounts != null && i < sentCounts.length ? sentCounts[i] : -1;
             StepResult row = step.snapshot(reported, (abortedMask & (1 << i)) != 0,
-                    Math.max(2, expectedPackets(step.rateKbps) / 2));
+                    Math.max(2, expectedPackets(step.rateKbps) / 2), pings);
             results.add(row);
             totalLoss += row.lossPct;
             totalJitter += row.jitterMs;
-            // Preserve the existing recommendation rule and aggregate metrics.
-            if (row.complete && row.lossPct < 1.0) stableKbps = row.rateKbps;
+            if (row.firstMs >= 0) {
+                first = Math.min(first, row.firstMs);
+                last = Math.max(last, row.firstMs + Math.max(0, row.spanMs));
+            }
+            // Lossless but queued delivery is not sustainable at the requested rate.
+            if (row.complete && row.lossPct < 1.0 && row.actualKbps() >= row.rateKbps * .90) {
+                stableKbps = row.rateKbps;
+            }
         }
         int counted = results.size();
         double lossPct = counted == 0 ? 100.0 : totalLoss / counted;
@@ -155,7 +206,8 @@ final class NetworkProbe {
         else if (bitrateMbps >= 4) { height = 900; fps = 30; quality = "やや不安定"; }
         else if (bitrateMbps >= 2) { height = 720; fps = 30; quality = "不安定"; }
         else { height = 540; fps = 30; quality = "かなり悪い"; }
+        if (delayed(avgRttMs, peak)) quality = "高遅延（ゲーム非推奨）";
         return new Result(true, stableKbps, avgRttMs, lossPct, jitterMs, quality, height, fps, bitrateMbps,
-                stepDurationMs, Collections.unmodifiableList(results));
+                stepDurationMs, Collections.unmodifiableList(results), baselineMs, peak, last < 0 ? -1 : last - first);
     }
 }

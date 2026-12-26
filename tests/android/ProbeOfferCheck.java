@@ -18,6 +18,20 @@ public final class ProbeOfferCheck {
             throw new AssertionError("split probe");
         if (probe.parseReady("1280\n720\n0\n0\n30\n1\n0\nh264", false).udpConfig() != null)
             throw new AssertionError("missing UDP config");
+        var av1 = new MediaOffer.Attempts(options, true, false, true, true, false,
+                false, false, false, false).offer(false);
+        String fallback = "852\n480\n48000\n2\n30\n1\n0\nhevc";
+        var negotiated = av1.parseSettings(fallback);
+        if (negotiated.width() != 852 || negotiated.height() != 480 || negotiated.fps() != 30
+                || negotiated.videoCodec() != StreamMedia.CODEC_HEVC)
+            throw new AssertionError("HEVC fallback dimensions");
+        negotiated.requireHevcSupport(true);
+        try {
+            negotiated.requireHevcSupport(false);
+            throw new AssertionError("accepted unsupported HEVC");
+        } catch (java.io.IOException expected) {
+            if (!expected.getMessage().contains("852×480") || !expected.getMessage().contains("H.264")) throw expected;
+        }
         System.out.println("ProbeOfferCheck passed");
     }
 }

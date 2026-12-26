@@ -130,9 +130,18 @@ final class StreamClient implements AutoCloseable {
     private byte[] pendingKeyframeRequest;
     private byte[] pendingRetransmitRequest;
     private byte[] pendingProbeRequest;
+    private volatile boolean videoStarted;
+    boolean videoStarted() { return videoStarted; }
+    private String negotiatedCodec = "";
+    private String startupState = "受信準備中";
+
+    private String videoStatus(StreamMedia media) {
+        return media.hasReceivedPicture() ? "映像受信済み・初回表示前" : "映像フレーム未受信";
+    }
+
     private volatile NetworkProbe probe;
     private String probeStage = "接続準備";
-    private volatile IOException probeSendFailure;
+    private volatile IOException controlSendFailure;
     private volatile Socket socket;
     private volatile IOException mediaFailure;
     private volatile boolean closed, ready;
@@ -315,7 +324,7 @@ final class StreamClient implements AutoCloseable {
             Network primaryNetwork = hotspotOnlyViaSecondary ? secondaryNetwork.get() : null;
             boolean dualUdp = wantDualWifi && secondaryNetwork.get() != null;
 
-            int widthGuess = options.height() * 16 / 9;
+            int widthGuess = (options.height() * 16 / 9) & ~1;
             String av1Decoder = !diagnosing && options.videoCodec() == StreamMedia.CODEC_AV1
                     ? StreamMedia.findAv1Decoder(widthGuess, options.height(), options.fps()) : null;
             String hevcDecoder = !diagnosing && options.videoCodec() >= StreamMedia.CODEC_HEVC
@@ -331,7 +340,7 @@ final class StreamClient implements AutoCloseable {
                             options.wifiMode() == RemotePrefs.WIFI_MODE_FEC_SPLIT, silentProbe)
                             : attempts.offer(legacy);
                     session(connectAddress, primaryNetwork, legacy, forceApproveRequest, offer,
-                            av1Decoder, hevcDecoder, secondaryNetwork, activeUdpReceiver);
+                            av1Decoder, secondaryNetwork, activeUdpReceiver);
                     break;
                 } catch (PairingRequired retry) {
                     if (forceApproveRequest) throw retry;
@@ -383,10 +392,13 @@ final class StreamClient implements AutoCloseable {
             listener.rumble(0, 0);
             close();
             Log.i("PocketFitInput", "Stream " + controls.waitSummary());
+            if (controlSendFailure != null && mediaFailure == null)
+                error = "制御送信失敗 · " + errorDetail(controlSendFailure);
             if (options.probeMode() != PROBE_MODE_OFF) {
-                if (probeSendFailure != null) error = "制御送信失敗 · " + errorDetail(probeSendFailure);
                 error = probeStage + " · " + error;
             }
+            if (options.probeMode() == PROBE_MODE_OFF && !videoStarted && !negotiatedCodec.isEmpty())
+                error = negotiatedCodec + " · " + startupState + " · " + error;
             listener.closed(error);
         }
     }
@@ -477,7 +489,7 @@ final class StreamClient implements AutoCloseable {
 
     private void session(String connectAddress, Network primaryNetwork,
                          boolean legacy, boolean requestApproval, MediaOffer offer,
-                         String av1Decoder, String hevcDecoder,
+                         String av1Decoder,
                          AtomicReference<Network> secondaryNetwork,
                          AtomicReference<UdpMediaReceiver> activeUdpReceiver) throws Exception {
         // Re-read tuning for this session so changes saved after the
@@ -505,15 +517,18 @@ final class StreamClient implements AutoCloseable {
                 String response = authenticate(in, out, ssl, device,
                         certHexLower, certHexUpper, legacy, needApproval, offer.hello(options));
                 probeStage = "ホスト応答確認";
-                var settings = offer.parseReady(response, hevcDecoder != null);
+                var settings = offer.parseSettings(response);
+                // A host without AV1 may select HEVC. Validate the actual negotiated size.
+                String hevcDecoder = settings.videoCodec() == StreamMedia.CODEC_HEVC
+                        ? StreamMedia.findHevcDecoder(settings.width(), settings.height(), settings.fps()) : null;
+                settings.requireHevcSupport(hevcDecoder != null);
+                negotiatedCodec = StreamMedia.codecName(settings.videoCodec());
                 if (options.probeMode() != PROBE_MODE_OFF && settings.udpConfig() == null) {
                     listener.probeResult(NetworkProbe.withDefaults().finish(-1, false), options.probeMode());
                     return;
                 }
                 probeStage = "UDP準備";
-                // During a probe the host sends nothing on the control channel for
-                // ~12s (it is busy sending probe packets), so the normal 5s read
-                // timeout would kill the session before ProbeEnd arrives.
+                // Allow delayed control replies while the UDP test saturates the path.
                 ssl.setSoTimeout(options.probeMode() != PROBE_MODE_OFF ? 60_000 : 5_000);
                 ready = true;
                 localCursorActive = settings.localCursor();
@@ -556,8 +571,7 @@ final class StreamClient implements AutoCloseable {
                             udpReceiver.setProbeListener(packet ->
                                     measurer.onProbePacket(packet.step(), packet.seq(), packet.arrivedAtMs()));
                             listener.status("回線診断中です");
-                            probeStage = "診断開始待ち";
-                            requestProbe();
+                            probeStage = "負荷前RTT測定中";
                         }
                     }
                     try (UsbQuickAck quickAck = isUsb() ? UsbQuickAck.open(raw) : null) {
@@ -747,6 +761,8 @@ final class StreamClient implements AutoCloseable {
     private void receive(DataInputStream in, StreamMedia media, UdpMediaReceiver udpReceiver, boolean adaptive,
                          boolean fecSplit, boolean adaptiveFec, UsbQuickAck quickAck) throws IOException {
         long updated = SystemClock.elapsedRealtime();
+        boolean awaitingBaseline = probe != null;
+        long startedAt = updated;
         long rtt = -1, bytes = 0;
         long lastPong = 0;
         long lastFecCount = 0;
@@ -784,7 +800,15 @@ final class StreamClient implements AutoCloseable {
                         rtt = now - ByteBuffer.wrap(packetBuffer, 0, 8).getLong();
                         lastPong = now;
                         if (traceInput) Log.d("PocketFitInput", "rttMs=" + rtt + " pingMs=" + (now - rtt));
-                        if (rtt >= 0 && rtt <= 5_000) {
+                        if (rtt >= 0 && awaitingBaseline) {
+                            awaitingBaseline = false;
+                            probe.baseline(rtt);
+                            probeStage = "診断開始待ち";
+                            requestProbe();
+                            break;
+                        }
+                        if (probe != null) probe.notePing(now - rtt, rtt);
+                        if (rtt >= 0 && (probe != null || rtt <= 5_000)) {
                             rttSum += rtt;
                             rttSamples++;
                             if (rtt > rttMax) rttMax = rtt;
@@ -882,7 +906,12 @@ final class StreamClient implements AutoCloseable {
                     String[] lines = media.stats(elapsed, totalBytes, rtt, udpActive, dualUdpActive, fecSplit, fecCount);
                     String target = adaptive ? " · 自動 " + RemotePrefs.formatBitrateMbps(targetRateKbps) : "";
                     String usage = " · " + formatSessionBytes(sessionTotalBytes);
-                    listener.stats(lines[0] + target + usage, lines[1] + target + usage);
+                    if (now - startedAt >= 3000 && !media.hasRenderedFrame()) {
+                        String waiting = negotiatedCodec + " · " + videoStatus(media);
+                        listener.stats(waiting + "\n" + lines[0], waiting);
+                    } else {
+                        listener.stats(lines[0] + target + usage, lines[1] + target + usage);
+                    }
                     if ((adaptive || adaptiveFec) && rtt >= 0 && rtt <= 5_000 && now - lastPong <= 2_000) {
                         int arrivalFps = Math.min(240, (int) Math.round(totalFrames * 1_000.0 / elapsed));
                         byte[] payload;
@@ -915,6 +944,8 @@ final class StreamClient implements AutoCloseable {
                 totalReceivedFrames += udpReceiver.drainFrames();
                 if (udpReceiver.isActive()) everUdpActive = true;
             }
+            videoStarted = media.hasRenderedFrame();
+            if (!videoStarted) startupState = videoStatus(media);
             long fecTotal = udpReceiver != null ? udpReceiver.fecRecoveredCount() : 0;
             long primaryWins = udpReceiver != null ? udpReceiver.primaryWinCount() : 0;
             long secondaryWins = udpReceiver != null ? udpReceiver.secondaryWinCount() : 0;
@@ -936,7 +967,7 @@ final class StreamClient implements AutoCloseable {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         } catch (IOException error) {
-            if (!closed && options.probeMode() != PROBE_MODE_OFF) probeSendFailure = error;
+            if (!closed) controlSendFailure = error;
             close();
         }
     }
