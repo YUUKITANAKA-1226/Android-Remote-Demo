@@ -442,6 +442,7 @@ final class PlaybackOverlayController {
 
     void setMouseLayer(MouseMapping.Layer layer) {
         mouseLayer = layer;
+        pad.refreshHud();
         updateModeBadge();
     }
 

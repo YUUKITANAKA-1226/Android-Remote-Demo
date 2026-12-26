@@ -11,7 +11,7 @@ import java.util.Arrays;
 
 import static android.view.KeyEvent.*;
 
-/** Passive mirror of physical input, before mapping, inversion or transport. */
+/** Physical input overlay and guide to the current mouse bindings. */
 final class PadHud extends View {
     private static final int ACCENT = 0xff78f5d5;
     private static final int[] KEYS = {
@@ -100,17 +100,107 @@ final class PadHud extends View {
         label(c, code == 8 ? "L" : "R", x + dx * scale, y + dy * scale, active);
     }
 
-    private void shoulder(Canvas c, String text, float x, int code, float analog) {
+    private boolean mouse;
+    private final String[] hints = new String[KEYS.length];
+    private String leftMove, rightMove;
+
+    void configure(boolean mouse, MouseMapping mapping, MouseMapping.Layer layer, boolean swap) {
+        this.mouse = mouse;
+        if (mouse) {
+            boolean wasd = mapping.activeProfile().isWasd();
+            leftMove = wasd ? "WASD" : "カーソル";
+            rightMove = !wasd || layer == MouseMapping.Layer.RT ? "スクロール" : "カーソル";
+            for (int i = 0; i < KEYS.length; i++) {
+                MouseMapping.Button button = PadInput.buttonForKeyCode(KEYS[i], swap);
+                MouseMapping.Action action = mapping.effective(layer, button);
+                String hint = shortName(action);
+                if (button == MouseMapping.Button.RT && layer != MouseMapping.Layer.LT) {
+                    hint = action == MouseMapping.NONE ? "長押し切替" : hint + "＋切替";
+                } else if (button == MouseMapping.Button.LT && wasd && layer != MouseMapping.Layer.RT) {
+                    hint = action == MouseMapping.NONE ? "長押し切替" : hint + "／長押し切替";
+                }
+                hints[i] = hint;
+            }
+        }
+        invalidate();
+    }
+
+    private static String shortName(MouseMapping.Action action) {
+        return switch (action.kind()) {
+            case NONE -> "—";
+            case KEY_HOLD_MOD -> "Win+Shift 長押";
+            case MOUSE_SPEED_UP -> "加速";
+            case MOUSE_SPEED_DOWN -> "減速";
+            case MOUSE_WHEEL -> action.value() > 0 ? "スクロール↑" : "スクロール↓";
+            case TOGGLE_KEYBOARD -> "キーボード";
+            case TOGGLE_MOUSE_PROFILE -> "十字⇄WASD";
+            case EXIT_SESSION -> "終了";
+            default -> {
+                String s = action.label();
+                int note = s.indexOf('（');
+                if (note >= 0) s = s.substring(0, note);
+                yield s.replace(" ", "").replace("(マウスX1)", "").replace("(マウスX2)", "");
+            }
+        };
+    }
+
+    private void caption(Canvas c, String text, float x, float y, float width, int ink) {
+        color(ink, Paint.Style.FILL);
+        paint.setTextSize(10);
+        float measured = paint.measureText(text);
+        if (measured > width) paint.setTextSize(10 * width / measured);
+        c.drawText(text, x, y + 3.5f, paint);
+    }
+
+    // x,y are the centre of the binding. Keep physical labels distinct from the action.
+    private void binding(Canvas c, String name, float x, float y, float width, int code, float analog) {
         float level = analog > 0 ? analog : (lit & (1 << code)) != 0 ? 1 : 0;
-        color(0x30000c1c, Paint.Style.FILL);
-        c.drawRoundRect(x, 4, x + 46, 22, 6, 6, paint);
+        float left = x - width / 2, right = x + width / 2;
+        color(mouse ? 0x66000c1c : 0x30000c1c, Paint.Style.FILL);
+        c.drawRoundRect(left, y - 9, right, y + 9, 6, 6, paint);
         if (level > 0) {
             color(ACCENT, Paint.Style.FILL);
-            c.drawRoundRect(x, 4, x + 46 * level, 22, 6, 6, paint);
+            if (mouse && analog > 0) {
+                // A partial fill behind a label makes half its text unreadable.
+                c.drawRoundRect(left, y + 6, left + width * level, y + 9, 2, 2, paint);
+            } else {
+                c.drawRoundRect(left, y - 9, left + width, y + 9, 6, 6, paint);
+            }
         }
         color(level > 0 ? ACCENT : 0x48ffffff, Paint.Style.STROKE);
-        c.drawRoundRect(x, 4, x + 46, 22, 6, 6, paint);
-        label(c, text, x + 23, 13, level > .5f);
+        c.drawRoundRect(left, y - 9, right, y + 9, 6, 6, paint);
+        if (!mouse) {
+            label(c, name, x, y, level > .5f);
+            return;
+        }
+        boolean filled = level > 0 && analog == 0;
+        float keyWidth = name.length() == 5 ? 33 : name.length() > 1 ? 21 : 13;
+        caption(c, name, left + keyWidth / 2 + 1, y, keyWidth - 2,
+                filled ? 0xff0c2827 : 0xde94dfd3);
+        caption(c, hints[code], x + keyWidth / 2, y, width - keyWidth - 5,
+                filled ? 0xff0c2827 : 0xcfffffff);
+    }
+
+    private void mouseLayout(Canvas c, float r) {
+        binding(c, "SEL", 145, 36, 85, 10, 0);
+        binding(c, "START", r - 159, 36, 86, 11, 0);
+        stick(c, 47, 88, lx, ly, 8);
+        stick(c, r - 175, 88, rx, ry, 9);
+        color(0x66000c1c, Paint.Style.FILL);
+        c.drawRoundRect(14, 114, 80, 129, 5, 5, paint);
+        c.drawRoundRect(r - 208, 114, r - 142, 129, 5, 5, paint);
+        caption(c, leftMove, 47, 122, 62, 0xddffffff);
+        caption(c, rightMove, r - 175, 122, 62, 0xddffffff);
+        binding(c, "L3", 47, 141, 78, 8, 0);
+        binding(c, "R3", r - 175, 141, 78, 9, 0);
+        binding(c, "▲", 149, 83, 58, 12, 0);
+        binding(c, "▶", 180, 105, 58, 13, 0);
+        binding(c, "▼", 149, 127, 58, 14, 0);
+        binding(c, "◀", 118, 105, 58, 15, 0);
+        binding(c, "Y", r - 71, 70, 61, 3, 0);
+        binding(c, "B", r - 38, 92, 61, 1, 0);
+        binding(c, "A", r - 71, 114, 61, 0, 0);
+        binding(c, "X", r - 104, 92, 61, 2, 0);
     }
 
     private int lit;
@@ -126,16 +216,23 @@ final class PadHud extends View {
         }
         if (next != Long.MAX_VALUE) postInvalidateDelayed(next - now);
 
-        float scale = Math.min(getWidth() / 350f, getHeight() / 430f);
+        float scale = Math.min(getWidth() / (mouse ? 440f : 350f), getHeight() / 430f);
         if (scale <= 0) return;
         c.save();
-        c.translate(0, getHeight() - 145 * scale);
+        c.translate(0, getHeight() - 166 * scale);
         c.scale(scale, scale);
         float r = getWidth() / scale;
-        shoulder(c, "LT", 13, 6, lt);
-        shoulder(c, "LB", 65, 4, 0);
-        shoulder(c, "RB", r - 111, 5, 0);
-        shoulder(c, "RT", r - 59, 7, rt);
+        float w = mouse ? 85 : 46;
+        binding(c, "LT", 10 + w / 2, 13, w, 6, lt);
+        binding(c, "LB", 10 + w / 2, 36, w, 4, 0);
+        binding(c, "RT", r - 10 - w / 2, 13, w, 7, rt);
+        binding(c, "RB", r - 10 - w / 2, 36, w, 5, 0);
+        if (mouse) {
+            mouseLayout(c, r);
+            c.restore();
+            return;
+        }
+        c.translate(0, 21);
         button(c, "−", 133, 36, 10);
         button(c, "+", r - 133, 36, 11);
         stick(c, 42, 62, lx, ly, 8);

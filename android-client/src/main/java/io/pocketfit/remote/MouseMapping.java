@@ -343,6 +343,15 @@ final class MouseMapping {
                 : settings.getString(profile.prefKey(layer, button), defaultId));
     }
 
+    // Unassigned modifier bindings inherit the normal action, except LT+RT in WASD.
+    Action effective(Layer layer, Button button) {
+        Action action = get(layer, button);
+        if (action == NONE && !(activeProfile.isWasd() && layer.isTriggerChord(button))) {
+            return get(Layer.NORMAL, button);
+        }
+        return action;
+    }
+
     Action get(Layer layer, Button button) {
         return get(activeProfile, layer, button);
     }

@@ -100,6 +100,7 @@ final class PadInput {
             rtThreshold = Math.max(0, Math.min(RemotePrefs.MAX_RT_THRESHOLD_PERCENT, thresholdPercent)) / 100f;
             mapping.reload(settings);
         }
+        refreshHud();
     }
 
     void setPlaybackActive(boolean active) {
@@ -134,6 +135,14 @@ final class PadInput {
         if (hud == view) return;
         if (hud != null) hud.reset();
         hud = view;
+        refreshHud();
+    }
+
+    void refreshHud() {
+        if (hud == null) return;
+        synchronized (stateLock) {
+            hud.configure(mouse, mapping, activeLayerLocked(), swap);
+        }
     }
 
     void setKeyboardOverlayActive(boolean active) {
@@ -257,14 +266,6 @@ final class PadInput {
         return isRtActiveLocked() ? Layer.RT : Layer.NORMAL;
     }
 
-    private MouseMapping.Action effectiveActionLocked(Layer layer, MouseMapping.Button button) {
-        var action = mapping.get(layer, button);
-        if (action == MouseMapping.NONE && !(mapping.activeProfile().isWasd() && layer.isTriggerChord(button))) {
-            return mapping.get(Layer.NORMAL, button);
-        }
-        return action;
-    }
-
     private boolean shouldHandleModeButtons(int keyCode, boolean down) {
         if (!isMouseMode() || !down) return true;
         if (modeButtonsHeld != 0) return true; // Keep START+SELECT mode-toggle chord working normally
@@ -291,7 +292,7 @@ final class PadInput {
                 return false;
             }
             Layer layer = activeLayerLocked();
-            MouseMapping.Action effective = effectiveActionLocked(layer, mappedButton);
+            MouseMapping.Action effective = mapping.effective(layer, mappedButton);
             if (isUiAction(effective.kind())) {
                 matchedKind = effective.kind();
                 uiActionLatched[idx] = true;
@@ -321,7 +322,7 @@ final class PadInput {
         if (request != null) handler.post(request);
     }
 
-    private static MouseMapping.Button buttonForKeyCode(int keyCode, boolean swapped) {
+    static MouseMapping.Button buttonForKeyCode(int keyCode, boolean swapped) {
         return switch (keyCode) {
             case KeyEvent.KEYCODE_BUTTON_A -> swapped ? MouseMapping.Button.B : MouseMapping.Button.A;
             case KeyEvent.KEYCODE_BUTTON_B -> swapped ? MouseMapping.Button.A : MouseMapping.Button.B;
@@ -619,6 +620,7 @@ final class PadInput {
             releaseInputs();
             synchronized (stateLock) { mouse = !mouse; }
         }
+        refreshHud();
         modeChanged.run();
     }
 
@@ -742,7 +744,7 @@ final class PadInput {
             if (pressed) {
                 if (buttonPressedAtNs[idx] == 0L) {
                     buttonPressedAtNs[idx] = nowNs;
-                    buttonActions[idx] = effectiveActionLocked(layer, button);
+                    buttonActions[idx] = mapping.effective(layer, button);
                     if (layer == Layer.LT) ltChordUsed = true;
                     if (triggerChord && isUiAction(buttonActions[idx].kind())) postUiAction(buttonActions[idx].kind());
                 }
