@@ -18,6 +18,7 @@ final class StreamStats {
     private final AtomicLong frames = new AtomicLong();
     private final AtomicLong dropped = new AtomicLong();
     private final AtomicLong decodeUs = new AtomicLong();
+    final PlaybackTrace trace = new PlaybackTrace(sessionStartedMs);
     private final AtomicLong totalRenderedFrames = new AtomicLong();
     private final AtomicLong totalDecodeUs = new AtomicLong();
     private final AtomicLong maxDecodeUs = new AtomicLong();
@@ -111,6 +112,7 @@ final class StreamStats {
         updateMax(maxDecodeUs, decUs);
         frames.incrementAndGet();
         totalRenderedFrames.incrementAndGet();
+        trace.picture(nowMs, true);
 
         if (lastRenderMs > 0) {
             long gap = nowMs - lastRenderMs;
@@ -200,13 +202,14 @@ final class StreamStats {
                                long primaryWins, long secondaryWins, long fecRecovered, boolean fecSplit,
                                int configuredBitrate, boolean adaptive,
                                long receivedVideoFrames, StreamAudio audio) {
-        long elapsedMs = SystemClock.elapsedRealtime() - sessionStartedMs;
-        if (elapsedMs < 3_000) return null;
+        long endMs = SystemClock.elapsedRealtime();
+        long elapsedMs = Math.max(1, endMs - sessionStartedMs);
         long totalSec = elapsedMs / 1_000;
         long mins = totalSec / 60;
         long secs = totalSec % 60;
         String dur = mins > 0 ? String.format(Locale.US, "%dm%02ds", mins, secs) : secs + "s";
 
+        if (elapsedMs < 3000) dur = elapsedMs + "ms";
         long rendered = totalRenderedFrames.get();
         double avgFps = rendered * 1000.0 / elapsedMs;
         double recvFps = receivedVideoFrames * 1000.0 / elapsedMs;
@@ -241,7 +244,7 @@ final class StreamStats {
                     audio.codecLabel(), audio.backendLabel(),
                     audio.targetBufferMs(), qText, halText);
         }
-        String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.US).format(new Date());
+        String stamp = new SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.US).format(new Date());
         boolean usedDual = secondaryWins > 0 && (!fecSplit || primaryWins > 0);
         String transport = !udpActive ? "TCP" : (usedDual ? (fecSplit ? "UDP FEC分離" : "UDP×2") : "UDP");
         String dualRatio = "";
@@ -270,7 +273,7 @@ final class StreamStats {
                 dropped.get(), recovered, recAvg, recMax, fecRecovered, dualRatio, abrText,
                 gapOver50Count.get(), gapOver100Count.get(), maxGapMs.get(),
                 inputGapOver50Count.get(), inputMaxGapMs.get(), audioGlitches,
-                retries, saved, keyframeRequests.get(), waits, timeouts, audioLine) + video.summary(rendered);
+                retries, saved, keyframeRequests.get(), waits, timeouts, audioLine) + video.summary(rendered) + trace.summary(endMs);
     }
 
     private static void updateMax(AtomicLong target, long candidate) {

@@ -363,6 +363,7 @@ final class StreamMedia implements AutoCloseable {
     }
 
     private volatile boolean receivedPicture;
+    PlaybackTrace trace() { return stats.trace; }
     boolean hasReceivedPicture() { return receivedPicture; }
     boolean hasRenderedFrame() { return stats.hasRenderedFrame(); }
 
@@ -428,6 +429,7 @@ final class StreamMedia implements AutoCloseable {
             slot.enqueuedAtNs = SystemClock.elapsedRealtimeNanos();
             pendingFrames.addLast(slot);
             queuedPictures++;
+            stats.trace.picture(slot.enqueuedAtNs / 1_000_000L, false);
             int depth = pendingFrames.size();
             if (depth > maxQueueDepth) maxQueueDepth = depth;
             queueLock.notifyAll();

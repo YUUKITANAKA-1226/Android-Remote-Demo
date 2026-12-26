@@ -62,6 +62,9 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     // Auto-reconnect: retry an unexpected disconnect up to 5 times with backoff.
     private static final int MAX_RECONNECT_ATTEMPTS = 5;
     private int reconnectAttempts;
+    private String playbackId;
+    private int connectionNumber;
+    private String nextConnection;
 
     private final Runnable showBluetooth = new Runnable() {
         @Override public void run() {
@@ -716,6 +719,10 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         prefs.setActiveHostFingerprint(sha);
         if (pending != null) pending.clearRemotePin();
         if (probeFlow != null) probeFlow.resetResultShown();
+        playbackId = new java.text.SimpleDateFormat("HHmmss.SSS", java.util.Locale.ROOT).format(new java.util.Date());
+        connectionNumber = 0;
+        nextConnection = "初回";
+        reconnectAttempts = 0;
         pending = prefs.buildStreamOptions(ip, sha, code, mode, onHotspotSelf, hotspotIp, hotspotSsid,
                 probeMode, overrideProfile, internetMode, remotePin);
         homeUi.clearFocus();
@@ -752,6 +759,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     private void startStream(SurfaceHolder holder) {
         if (!inPlayback || pending == null || stream != null) return;
         var options = pending;
+        String connection = "配信 " + playbackId + " #" + (++connectionNumber) + " " + nextConnection;
         stream = new StreamClient(getApplicationContext(), options, holder.getSurface(), prefs.volume() / 100f,
                 prefs.connectionProfile(options.address(), options.wifiMode()).audioBufferMs(), new StreamClient.Listener() {
             private String usbPeer;
@@ -862,7 +870,7 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                 });
             }
             @Override public void sessionSummary(String summary) {
-                SessionLogStore.append(MainActivity.this, summary);
+                SessionLogStore.append(MainActivity.this, summary + "\n  " + connection);
             }
             @Override public void closed(String reason) {
                 handler.post(() -> {
@@ -884,6 +892,8 @@ public final class MainActivity extends Activity implements InputManager.InputDe
                     if (reconnectAttempts < MAX_RECONNECT_ATTEMPTS) {
                         reconnectAttempts++;
                         long delayMs = Math.min(2000L * reconnectAttempts, 10000L);
+                        nextConnection = "自動再接続 " + reconnectAttempts + "/" + MAX_RECONNECT_ATTEMPTS
+                                + "（待機設定 " + delayMs + "ms）";
                         playbackUi.cancelHudAutoHide();
                         playbackUi.prepareMonitorSwitch("再接続中…（" + reconnectAttempts + "/" + MAX_RECONNECT_ATTEMPTS + "）\n" + reason);
                         if (stream != null) { stream.close(); stream = null; }
@@ -956,12 +966,13 @@ public final class MainActivity extends Activity implements InputManager.InputDe
     }
 
     private void restartPlayback(StreamClient.Options nextOptions, String status) {
+        nextConnection = "モニター・経路切替";
         pending = nextOptions;
         streamReady = false;
         resetLanInputPrompt();
         playbackUi.touch().stream(null);
         pad.setStreamClient(null, false);
-        if (stream != null) { stream.close(); stream = null; }
+        if (stream != null) { stream.stopFromUi("モニター・経路切替"); stream = null; }
         playbackUi.prepareMonitorSwitch(status);
         handler.postDelayed(() -> {
             if (inPlayback && pending == nextOptions && stream == null
@@ -988,7 +999,13 @@ public final class MainActivity extends Activity implements InputManager.InputDe
         pad.setPlaybackActive(false);
         pad.setForwardingEnabled(false);
         pad.setStreamClient(null, false);
-        if (stream != null) { stream.close(); stream = null; }
+        if (stream != null) {
+            String cause = "映像の表示が終了しました".equals(status) ? "表示面の終了"
+                    : "アプリがバックグラウンドに移ったため配信を停止しました".equals(status)
+                    ? "バックグラウンド移行" : "端末側で停止";
+            stream.stopFromUi(cause);
+            stream = null;
+        }
         playbackUi.exitPlayback();
         homeUi.setVisible(true);
         homeUi.setNetworkState(status);

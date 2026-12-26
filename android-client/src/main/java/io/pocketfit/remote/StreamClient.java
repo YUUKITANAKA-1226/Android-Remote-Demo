@@ -130,7 +130,19 @@ final class StreamClient implements AutoCloseable {
     private byte[] pendingKeyframeRequest;
     private byte[] pendingRetransmitRequest;
     private byte[] pendingProbeRequest;
+    private final AtomicReference<String> endReason = new AtomicReference<>();
+    private String pendingSummary;
     private volatile boolean videoStarted;
+
+    void stopFromUi(String reason) {
+        endReason.compareAndSet(null, reason);
+        close();
+    }
+
+    private void recordFailure(String stage, Throwable failure) {
+        if (endReason.get() == null) endReason.compareAndSet(null, PlaybackTrace.failure(stage, failure));
+    }
+
     boolean videoStarted() { return videoStarted; }
     private String negotiatedCodec = "";
     private String startupState = "受信準備中";
@@ -140,7 +152,7 @@ final class StreamClient implements AutoCloseable {
     }
 
     private volatile NetworkProbe probe;
-    private String probeStage = "接続準備";
+    private String sessionStage = "接続準備";
     private volatile IOException controlSendFailure;
     private volatile Socket socket;
     private volatile IOException mediaFailure;
@@ -376,6 +388,7 @@ final class StreamClient implements AutoCloseable {
                 }
             }
         } catch (Exception failure) {
+            recordFailure(sessionStage, failure);
             if (mediaFailure != null) {
                 error = "配信切断 · " + errorDetail(mediaFailure);
             } else if (!closed) {
@@ -400,10 +413,19 @@ final class StreamClient implements AutoCloseable {
             if (controlSendFailure != null && mediaFailure == null)
                 error = "制御送信失敗 · " + errorDetail(controlSendFailure);
             if (options.probeMode() != PROBE_MODE_OFF) {
-                error = probeStage + " · " + error;
+                error = sessionStage + " · " + error;
             }
             if (options.probeMode() == PROBE_MODE_OFF && !videoStarted && !negotiatedCodec.isEmpty())
                 error = negotiatedCodec + " · " + startupState + " · " + error;
+            if (options.probeMode() == PROBE_MODE_OFF) {
+                String summary = pendingSummary;
+                if (summary == null) summary = new java.text.SimpleDateFormat("yyyy-MM-dd HH:mm:ss", Locale.ROOT)
+                        .format(new java.util.Date()) + " 配信開始前";
+                String reason = endReason.get();
+                String state = videoStarted ? "表示あり" : negotiatedCodec.isEmpty() ? "接続準備中"
+                        : negotiatedCodec + " · " + startupState;
+                listener.sessionSummary(summary + "\n  終了 " + (reason == null ? "端末側で終了" : reason) + " / " + state);
+            }
             listener.closed(error);
         }
     }
@@ -506,7 +528,7 @@ final class StreamClient implements AutoCloseable {
         try (Socket raw = primaryNetwork != null ? primaryNetwork.getSocketFactory().createSocket() : new Socket()) {
             socket = raw;
             if (closed) return;
-            probeStage = "PC接続・TLS";
+            sessionStage = "PC接続・TLS";
             try (SSLSocket ssl = openTlsSocket(raw, connectAddress, 5_000, 7_000, peerCertHash)) {
                 byte[] certHash = peerCertHash.get();
                 if (certHash == null || certHash.length != 32) throw new IOException("ホスト証明書を確認できませんでした");
@@ -518,10 +540,10 @@ final class StreamClient implements AutoCloseable {
                 String device = sanitizedDeviceName();
                 boolean alreadyPairedCert = options.fingerprint() == null && DeviceKeys.open(certHexLower, false) != null;
                 boolean needApproval = requestApproval || (options.fingerprint() == null && !alreadyPairedCert);
-                probeStage = "端末認証・接続設定";
+                sessionStage = "端末認証・接続設定";
                 String response = authenticate(in, out, ssl, device,
                         certHexLower, certHexUpper, legacy, needApproval, offer.hello(options));
-                probeStage = "ホスト応答確認";
+                sessionStage = "ホスト応答確認";
                 var settings = offer.parseSettings(response);
                 // A host without AV1 may select HEVC. Validate the actual negotiated size.
                 String hevcDecoder = settings.videoCodec() == StreamMedia.CODEC_HEVC
@@ -532,7 +554,7 @@ final class StreamClient implements AutoCloseable {
                     listener.probeResult(NetworkProbe.withDefaults().finish(-1, false), options.probeMode());
                     return;
                 }
-                probeStage = "UDP準備";
+                sessionStage = "UDP準備";
                 // Allow delayed control replies while the UDP test saturates the path.
                 ssl.setSoTimeout(options.probeMode() != PROBE_MODE_OFF ? 60_000 : 5_000);
                 ready = true;
@@ -553,13 +575,14 @@ final class StreamClient implements AutoCloseable {
                 try (var media = new StreamMedia(settings.width(), settings.height(), settings.fps(), surface,
                         settings.audioRate(), audioBufferMs, settings.videoCodec(), decoderName,
                         settings.opus(), settings.udpPcm(), audioPacketMs, settings.subframes(), tuning, isUsb(),
-                        this::requestKeyframe, err -> { mediaFailure = err; close(); });
+                        this::requestKeyframe, err -> { recordFailure("映像・音声処理", err); mediaFailure = err; close(); });
                      var udpReceiver = settings.udpConfig() != null
                              ? new UdpMediaReceiver(primaryNetwork, connectAddress, settings.udpConfig(), settings.fps(),
                                      settings.subframes(), tuning.reorderGraceMs(), media, () -> volume,
-                                     this::requestKeyframe, err -> { mediaFailure = err; close(); },
+                                     this::requestKeyframe, err -> { recordFailure("UDP受信", err); mediaFailure = err; close(); },
                                      this::requestRetransmit)
                              : null) {
+                    media.trace().initial(settings.width(), settings.height(), settings.fps(), options.bitrateKbps());
                     activeMedia.set(media);
                     activeUdpReceiver.set(udpReceiver);
                     activeUdpReceiverField.set(udpReceiver);
@@ -576,7 +599,7 @@ final class StreamClient implements AutoCloseable {
                             udpReceiver.setProbeListener(packet ->
                                     measurer.onProbePacket(packet.step(), packet.seq(), packet.arrivedAtMs()));
                             listener.status("回線診断中です");
-                            probeStage = "負荷前RTT測定中";
+                            sessionStage = "負荷前RTT測定中";
                         }
                     }
                     try (UsbQuickAck quickAck = isUsb() ? UsbQuickAck.open(raw) : null) {
@@ -781,7 +804,16 @@ final class StreamClient implements AutoCloseable {
         try {
             while (!closed) {
                 long readStartNs = traceReads ? SystemClock.elapsedRealtimeNanos() : 0;
+                if (probe == null) sessionStage = "制御受信";
                 int kind = in.readUnsignedByte();
+                if (probe == null) sessionStage = switch (kind) {
+                    case VIDEO_RATE -> "ビットレート変更通知";
+                    case VIDEO_FORMAT -> "映像形式変更通知";
+                    case ERROR -> "ホストエラー通知";
+                    case VIDEO -> "TCP映像受信";
+                    case AUDIO -> "TCP音声受信";
+                    default -> "制御データ受信";
+                };
                 int size = in.readInt();
                 if (size < 0 || size > MAX_FRAME_BYTES) throw new IOException("配信データのサイズが無効です");
                 if (size > packetBuffer.length) {
@@ -808,7 +840,7 @@ final class StreamClient implements AutoCloseable {
                         if (rtt >= 0 && awaitingBaseline) {
                             awaitingBaseline = false;
                             probe.baseline(rtt);
-                            probeStage = "診断開始待ち";
+                            sessionStage = "診断開始待ち";
                             requestProbe();
                             break;
                         }
@@ -828,6 +860,7 @@ final class StreamClient implements AutoCloseable {
                         if (nextKbps < RemotePrefs.MIN_BITRATE_KBPS || nextKbps > options.bitrateKbps())
                             throw new IOException("自動ビットレートの値が範囲外です");
                         targetRateKbps = nextKbps;
+                        media.trace().change(now, 0, 0, 0, nextKbps);
                         media.noteAbrRateChange();
                         Log.i("PocketFitStream", "Adaptive video target " + RemotePrefs.formatBitrateMbps(targetRateKbps));
                     }
@@ -845,6 +878,7 @@ final class StreamClient implements AutoCloseable {
                                 || nextKbps < RemotePrefs.MIN_BITRATE_KBPS || nextKbps > options.bitrateKbps())
                             throw new IOException("映像フォーマットの値が範囲外です");
                         targetRateKbps = nextKbps;
+                        media.trace().change(now, newWidth, newHeight, newFps, nextKbps);
                         media.noteFormatChange(newWidth, newHeight, newFps, nextKbps);
                     }
                     case RUMBLE -> {
@@ -864,12 +898,12 @@ final class StreamClient implements AutoCloseable {
                         int stepDurationMs = ((packetBuffer[1] & 0xFF) << 8) | (packetBuffer[2] & 0xFF);
                         NetworkProbe measurer = probe;
                         if (measurer != null) measurer.setStepDurationMs(stepDurationMs);
-                        probeStage = "測定中";
+                        sessionStage = "測定中";
                         listener.status("回線診断：測定中です");
                         listener.probeStarted(stepCount, stepDurationMs);
                     }
                     case PROBE_END -> {
-                        probeStage = "診断結果受信";
+                        sessionStage = "診断結果受信";
                         if (size < 1) throw new IOException("回線診断の終了通知が無効です");
                         NetworkProbe measurer = probe;
                         if (measurer == null) throw new IOException("不明な配信データです");
@@ -945,6 +979,9 @@ final class StreamClient implements AutoCloseable {
                     bytes = 0;
                 }
             }
+        } catch (IOException | RuntimeException failure) {
+            recordFailure(sessionStage, failure);
+            throw failure;
         } finally {
             if (udpReceiver != null) {
                 totalReceivedFrames += udpReceiver.drainFrames();
@@ -960,7 +997,7 @@ final class StreamClient implements AutoCloseable {
                     options.bitrateKbps(), adaptive, totalReceivedFrames);
             if (summary != null && options.probeMode() == PROBE_MODE_OFF) {
                 Log.i("PocketFitStream", "Session summary:\n" + summary);
-                listener.sessionSummary(summary);
+                pendingSummary = summary;
             }
         }
     }
@@ -973,7 +1010,10 @@ final class StreamClient implements AutoCloseable {
         } catch (InterruptedException ignored) {
             Thread.currentThread().interrupt();
         } catch (IOException error) {
-            if (!closed) controlSendFailure = error;
+            if (!closed) {
+                recordFailure("制御送信", error);
+                controlSendFailure = error;
+            }
             close();
         }
     }
