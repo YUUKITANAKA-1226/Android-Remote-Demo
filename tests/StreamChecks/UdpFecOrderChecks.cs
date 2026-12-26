@@ -18,12 +18,30 @@ static class UdpFecOrderChecks
 
     public static async Task Run()
     {
+        await CheckUdpLab();
         await CheckBoundaryBurstLoss25To128();
         await CheckGroupSizesEdgeCasesAndAnomalies();
         await CheckPathByteAccounting();
         await CheckResendPreservesOriginalFecGroupSize();
         await CheckProbeEndAndFecSplitDistribution();
         Console.WriteLine("UDP FEC parity order and recovery checks passed");
+    }
+
+    private static async Task CheckUdpLab()
+    {
+        var peer = IPAddress.Parse("100.64.0.1");
+        Check(UdpExperiment.Select(peer, _ => false) == UdpLab.Off, "default");
+        Check(UdpExperiment.Select(peer, _ => true) == UdpLab.Off, "ambiguous flags");
+        Check(UdpExperiment.Select(IPAddress.Loopback, n => n == "udp-Large.flag") == UdpLab.Off, "local");
+        Check(UdpExperiment.Select(peer, n => n == "udp-LargeBurst.flag") == UdpLab.LargeBurst, "mode");
+        // 30 Mbps at 1200 B => 52.08 packets/frame. First 53 start at tick 0.
+        Check(UdpExperiment.BurstTicks(52, 1200, 30000, 60000) == 0, "burst tail");
+        Check(UdpExperiment.BurstTicks(53, 1200, 30000, 60000) == 1000, "burst boundary");
+        Check(UdpExperiment.SpreadTicks(3) == 0, "tiny units");
+        Check(UdpExperiment.SpreadTicks(100) * 99 <= System.Diagnostics.Stopwatch.Frequency * 3 / 1000,
+            "spread deadline");
+        using var harness = new LoopbackHarness(fecSplit: false, dualPath: false);
+        await harness.CheckProbeSizes();
     }
 
     private static async Task CheckBoundaryBurstLoss25To128()
@@ -512,6 +530,19 @@ static class UdpFecOrderChecks
             Check(ok, "TrySendVideoFrameAsync returned false");
 
             return (await recvPrimary, await recvSecondary);
+        }
+
+        public async Task CheckProbeSizes()
+        {
+            using var cts = new CancellationTokenSource(TimeSpan.FromSeconds(3));
+            Check(!Session.TrySendProbePacket(0, 0, 1296), "oversize probe");
+            foreach (int bytes in new[] { 1200, 1295, 200 })
+            {
+                Check(Session.TrySendProbePacket(2, 42, bytes), "probe send");
+                var packet = (await ReceiveExactAsync(primarySink, 1, cts.Token)).Single();
+                Check(packet.WireBytes == bytes + 32 && packet.Kind == 6 && packet.Plain[1] == 2 &&
+                    BinaryPrimitives.ReadUInt32BigEndian(packet.Plain.AsSpan(2)) == 42, "probe format");
+            }
         }
 
         public async Task<(int PrimaryCount, int SecondaryCount)> SendProbeAndCountAsync(int step, int count)

@@ -67,6 +67,10 @@ internal static class NetworkProbe
         sendControl(Wire.ProbeStart, startPayload);
         log($"回線診断を開始します（{request.RatesKbps.Length} 段階、{request.StepDurationMs}ms/段階）");
 
+        int bytes = udp.Lab is UdpLab.Large or UdpLab.LargeBurst
+            ? UdpExperiment.LargePlainBytes : request.PacketBytes;
+        bool burst = udp.Lab is UdpLab.Burst or UdpLab.LargeBurst;
+        log($"UDP probe lab={udp.Lab}, plain={bytes} B, burst60={burst}");
         long frequency = Stopwatch.Frequency;
         uint[] sentCounts = new uint[request.RatesKbps.Length];
         ushort abortedMask = 0;
@@ -74,25 +78,31 @@ internal static class NetworkProbe
         {
             token.ThrowIfCancellationRequested();
             int rateKbps = request.RatesKbps[step];
-            // Interval between packets in Stopwatch ticks. Packets are paced, never burst.
-            long intervalTicks = frequency * request.PacketBytes * 8L / (rateKbps * 1000L);
+            // Baseline is evenly paced. Burst modes preserve nominal plaintext bitrate.
+            long intervalTicks = frequency * bytes * 8L / (rateKbps * 1000L);
             if (intervalTicks < 1) intervalTicks = 1;
-            long stepEnd = Stopwatch.GetTimestamp() + frequency * request.StepDurationMs / 1000L;
-            long nextAt = Stopwatch.GetTimestamp();
+            long origin = Stopwatch.GetTimestamp();
+            long stepEnd = origin + frequency * request.StepDurationMs / 1000L;
+            long nextAt = origin;
+            long bitBudget = (long)rateKbps * request.StepDurationMs;
             uint seq = 0;
             bool aborted = false;
             while (Stopwatch.GetTimestamp() < stepEnd)
             {
                 token.ThrowIfCancellationRequested();
-                if (!udp.TrySendProbePacket(step, seq))
+                if (!udp.TrySendProbePacket(step, seq, bytes))
                 {
                     aborted = true;
                     break;
                 }
                 seq++;
-                nextAt += intervalTicks;
-                long now;
-                while ((now = Stopwatch.GetTimestamp()) < nextAt) Thread.SpinWait(16);
+                if (burst)
+                {
+                    nextAt = seq * 8L * bytes >= bitBudget ? stepEnd :
+                        origin + UdpExperiment.BurstTicks(seq, bytes, rateKbps, frequency);
+                }
+                else nextAt = Math.Min(stepEnd, nextAt + intervalTicks);
+                while (Stopwatch.GetTimestamp() < nextAt) Thread.SpinWait(16);
             }
             sentCounts[step] = seq;
             if (aborted) abortedMask |= (ushort)(1 << step);

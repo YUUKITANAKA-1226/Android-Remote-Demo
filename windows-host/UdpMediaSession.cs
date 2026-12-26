@@ -22,6 +22,11 @@ internal sealed class UdpMediaSession : IDisposable
     private const byte KindVideoFec = 4;
     private const byte KindInput = 5;
     private const byte KindProbe = 6;
+    internal UdpLab Lab { get; }
+    private int socketErrors;
+    private long spreadUnits;
+    private long spreadPackets;
+    private long spreadTicks;
     public const int ProbePacketBytes = 1200;
 
     private const ulong PrimaryClientFlag = 0x8000_0000_0000_0000UL;
@@ -122,6 +127,9 @@ internal sealed class UdpMediaSession : IDisposable
         this.altHotspot = altHotspot;
         FecSplit = fecSplit && altHotspot != null;
         this.log = log;
+        Lab = UdpExperiment.Select(expectedPeerAddress,
+            name => File.Exists(Path.Combine(AppContext.BaseDirectory, name)));
+        log($"UDP lab={Lab}, max video UDP payload={HeaderBytes + 15 + ShardPayloadBytes + TagBytes} B");
         burstPackets = ServiceSettings.UdpBurstPacketsRange.Clamp(tuning.UdpBurstPackets);
         int paceUs = ServiceSettings.UdpPaceUsRange.Clamp(tuning.UdpPaceUs);
         paceTicks = Stopwatch.Frequency * paceUs / 1_000_000L;
@@ -286,8 +294,11 @@ internal sealed class UdpMediaSession : IDisposable
     // Pre-flight probe packet: kind(1) + step(1) + seq(4), padded to video-like size.
     // In FEC split mode, distribute packets across secondary (data) and primary (parity)
     // in the same ratio as live video so probe load matches real streaming instead of UDPx2.
-    public bool TrySendProbePacket(int step, uint seq)
+    public bool TrySendProbePacket(int step, uint seq) => TrySendProbePacket(step, seq, ProbePacketBytes);
+
+    internal bool TrySendProbePacket(int step, uint seq, int bytes)
     {
+        if (bytes is < 200 or > UdpExperiment.LargePlainBytes) return false;
         var (primary, secondary) = GetEndpoints();
         if ((primary == null && secondary == null) || Volatile.Read(ref disposed) != 0)
             return false;
@@ -302,8 +313,8 @@ internal sealed class UdpMediaSession : IDisposable
             encryptPlain[0] = KindProbe;
             encryptPlain[1] = (byte)step;
             BinaryPrimitives.WriteUInt32BigEndian(encryptPlain.AsSpan(2, 4), seq);
-            Array.Clear(encryptPlain, 6, ProbePacketBytes - 6);
-            return SendEncryptedLocked(first, second, ProbePacketBytes, fallbackOnly: split, allowDrop: false, allowThrottle: false);
+            Array.Clear(encryptPlain, 6, bytes - 6);
+            return SendEncryptedLocked(first, second, bytes, fallbackOnly: split, allowDrop: false, allowThrottle: false);
         }
     }
 
@@ -339,6 +350,14 @@ internal sealed class UdpMediaSession : IDisposable
         bool useBursts = totalShards > paceThresholdShards;
         int burstSize = useBursts ? (perPacketPacing ? 1 : burstPackets) : totalPackets;
         long gapTicks = perPacketPacing ? perPacketPaceTicks : paceTicks;
+        long spreadStart = 0;
+        long stride = Lab == UdpLab.Spread && secondary == null
+            ? UdpExperiment.SpreadTicks(totalPackets) : 0;
+        if (stride > 0)
+        {
+            burstSize = 1;
+            spreadStart = Stopwatch.GetTimestamp();
+        }
         int primaryWireBytes = 0;
         int secondaryWireBytes = 0;
         string pathMode = split ? "split" : (primary != null && secondary != null ? "dual" : "single");
@@ -386,7 +405,13 @@ internal sealed class UdpMediaSession : IDisposable
                     }
                 }
 
-                if (useBursts && end - start == burstSize && end < totalPackets)
+                if (stride > 0 && end < totalPackets)
+                {
+                    if (end % 4 == 0) await writePriority();
+                    long due = spreadStart + stride * end;
+                    while (Stopwatch.GetTimestamp() < due) Thread.SpinWait(16);
+                }
+                else if (useBursts && end - start == burstSize && end < totalPackets)
                 {
                     long resumeAt = Stopwatch.GetTimestamp() + gapTicks;
                     // In per-packet mode, only let audio through at the old burst
@@ -394,6 +419,12 @@ internal sealed class UdpMediaSession : IDisposable
                     if (!perPacketPacing || end % burstPackets == 0) await writePriority();
                     while (gapTicks > 0 && Stopwatch.GetTimestamp() < resumeAt) Thread.SpinWait(16);
                 }
+            }
+            if (stride > 0)
+            {
+                Interlocked.Add(ref spreadTicks, Stopwatch.GetTimestamp() - spreadStart);
+                Interlocked.Add(ref spreadPackets, totalPackets);
+                Interlocked.Increment(ref spreadUnits);
             }
             LastVideoDataShards = totalShards;
             LastVideoParityShards = numGroups;
@@ -573,6 +604,11 @@ internal sealed class UdpMediaSession : IDisposable
         {
             if (allowThrottle && (requestedLimitKbps != 0 || bandwidthLimitKbps != 0)) ThrottleLocked(packetLen);
             try { udp.Send(encryptPacket, packetLen, first); anySent = true; lastSendFirstBytes = packetLen; }
+            catch (SocketException ex) when (Lab != UdpLab.Off)
+            {
+                if (Interlocked.Increment(ref socketErrors) == 1)
+                    log($"UDP lab={Lab} send failed: {ex.SocketErrorCode}, payload={packetLen} B");
+            }
             catch (Exception ex) when (ex is SocketException or ObjectDisposedException) { }
         }
         if (second != null && (!fallbackOnly || !anySent))
@@ -587,6 +623,8 @@ internal sealed class UdpMediaSession : IDisposable
     public void Dispose()
     {
         if (Interlocked.Exchange(ref disposed, 1) != 0) return;
+        if (spreadUnits > 0)
+            log($"UDP Spread: units={spreadUnits}, packets={spreadPackets}, avg write={spreadTicks * 1000.0 / Stopwatch.Frequency / spreadUnits:F2} ms");
         if (dropPercent > 0) log($"UDP ロス再現：{droppedPackets} パケットを落としました（{dropPercent}% 設定）");
         if (limitedBytesSent > 0) log($"UDP 帯域制限：{limitedBytesSent} バイト送信、制限待ち合計 {throttledWaitMs} ms（{bandwidthLimitKbps} kbps 設定）");
         lock (sendGate)
