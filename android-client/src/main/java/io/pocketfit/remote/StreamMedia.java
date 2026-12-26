@@ -362,6 +362,22 @@ final class StreamMedia implements AutoCloseable {
         return accepted;
     }
 
+    // A successful WAN repair can release three pictures in one drain.
+    private volatile long repairBurstUntilNs;
+
+    void noteRepairRequested(boolean extended) {
+        stats.video.repairRequested.incrementAndGet();
+        if (extended) stats.video.repairExtended.incrementAndGet();
+    }
+
+    void noteRepairCompleted(boolean extended) {
+        stats.video.repairCompleted.incrementAndGet();
+        if (extended) {
+            stats.video.repairExtendedCompleted.incrementAndGet();
+            repairBurstUntilNs = SystemClock.elapsedRealtimeNanos() + 2_000_000L;
+        }
+    }
+
     private volatile boolean receivedPicture;
     PlaybackTrace trace() { return stats.trace; }
     boolean hasReceivedPicture() { return receivedPicture; }
@@ -378,6 +394,11 @@ final class StreamMedia implements AutoCloseable {
                 if (now < restartWindowEndNs && ageNs < 80_000_000L) {
                     full = false;
                     burstAdmissions++;
+                } else if (videoQueueCapacity == 2 && pendingFrames.size() == 2
+                        && now < repairBurstUntilNs && ageNs < 2_000_000L) {
+                    full = false;
+                    repairBurstUntilNs = 0;
+                    stats.video.repairBurst.incrementAndGet();
                 } else if (allowUsbBurst && pendingFrames.size() == 2 && ageNs < 1_000_000L) {
                     // USB TCP can deliver three pictures within a fraction of a millisecond.
                     // Allow just the third while the decoder thread is waking up.

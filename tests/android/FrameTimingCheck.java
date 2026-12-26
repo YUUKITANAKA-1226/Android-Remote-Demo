@@ -19,6 +19,12 @@ public final class FrameTimingCheck {
         check(!FrameTiming.pastDisplayDeadline(null, 0, 1f, 130_000_000));
         check(FrameTiming.repairDeadline(1000, 1098, 50) == 1100);
         check(FrameTiming.repairDeadline(1000, 1020, 20) == 1040);
+        check(FrameTiming.internetRepairDeadline(1000, 1017, 10, 60, 29, 900) == 1050);
+        check(FrameTiming.internetRepairDeadline(1000, 1017, 10, 60, 29, 1018) == 1027);
+        check(FrameTiming.internetRepairDeadline(4000, 4017, 10, 60, 29, 1000) == 4027);
+        check(FrameTiming.internetRepairDeadline(1000, 1017, 10, 60, 80, 990) == 1027);
+        check(FrameTiming.internetRepairDeadline(1000, 1017, 10, 120, 29, 990) == 1027);
+        check(FrameTiming.internetRepairDeadline(1000, 1098, 50, 60, 29, 990) == 1100);
         long tick = 33_333_332;
         check(FrameTiming.blend(tick, 0, tick, tick, false) == 1f);
         check(FrameTiming.blend(2*tick + tick/2, tick, 2*tick, tick, false) == .5f);

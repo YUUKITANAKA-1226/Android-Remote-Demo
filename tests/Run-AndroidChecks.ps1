@@ -30,6 +30,19 @@ try {
         Invoke-CheckCommand $java @('-cp',$out,"io.pocketfit.remote.$check")
         Write-Output "$check passed"
     }
+    # Only the Android type definitions are required for the offline UDP replay.
+    if ($Sdk) {
+        $platform = Get-ChildItem "$Sdk/platforms/android-*/android.jar" -ErrorAction SilentlyContinue |
+            Sort-Object FullName -Descending | Select-Object -First 1
+        if ($platform) {
+            $udp = "$out/udp"
+            New-Item -ItemType Directory -Path $udp -Force | Out-Null
+            $stubs = Get-ChildItem 'tests/android/udp-stubs/*.java' | ForEach-Object { $_.FullName }
+            Invoke-CheckCommand $javac (@('-encoding','UTF-8','-cp',"$out;$($platform.FullName)",'-d',$udp,
+                "$sources/H264Subframes.java","$sources/UdpMediaReceiver.java",'tests/android/UdpTailResendCheck.java') + $stubs)
+            Invoke-CheckCommand $java @('-cp',"$udp;$out;$($platform.FullName)",'io.pocketfit.remote.UdpTailResendCheck')
+        }
+    }
     if (!$Emulator) { return }
 
     # Build assembleDebug and install that APK on the selected emulator first.

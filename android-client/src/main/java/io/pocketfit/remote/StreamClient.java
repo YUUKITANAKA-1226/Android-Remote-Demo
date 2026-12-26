@@ -836,6 +836,8 @@ final class StreamClient implements AutoCloseable {
                         if (size != 8) throw new IOException("RTT応答の形式が無効です");
                         rtt = now - ByteBuffer.wrap(packetBuffer, 0, 8).getLong();
                         lastPong = now;
+                        if (options.internetMode() && udpReceiver != null && probe == null)
+                            udpReceiver.noteInternetRtt(now, rtt);
                         if (traceInput) Log.d("PocketFitInput", "rttMs=" + rtt + " pingMs=" + (now - rtt));
                         if (rtt >= 0 && awaitingBaseline) {
                             awaitingBaseline = false;
@@ -880,6 +882,7 @@ final class StreamClient implements AutoCloseable {
                         targetRateKbps = nextKbps;
                         media.trace().change(now, newWidth, newHeight, newFps, nextKbps);
                         media.noteFormatChange(newWidth, newHeight, newFps, nextKbps);
+                        if (udpReceiver != null) udpReceiver.noteFps(newFps);
                     }
                     case RUMBLE -> {
                         if (size != 2) throw new IOException("振動データの形式が無効です");

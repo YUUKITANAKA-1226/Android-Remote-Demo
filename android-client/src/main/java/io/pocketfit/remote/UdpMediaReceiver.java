@@ -82,6 +82,11 @@ final class UdpMediaReceiver implements AutoCloseable {
     // Longer grace tolerates late/out-of-order packets; shorter grace lowers latency.
     private static final long ADJUST_INTERVAL_MS = 2000;
     private volatile long reorderGraceMs;
+    private record RttSample(long at, long ms) {}
+    private volatile RttSample internetRtt;
+    private volatile int currentFps;
+    void noteInternetRtt(long now, long rtt) { internetRtt = new RttSample(now, rtt); }
+    void noteFps(int fps) { currentFps = fps; }
     private long lastVideoArrivalMs = -1;
     private long prevGapMs = -1;
     private double jitterEwmaMs;
@@ -135,6 +140,7 @@ final class UdpMediaReceiver implements AutoCloseable {
         this.primaryNetwork = primaryNetwork;
         this.hostAddress = InetAddress.getByName(hostIp);
         this.config = config;
+        currentFps = fps;
         this.reorderGraceMs = reorderGraceMs == -1
                 ? Math.max(MIN_REORDER_GRACE_MS, Math.min(MAX_REORDER_GRACE_MS, 600L / Math.max(1, fps)))
                 : reorderGraceMs;
@@ -555,6 +561,7 @@ final class UdpMediaReceiver implements AutoCloseable {
                         lastReportedFecRecovered = recovered;
                     }
                 }
+                if (first.retransmitUntilMs != 0) media.noteRepairCompleted(first.extended);
                 deliverFrame(first);
                 continue;
             }
@@ -565,13 +572,20 @@ final class UdpMediaReceiver implements AutoCloseable {
                     || activeFrames.size() > 3 * unitsPerPicture));
             if (!expired) break;
             // Selective retransmission: instead of dropping an incomplete frame at once,
-            // ask the host to resend the missing shards and hold it for one more grace
-            // period. Only once per frame, and never when the queue is overfull.
+            // ask the host once for missing shards. The normal reorder
+            // window never changes, including on frames with no repair.
             if (!pastBudget && activeFrames.size() <= 3 * unitsPerPicture && first.retransmitUntilMs == 0
                     && onRetransmitRequest != null) {
                 int[] missing = first.repairRequest();
                 if (missing.length > 0) {
-                    first.retransmitUntilMs = FrameTiming.repairDeadline(first.createdAtMs, now, reorderGraceMs);
+                    long grace = reorderGraceMs;
+                    long original = FrameTiming.repairDeadline(first.createdAtMs, now, grace);
+                    RttSample rtt = internetRtt;
+                    first.retransmitUntilMs = rtt == null || first.totalShards - first.receivedShards > 8
+                            ? original : FrameTiming.internetRepairDeadline(first.createdAtMs, now, grace,
+                                    currentFps, rtt.ms(), rtt.at());
+                    first.extended = first.retransmitUntilMs > original;
+                    media.noteRepairRequested(first.extended);
                     if (traceWifi) Log.d(StreamStats.WIFI_DIAGNOSTICS,
                             now + ",repair_request," + first.frameId + "," + missing.length + "," + first.retransmitUntilMs);
                     onRetransmitRequest.accept(first.frameId, missing);
@@ -678,6 +692,7 @@ final class UdpMediaReceiver implements AutoCloseable {
         int receivedShards;
         // Extended deadline while waiting for a selective retransmission (0 = not requested).
         long retransmitUntilMs;
+        boolean extended;
 
         VideoFrame(long frameId, int totalShards, int fecGroupSize, int totalLen, long createdAtMs, byte[] data) {
             this.frameId = frameId;

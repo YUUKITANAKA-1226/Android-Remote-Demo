@@ -29,6 +29,16 @@ final class FrameTiming {
         return Math.min(firstMs + BUDGET_MS, nowMs + graceMs);
     }
 
+    // Only spend extra time on an outstanding repair that can plausibly
+    // return within three picture periods. Never shorten the existing grace.
+    static long internetRepairDeadline(long first, long now, long grace, int fps, long rtt, long sampledAt) {
+        long original = repairDeadline(first, now, grace);
+        if (rtt <= 0 || rtt > 50 || now < sampledAt || now - sampledAt > 2500 || fps <= 0) return original;
+        long limit = first + Math.min(50L, 3000L / fps);
+        if (now + rtt >= limit) return original;
+        return Math.max(original, Math.min(limit, now + rtt + 4));
+    }
+
     static boolean pastDisplayDeadline(Frame current, long previousQueuedNs, float blend, long nowNs) {
         return (current != null && current.expired(nowNs))
                 || (blend < 1f && previousQueuedNs != 0 && nowNs - previousQueuedNs >= BUDGET_NS);

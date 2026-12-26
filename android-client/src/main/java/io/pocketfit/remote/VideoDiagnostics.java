@@ -21,6 +21,11 @@ final class VideoDiagnostics {
     final AtomicLong expired = new AtomicLong();
     final AtomicLong superseded = new AtomicLong();
     final AtomicLong generations = new AtomicLong();
+    final AtomicLong repairRequested = new AtomicLong();
+    final AtomicLong repairCompleted = new AtomicLong();
+    final AtomicLong repairExtended = new AtomicLong();
+    final AtomicLong repairExtendedCompleted = new AtomicLong();
+    final AtomicLong repairBurst = new AtomicLong();
     final AtomicLong retries = new AtomicLong();
 
     // Called on the control reader's stats tick only. Retry only while
@@ -53,6 +58,8 @@ final class VideoDiagnostics {
                 + "\n  受信イベント UDP番号飛び " + udpGaps + "回 / 組立未完 " + udpIncomplete
                 + "回 / 部分映像欠損 " + partial + "回 / キュー満杯 " + overflow
                 + "回 / 入力待ち切れ " + inputTimeout + "回 / 世代切替 " + generations + "回"
+                + "\n  再送要求後の組立完了 " + repairCompleted + "/" + repairRequested
+                + "（待ち延長分 " + repairExtendedCompleted + "/" + repairExtended + "）/ 一時キュー追加 " + repairBurst
                 + "\n  入力前破棄 KF待ち " + keyWait + " / 設定不足 " + missingConfig
                 + " / キュー満杯 " + queueDropped + " / 無効化 " + invalidated + " / 旧世代 " + staleInput
                 + "\n  復号後破棄 旧世代 " + staleOutput + " / 期限超過 " + expired + " / 新着優先 " + superseded;
